@@ -1,6 +1,7 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "small_swap.hpp"
 #include "batch_df2_buckets.hpp"
 #include "bell_limits.hpp"
 #include "bell_obs.hpp"
@@ -1635,6 +1636,14 @@ struct Engine::Swap {
     bool wait_freed = false;
 };
 
+static bool small_swap_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_POLY_SMALL_SWAP");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return enabled;
+}
+
 struct Engine::AsyncRank {
     struct PickEntry {
         int il = -1, e = 0;
@@ -1642,6 +1651,7 @@ struct Engine::AsyncRank {
         int64_t prior = 0;
     };
     struct Scratch {
+        uint64_t bounded_calls = 0;
         std::vector<std::vector<PickEntry>> cand;
         std::vector<std::vector<PickEntry>> vict;
         std::vector<std::vector<PickEntry>> once;
@@ -12148,6 +12158,8 @@ void Engine::start_async_ranker() {
                 };
                 const int n_layers = (int) p->req_trade.size();
                 const float eff_draft_boost = effective_draft_cache_boost();
+                const bool bounded = small_swap_enabled() && n_free <= 16;
+                if (bounded) ++sc.bounded_calls;
                 for (int il = 0; il < n_layers; ++il) {
                     const int c = p->req_trade[(size_t) il];
                     if (c < 0 || c >= n_trade) continue;
@@ -12155,6 +12167,13 @@ void Engine::start_async_ranker() {
                     auto& vc = sc.vict[(size_t) c];
                     auto& cc = sc.cand[(size_t) c];
                     auto& oc = sc.once[(size_t) c];
+                    if (bounded) {
+                        const size_t off = (size_t) il * ne;
+                        small_swap::collect(il, n_expert_, (size_t) n_free, p->req_recent.data() + off, draft_boost,
+                                            p->req_resident.data() + off, p->req_coming.data() + off,
+                                            prior_.empty() ? nullptr : prior_.data() + off, kSwapMin, vc, cc, oc, more, less);
+                        continue;
+                    }
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t i = (size_t) il * ne + (size_t) e;
                         const float r = draft_boost > 1.0f ? p->req_recent[i] * draft_boost : p->req_recent[i];
@@ -12252,6 +12271,11 @@ void Engine::stop_async_ranker() {
         std::fprintf(stderr, "strata-poly: async swap ranker: %lld hits, %lld misses\n",
                      (long long) async_rank_hits_, (long long) async_rank_misses_);
     }
+    if (small_swap_enabled()) {
+        std::fprintf(stderr, "strata-poly: bounded swap rankings: %llu worker, %llu main\n",
+                     (unsigned long long) async_rank_->worker_scratch.bounded_calls,
+                     (unsigned long long) async_rank_->main_scratch.bounded_calls);
+    }
     async_rank_.reset();
 }
 
@@ -12288,6 +12312,8 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
         std::sort(v.begin(), mid, cmp);
     };
     const float eff_draft_boost = effective_draft_cache_boost();
+    const bool bounded = small_swap_enabled() && n_free <= 16;
+    if (bounded) ++sc.bounded_calls;
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0 || L.trade >= n_trade_) continue;
@@ -12295,6 +12321,13 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
         auto& vc = sc.vict[(size_t) L.trade];
         auto& cc = sc.cand[(size_t) L.trade];
         auto& oc = sc.once[(size_t) L.trade];
+        if (bounded) {
+            const size_t off = (size_t) il * ne;
+            small_swap::collect(il, n_expert_, (size_t) n_free, recent.data() + off, draft_boost,
+                                resident.data() + off, coming.data() + off,
+                                prior_.empty() ? nullptr : prior_.data() + off, kSwapMin, vc, cc, oc, more, less);
+            continue;
+        }
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * ne + (size_t) e;
             const float r = draft_boost > 1.0f ? recent[i] * draft_boost : recent[i];

@@ -1,0 +1,78 @@
+"""Direct greedy PolyStrata benchmarks, independent processes, one at a time."""
+import argparse,hashlib,json,os,subprocess,sys,time
+from pathlib import Path
+P=argparse.ArgumentParser()
+P.add_argument("label")
+P.add_argument("exe",type=Path)
+P.add_argument("config",type=Path)
+P.add_argument("--tools",type=Path,required=True)
+P.add_argument("--rounds",type=int,default=3)
+P.add_argument("--length",type=int,default=192)
+P.add_argument("--extra",nargs=argparse.REMAINDER,default=[])
+a=P.parse_args()
+sys.path.insert(0,str(a.tools.resolve()))
+from strata_tokenizer import Tokenizer
+cfg=json.loads(a.config.read_text(encoding='utf-8-sig'))
+tok=Tokenizer.from_dir(cfg['tokenizer'])
+exe=a.exe.resolve()
+args=[str(exe),"--serve",*cfg["args"],*a.extra]
+tasks=[
+("code","Implement a small thread-safe LRU cache in Python using OrderedDict, with type hints, docstrings and detailed unit tests. Provide a full module."),
+("ru","Объясни пошагово на примерах, как устроен индекс B-дерева в базе данных. Дай подробное объяснение из десяти пунктов, затем приведи SQL-запросы."),
+("data","Return a JSON array of 50 objects, each with sequential integer id, unique city name and country code. Start at 1. Only JSON."),
+("long","Review the event log below. Write a detailed Python parser and an aggregation routine showing the total bytes and errors per server, with tests.\n"+"".join(f"node={i%17} bytes={1234+i*71} status={500 if i%13==0 else 200}\n" for i in range(224))+"\nGive the complete solution.")
+]
+def encode(s):
+    return tok.encode("<|im_start|>user\n"+s+"<|im_end|>\n<|im_start|>assistant\n<think></think>",True)
+inputs={k:encode(s) for k,s in tasks}
+log=Path(a.label+".log")
+def write(**d):
+    print(json.dumps(d,ensure_ascii=True),file=out,flush=True)
+def until(p,prefix):
+    for line in p.stdout:
+        if line.startswith("ERR"): raise RuntimeError(line[:250])
+        if line.startswith(prefix):return line.split()
+    raise RuntimeError("process stopped: "+str(p.poll())+" see "+str(log))
+def run(p,key,idx,ids,limit):
+    start=time.perf_counter()
+    p.stdin.write(f"GEN {limit} temperature=0 seed=42 "+",".join(map(str,ids))+"\n")
+    p.stdin.flush()
+    tokens=[]
+    for line in p.stdout:
+        if line.startswith("T "):
+            if not tokens: ttft=1000*(time.perf_counter()-start)
+            tokens.append(int(line.split()[1]))
+        elif line.startswith("DONE "):
+            t=line.split()
+            assert len(tokens)==int(t[1]) and int(t[2])==len(ids) and tokens
+            dt=float(t[4])
+            doc=dict(case=key,rep=idx,n=len(tokens),prompt=len(ids),reused=int(t[8]),ttft_ms=round(ttft,2),
+                     prefill_ms=float(t[3]),decode_ms=dt,total_ms=round(1000*(time.perf_counter()-start),2),
+                     tps=round(len(tokens)*1000/dt,3) if dt else None,accepted=int(t[6]),offered=int(t[7]),
+                     hits=int(t[9]),lookups=int(t[10]),ids=tokens,reason=t[5])
+            write(**doc)
+            print(key,idx,len(tokens),doc["tps"],round(doc["hits"]/max(1,doc["lookups"]),3),flush=True)
+            return
+        elif line.startswith("ERR"): raise RuntimeError(line[:250])
+    raise RuntimeError("EOF")
+with open(a.label+".jsonl","x",encoding="utf-8") as out,log.open("x",encoding="utf-8") as err:
+    write(args=args,binary=hashlib.sha256(exe.read_bytes()).hexdigest(),env={k:v for k,v in os.environ.items() if k == 'STRATA_POLY_SMALL_SWAP'},inputs={k:hashlib.sha256(str(v).encode()).hexdigest() for k,v in inputs.items()})
+    start=time.perf_counter()
+    p=subprocess.Popen(args,cwd=exe.parent,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,text=True,encoding="utf-8",errors="replace")
+    try:
+        until(p,"READY ")
+        write(load_s=round(time.perf_counter()-start,3))
+        run(p,"warmup",-1,encode("Count slowly from one to a hundred, in English."),64)
+        for i in range(a.rounds):
+            for key in inputs:run(p,key,i,inputs[key],a.length)
+        # Correctness checks go last so they do not alter the measured cache state.
+        for name,question in [
+            ("sum","Return only the integer result of 31 + 47, with no explanation."),
+            ("copy","Reply with only the code from the following record. Record: id=928 code=ZETA-831."),
+            ("json",'Return exactly this JSON with no markdown or commentary: {"ok":true}'),
+        ]:
+            run(p,"check_"+name,-2,encode(question),24)
+        p.stdin.write("QUIT\n");p.stdin.flush()
+        if p.wait(timeout=90):raise RuntimeError("nonzero exit")
+    finally:
+        if p.poll() is None:p.kill();p.wait()

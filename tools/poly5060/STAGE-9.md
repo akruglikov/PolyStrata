@@ -1,8 +1,8 @@
 # Stage 9 | CPU down projection on RTX 5060 Ti
 
-**Try 32 output rows per CPU task in the model test.** It gave the lowest
-median time in four of six fixture cases. Keep 16 as the default. A CPU
-fixture cannot establish a gain in generation speed.
+**Keep the default of 16 output rows per CPU task.** A 32-row chunk
+had the lowest median time in four of six CPU fixture cases, but the
+model averaged 62.08 vs 62.52 tokens/s (−0.70%). Each size won two pairs.
 
 [108 CPU timings](stage-9-cpu.csv) · [Fixture](cpu_down_bench.cpp) · [CPU profile](STAGE-7.md)
 
@@ -60,5 +60,56 @@ foreach ($order in "16 32 64","32 64 16","64 16 32","64 32 16","32 16 64","16 64
         & $bench | Set-Content -Encoding ascii "cpu-$block-$size.csv"
         if ($LASTEXITCODE) { throw "CPU fixture failed" }
     }
+}
+```
+
+## End-to-end test
+
+[All 144 requests](stage-9.csv) · [Code under test](https://github.com/akruglikov/PolyStrata/commit/0aacf2bae68547c6ba93a8e8749ddfb76f90a68d)
+
+Eight processes on 29 December 2026 ran the same build with either 16 or
+32 rows, alternating the starting size across the two groups of four runs.
+Each letter pairs adjacent processes. All had 3,966 resident experts, MTP
+threshold 0.48 and standard draft vocabulary. The bounded selector was off
+following [stage 8](STAGE-8.md). No sampling or profiling was active.
+Each mode generated 13,824 measured tokens. Rates use total tokens over
+summed decode seconds. TTFT measures median time to first token.
+
+| Task | 16 rows | 32 rows | Change | Pair A | Pair B | Pair C | Pair D |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| All | 62.52 | 62.08 | -0.70% | -0.03% | +1.22% | -5.29% | +1.59% |
+| All Russian | 64.50 | 64.39 | -0.17% | +0.29% | +3.27% | -4.92% | +1.03% |
+| B-tree | 67.08 | 67.18 | +0.15% | -0.19% | +7.53% | -6.57% | +0.54% |
+| Story | 57.55 | 57.88 | +0.57% | +2.72% | +1.65% | -3.55% | +1.55% |
+| Itinerary | 70.26 | 69.30 | -1.37% | -2.10% | +0.87% | -4.82% | +0.89% |
+| Python | 68.43 | 66.63 | -2.63% | -0.23% | -1.40% | -8.98% | +0.68% |
+| JSON | 48.97 | 48.27 | -1.42% | +0.26% | -0.46% | -7.03% | +1.90% |
+| Long log | 69.32 | 69.75 | +0.62% | -1.22% | -0.22% | +0.16% | +3.99% |
+
+| Metric | 16 rows | 32 rows |
+| --- | ---: | ---: |
+| Tokens/s | 62.52 | 62.08 |
+| Mean seconds for 18 requests | 66.08 | 66.52 |
+| Short TTFT (ms) | 332.88 | 333.19 |
+| First long TTFT (ms) | 3,659.38 | 3,653.92 |
+| Cached long TTFT (ms) | 985.94 | 981.19 |
+| Draft acceptance (%) | 65.81 | 66.02 |
+| Expert cache hits (%) | 75.37 | 75.14 |
+
+Pair C was slower at 32 rows across all tasks. The pooled result retains
+it. All 32 short probes passed. Nine of the 72 paired completions matched
+token for token. Real generation can vary between processes and the CPU
+fixture checks only its deterministic inputs.
+
+Use the [stage 5 instructions](STAGE-5.md#reproduction) with this loop in
+place of the build map and launch loop. Report and check all eight labels.
+
+```powershell
+$env:STRATA_POLY_SMALL_SWAP = "0"
+$names = "rows16a","rows32a","rows32b","rows16b","rows32c","rows16c","rows16d","rows32d"
+foreach ($label in $names) {
+    $env:STRATA_POLY_DOWN_ROWS = $label.Substring(4, 2)
+    python -B "$scripts/measure.py" $label $newForkExe $config --tools $tools --more-ru --extra --expert-swaps 4 --draft-cache-boost 3 --max-vram-mib 11000
+    if ($LASTEXITCODE) { throw "Measurement failed" }
 }
 ```

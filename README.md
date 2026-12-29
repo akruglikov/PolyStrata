@@ -1,6 +1,7 @@
 <h1 align="center">PolyStrata</h1>
 
 > **RTX 5060 Ti fork** merged with [upstream f40d2dc](https://github.com/simplexai-labs/PolyStrata/commit/f40d2dc4824e2ecbf862a7be74ade38bdad4aee4). Fork experiments are opt-in.
+> [Recommended profile and final comparison](tools/poly5060/STAGE-22.md) · [PowerShell helper](tools/poly5060/tuned.ps1) /
 > [Stage 21 | Independent prompts on RTX 5060 Ti](tools/poly5060/STAGE-21.md) /
 > [Stage 20 | RTX 5060 Ti at 12500 MiB](tools/poly5060/STAGE-20.md) /
 > [Stage 19 | Qwen4 MTP confidence and CPU spill](tools/poly5060/STAGE-19.md) /

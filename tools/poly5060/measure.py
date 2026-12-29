@@ -117,7 +117,7 @@ def run(p,key,idx,ids,limit):
         elif line.startswith("ERR"): raise RuntimeError(line[:250])
     raise RuntimeError("EOF")
 with open(a.label+".jsonl","x",encoding="utf-8") as out,log.open("x",encoding="utf-8") as err, sample_gpu():
-    write(args=args,binary=hashlib.sha256(exe.read_bytes()).hexdigest(),env={k:v for k,v in os.environ.items() if k in ('STRATA_POLY_SMALL_SWAP', 'STRATA_POLY_ZERO_STAGED_Q8', 'STRATA_POLY_SYNC_RANK', 'STRATA_POLY_SWAP_PROFILE', 'STRATA_POLY_DOWN_ROWS', 'STRATA_POLY_DOWN_REUSE', 'STRATA_POLY_MTP_CPU_SCALE')},inputs={k:hashlib.sha256(str(v).encode()).hexdigest() for k,v in inputs.items()})
+    write(args=args,binary=hashlib.sha256(exe.read_bytes()).hexdigest(),env={k:v for k,v in os.environ.items() if k in ('STRATA_POLY_SMALL_SWAP', 'STRATA_POLY_ZERO_STAGED_Q8', 'STRATA_POLY_SYNC_RANK', 'STRATA_POLY_SWAP_PROFILE', 'STRATA_POLY_DOWN_ROWS', 'STRATA_POLY_DOWN_REUSE', 'STRATA_POLY_MTP_CPU_SCALE', 'STRATA_GPU_EXPERTS')},inputs={k:hashlib.sha256(str(v).encode()).hexdigest() for k,v in inputs.items()})
     start=time.perf_counter()
     p=subprocess.Popen(args,cwd=exe.parent,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,text=True,encoding="utf-8",errors="replace")
     try:

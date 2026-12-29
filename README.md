@@ -1,6 +1,7 @@
 <h1 align="center">PolyStrata</h1>
 
 > **RTX 5060 Ti fork** merged with [upstream f40d2dc](https://github.com/simplexai-labs/PolyStrata/commit/f40d2dc4824e2ecbf862a7be74ade38bdad4aee4). Fork experiments are opt-in.
+> [Stage 7 | CPU expert profile](tools/poly5060/STAGE-7.md) /
 > [Stage 6 | Engine refactor](tools/poly5060/STAGE-6.md) /
 > [Stage 5 | Upstream update and four-build comparison](tools/poly5060/STAGE-5.md) /
 > [Stage 1 | Expert swaps](tools/poly5060/RESULTS.md) /

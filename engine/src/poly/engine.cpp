@@ -2,6 +2,7 @@
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
 #include "small_swap.hpp"
+#include "swap_profile.hpp"
 #include "batch_df2_buckets.hpp"
 #include "bell_limits.hpp"
 #include "bell_obs.hpp"
@@ -12110,6 +12111,11 @@ void Engine::start_swaps() {
 void Engine::start_async_ranker() {
     if (!async_swap_ || async_rank_ || n_swap_ == 0) return;
     auto ar = std::make_unique<AsyncRank>();
+    // Retain the same reusable scratch, selection and upload path for the control.
+    if (swap_profile::flag("STRATA_POLY_SYNC_RANK")) {
+        async_rank_ = std::move(ar);
+        return;
+    }
     AsyncRank* const p = ar.get();
     p->worker = std::thread([this, p] {
         lower_background_thread_priority();
@@ -12409,6 +12415,8 @@ void Engine::kick_async_rank(int predicted_written) {
     if (!async_swap_ || !async_rank_ || n_swap_ == 0 || freeze_experts_ || all_cached() || n_trade_ <= 0 ||
         recent_.empty() || !refill_.empty() || predicted_written <= 0 || loan_ret_.active())
         return;
+    if (!async_rank_->worker.joinable()) return;
+    swap_profile::Timer kick(&swap_profile::Counters::kick_ns);
     int nf = n_swap_;
     if (card_far_) nf = std::max(0, std::min(nf, kFarTrades));
     nf = std::min(nf, warm_trades_ > 0 ? warm_trades_ : kSwapTrades);
@@ -12417,7 +12425,10 @@ void Engine::kick_async_rank(int predicted_written) {
     const size_t total = layers_.size() * ne;
     std::unique_lock<std::mutex> lk(async_rank_->mu);
     // Wait for any previous job to finish touching req_* before overwriting it.
-    async_rank_->done_cv.wait(lk, [&] { return async_rank_->done_seq == async_rank_->req_seq || async_rank_->quit; });
+    if (async_rank_->done_seq != async_rank_->req_seq) {
+        swap_profile::Timer wait(&swap_profile::Counters::wait_ns);
+        async_rank_->done_cv.wait(lk, [&] { return async_rank_->done_seq == async_rank_->req_seq || async_rank_->quit; });
+    }
     if (async_rank_->quit) return;
     async_rank_->req_written = predicted_written;
     async_rank_->req_n_free = nf;
@@ -12442,22 +12453,28 @@ void Engine::kick_async_rank(int predicted_written) {
         }
     }
     async_rank_->req_coming.assign(total, 0);
+    if (swap_profile::enabled()) ++swap_profile::totals.kicks;
     ++async_rank_->req_seq;
     lk.unlock();
     async_rank_->cv.notify_one();
 }
 
 bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out) {
-    if (!async_rank_) return false;
+    if (!async_rank_ || !async_rank_->worker.joinable()) return false;
+    swap_profile::Timer take_timer(&swap_profile::Counters::take_ns);
     const size_t ne = (size_t) n_expert_;
     const size_t total = layers_.size() * ne;
     std::unique_lock<std::mutex> lk(async_rank_->mu);
     if (async_rank_->req_seq == 0 || async_rank_->req_written != written || n_free <= 0 ||
         n_free > async_rank_->req_n_free || async_rank_->req_n_trade != n_trade_) {
+        if (swap_profile::enabled()) ++swap_profile::totals.shape;
         ++async_rank_misses_;
         return false;
     }
-    async_rank_->done_cv.wait(lk, [&] { return async_rank_->done_seq == async_rank_->req_seq || async_rank_->quit; });
+    if (async_rank_->done_seq != async_rank_->req_seq) {
+        swap_profile::Timer wait(&swap_profile::Counters::wait_ns);
+        async_rank_->done_cv.wait(lk, [&] { return async_rank_->done_seq == async_rank_->req_seq || async_rank_->quit; });
+    }
     if (async_rank_->quit) {
         ++async_rank_misses_;
         return false;
@@ -12479,6 +12496,7 @@ bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out
                       (coming_.empty() ||
                        std::memcmp(async_rank_->req_coming.data(), coming_.data(), coming_.size()) == 0);
     if (!same) {
+        if (swap_profile::enabled()) ++swap_profile::totals.state;
         ++async_rank_misses_;
         return false;
     }
@@ -12487,6 +12505,7 @@ bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out
     // the bit-exact output of rank_swaps_fast(..., n_free).
     const size_t take = std::min<size_t>(async_rank_->result.size(), (size_t) n_free);
     out.assign(async_rank_->result.begin(), async_rank_->result.begin() + (ptrdiff_t) take);
+    if (swap_profile::enabled()) ++swap_profile::totals.hits;
     ++async_rank_hits_;
     return true;
 }
@@ -15842,7 +15861,10 @@ void Engine::follow(int written) {
         h_use_.resize(count);
         ck(cudaMemcpyAsync(h_use_.data(), d_use_, count * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
            "expert uses");
-        sync_st("expert uses");
+        {
+            swap_profile::Timer use(&swap_profile::Counters::use_ns);
+            sync_st("expert uses");
+        }
         ck(cudaMemsetAsync(d_use_, 0, count * sizeof(int32_t), cs(st_)), "expert uses");
         for (size_t i = 0; i < count; ++i) {
             if (!h_use_[i]) continue;
@@ -16049,6 +16071,8 @@ void Engine::follow(int written) {
         std::vector<SwapPair> local_pairs;
         std::vector<SwapPair>& pairs = async_rank_ ? async_rank_->main_pairs : local_pairs;
         if (!take_async_rank(written, n_free, pairs)) {
+            swap_profile::Timer fallback_timer(&swap_profile::Counters::fallback_ns);
+            if (swap_profile::enabled()) ++swap_profile::totals.fallback;
             std::vector<uint8_t> local_res;
             std::vector<uint8_t>& resident = async_rank_ ? async_rank_->main_resident : local_res;
             resident.assign(layers_.size() * ne, 0);
@@ -24589,8 +24613,14 @@ void Engine::run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n
 }
 
 void Engine::sync_st(const char* what) {
-    if (bell_pending_) bell_serve();
-    if (st_) ck(cudaStreamSynchronize(cs(st_)), what);
+    if (bell_pending_) {
+        swap_profile::Timer bell(&swap_profile::Counters::bell_ns);
+        bell_serve();
+    }
+    if (st_) {
+        swap_profile::Timer sync(&swap_profile::Counters::sync_ns);
+        ck(cudaStreamSynchronize(cs(st_)), what);
+    }
 }
 
 void Engine::sync_stream(const char* what) {
@@ -34946,7 +34976,10 @@ void Engine::finish_fold_use(bool queued) {
 
 void Engine::fold_stage_use_and_rank(int written) {
     const bool queued = queue_fold_use();
-    if (queued) sync_st("expert uses");
+    if (queued) {
+        swap_profile::Timer use(&swap_profile::Counters::use_ns);
+        sync_st("expert uses");
+    }
     finish_fold_use(queued);
     if (written > 0) {
         async_rank_last_written_ = written;

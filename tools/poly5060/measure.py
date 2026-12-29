@@ -1,5 +1,6 @@
 """Direct greedy PolyStrata benchmarks, independent processes, one at a time."""
 import argparse,hashlib,json,os,subprocess,sys,time
+from contextlib import contextmanager
 from pathlib import Path
 P=argparse.ArgumentParser()
 P.add_argument("label")
@@ -8,6 +9,7 @@ P.add_argument("config",type=Path)
 P.add_argument("--tools",type=Path,required=True)
 P.add_argument("--rounds",type=int,default=3)
 P.add_argument("--length",type=int,default=192)
+P.add_argument("--sample-gpu",type=int,metavar="INDEX",help="sample an NVIDIA board during the run")
 P.add_argument("--extra",nargs=argparse.REMAINDER,default=[])
 a=P.parse_args()
 sys.path.insert(0,str(a.tools.resolve()))
@@ -26,6 +28,24 @@ def encode(s):
     return tok.encode("<|im_start|>user\n"+s+"<|im_end|>\n<|im_start|>assistant\n<think></think>",True)
 inputs={k:encode(s) for k,s in tasks}
 log=Path(a.label+".log")
+@contextmanager
+def sample_gpu():
+    if a.sample_gpu is None:
+        yield
+        return
+    with Path(a.label+".gpu.csv").open("xb") as samples:
+        cmd=["nvidia-smi","-i",str(a.sample_gpu),"--loop-ms=250","--format=csv,noheader,nounits",
+             "--query-gpu=timestamp,utilization.gpu,utilization.memory,clocks.sm,power.draw"]
+        proc=subprocess.Popen(cmd,stdout=samples)
+        try:
+            yield
+            if proc.poll() is not None:
+                raise RuntimeError("GPU sampling stopped")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=10)
+
 def write(**d):
     print(json.dumps(d,ensure_ascii=True),file=out,flush=True)
 def until(p,prefix):
@@ -40,7 +60,9 @@ def run(p,key,idx,ids,limit):
     tokens=[]
     for line in p.stdout:
         if line.startswith("T "):
-            if not tokens: ttft=1000*(time.perf_counter()-start)
+            if not tokens:
+                ttft=1000*(time.perf_counter()-start)
+                first_time=time.time()
             tokens.append(int(line.split()[1]))
         elif line.startswith("DONE "):
             t=line.split()
@@ -50,13 +72,14 @@ def run(p,key,idx,ids,limit):
                      prefill_ms=float(t[3]),decode_ms=dt,total_ms=round(1000*(time.perf_counter()-start),2),
                      tps=round(len(tokens)*1000/dt,3) if dt else None,accepted=int(t[6]),offered=int(t[7]),
                      hits=int(t[9]),lookups=int(t[10]),ids=tokens,reason=t[5])
+            if a.sample_gpu is not None: doc.update(first_time=first_time,done_time=time.time())
             write(**doc)
             print(key,idx,len(tokens),doc["tps"],round(doc["hits"]/max(1,doc["lookups"]),3),flush=True)
             return
         elif line.startswith("ERR"): raise RuntimeError(line[:250])
     raise RuntimeError("EOF")
-with open(a.label+".jsonl","x",encoding="utf-8") as out,log.open("x",encoding="utf-8") as err:
-    write(args=args,binary=hashlib.sha256(exe.read_bytes()).hexdigest(),env={k:v for k,v in os.environ.items() if k in ('STRATA_POLY_SMALL_SWAP', 'STRATA_POLY_ZERO_STAGED_Q8')},inputs={k:hashlib.sha256(str(v).encode()).hexdigest() for k,v in inputs.items()})
+with open(a.label+".jsonl","x",encoding="utf-8") as out,log.open("x",encoding="utf-8") as err, sample_gpu():
+    write(args=args,binary=hashlib.sha256(exe.read_bytes()).hexdigest(),env={k:v for k,v in os.environ.items() if k in ('STRATA_POLY_SMALL_SWAP', 'STRATA_POLY_ZERO_STAGED_Q8', 'STRATA_POLY_SYNC_RANK', 'STRATA_POLY_SWAP_PROFILE')},inputs={k:hashlib.sha256(str(v).encode()).hexdigest() for k,v in inputs.items()})
     start=time.perf_counter()
     p=subprocess.Popen(args,cwd=exe.parent,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,text=True,encoding="utf-8",errors="replace")
     try:

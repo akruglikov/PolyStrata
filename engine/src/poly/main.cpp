@@ -13,6 +13,7 @@
 #include "bell_obs.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
+#include "swap_profile.hpp"
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
@@ -1675,6 +1676,7 @@ struct Session {
 
         t0 = Clock::now();
         const strata::poly::Stats st_pre = engine.stats();
+        const auto rank_before = strata::poly::swap_profile::totals;
         Clock::time_point dec_win_t0 = t0;
         strata::poly::Stats dec_win_st = trace_events ? st_pre : strata::poly::Stats{};
         int64_t dec_win_tok0 = 0;
@@ -2792,6 +2794,8 @@ struct Session {
         flush_decode_window(true);
         r.decode_ms = ms_since(t0);
         const strata::poly::Stats st_post = engine.stats();
+        if (strata::poly::swap_profile::enabled())
+            strata::poly::swap_profile::report(rank_before, st_pre, st_post, r.produced, r.decode_ms);
         r.decode_stats =
             strata::poly::compute_decode_stats_delta(st_pre, st_post, r.produced, r.guessed_right, decode_steps);
         return r;

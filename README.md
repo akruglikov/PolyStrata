@@ -1,6 +1,7 @@
 <h1 align="center">PolyStrata</h1>
 
 > **RTX 5060 Ti fork** merged with [upstream f40d2dc](https://github.com/simplexai-labs/PolyStrata/commit/f40d2dc4824e2ecbf862a7be74ade38bdad4aee4). Fork experiments are opt-in.
+> [Stage 15 | Compiling out runtime experiments](tools/poly5060/STAGE-15.md) /
 > [Stage 14 | Stock and fork with the same profile](tools/poly5060/STAGE-14.md) /
 > [Stage 13 | Q4 draft head with the Cyrillic list](tools/poly5060/STAGE-13.md) /
 > [Stage 12 | CPU activation reuse](tools/poly5060/STAGE-12.md) /

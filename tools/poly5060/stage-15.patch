@@ -1,0 +1,56 @@
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index 53f5732c3..cd8b50e48 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -837,0 +838,4 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
++  option(STRATA_POLY_5060_LEAN "Compile strata-poly without the RTX 5060 Ti runtime experiments" OFF)
++  if(STRATA_POLY_5060_LEAN)
++    target_compile_definitions(strata-poly PRIVATE $<$<COMPILE_LANGUAGE:CXX>:STRATA_POLY_5060_LEAN=1>)
++  endif()
+diff --git a/engine/src/poly/cpu_experts.cpp b/engine/src/poly/cpu_experts.cpp
+index f78345355..2f97e33ea 100644
+--- a/engine/src/poly/cpu_experts.cpp
++++ b/engine/src/poly/cpu_experts.cpp
+@@ -1511,0 +1512,4 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
++#if defined(STRATA_POLY_5060_LEAN)
++    constexpr bool reuse_down = false;
++    const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
++#else
+@@ -1523,0 +1528 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
++#endif
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index a00d4c159..acc437303 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -1686,4 +1686 @@ static bool small_swap_enabled() {
+-    static const bool enabled = [] {
+-        const char* v = std::getenv("STRATA_POLY_SMALL_SWAP");
+-        return v && v[0] == '1' && !v[1];
+-    }();
++    static const bool enabled = swap_profile::flag("STRATA_POLY_SMALL_SWAP");
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index 9a2aeb8c6..5b93c55c1 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -2079 +2079,2 @@ struct Session {
+-        const auto rank_before = strata::poly::swap_profile::totals;
++        const auto rank_before = strata::poly::swap_profile::enabled()
++            ? strata::poly::swap_profile::totals : strata::poly::swap_profile::Counters{};
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index ab3f95aac..93e0a0b8e 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -3942 +3942 @@ void Qwen4::alloc_caches() {
+-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
++#if !defined(STRATA_POLY_5060_LEAN) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+diff --git a/engine/src/poly/swap_profile.hpp b/engine/src/poly/swap_profile.hpp
+index 60f992af7..e10887762 100644
+--- a/engine/src/poly/swap_profile.hpp
++++ b/engine/src/poly/swap_profile.hpp
+@@ -10,0 +11,4 @@ namespace strata::poly::swap_profile {
++#if defined(STRATA_POLY_5060_LEAN)
++inline constexpr bool flag(const char*) { return false; }
++inline constexpr bool enabled() { return false; }
++#else
+@@ -19,0 +24 @@ inline bool enabled() {
++#endif

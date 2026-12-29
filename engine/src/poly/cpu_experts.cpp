@@ -1518,6 +1518,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         return kRowsPerDownTask;
     }();
     const bool tune_down = n_embd == 2048 && n_ff == 512 && (d_type == 13 || d_type == 14);
+    static const bool reuse = env::env_flag_default("STRATA_POLY_DOWN_REUSE", false);
+    const bool reuse_down = tune_down && reuse;
     const int d_per = any_lut_d ? Q::kTmacTileM : (tune_down ? down_rows : kRowsPerDownTask);
     const int d_tasks = (n_embd + d_per - 1) / d_per;
     workers.run(d_tasks, [&](int t) {
@@ -1646,23 +1648,34 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 }
                 continue;
             }
+            const bool use_iq8 = iq8_down && i1 - i0 >= cpu_iq8_min_m(d_type, td.dots != nullptr);
+            // A single dense use can write each dot straight to the same column.
+            if (reuse_down && !use_iq8 && i1 == i0 + 1 && !td.x4 && !is_sparse_act(hmaskp, byp[i0])) {
+                const int j = byp[i0];
+                const uint8_t* hj = hqp + (size_t) j * h_bytes;
+                for (int q = 0; q < span; ++q)
+                    td.dot(n_ff, one.data() + (size_t) q * n + j, down_base + (size_t) (r0 + q) * d_row, hj);
+                continue;
+            }
             for (int r = r0; r < r1;) {
                 const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
                 const int q0 = r - r0;
                 const uint8_t* down = down_base + (size_t) r * d_row;
-                if (iq8_down && i1 - i0 >= cpu_iq8_min_m(d_type, td.dots != nullptr)) {
+                if (use_iq8) {
+                    // The activation list is identical across this task's weight rows.
+                    const int count = reuse_down ? span : nr;
                     for (int i = i0; i < i1;) {
                         const int m = std::min(kUses, i1 - i);
                         const void* a[kUses];
                         for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
-                        for (int q = 0; q < nr; ++q) {
+                        for (int q = 0; q < count; ++q) {
                             float o[kUses];
                             cpu_iq8_dot_rows(d_type, n_ff, m, o, down + (size_t) q * d_row, a);
                             for (int k = 0; k < m; ++k) one[(size_t) (q0 + q) * n + (size_t) byp[i + k]] = o[k];
                         }
                         i += m;
                     }
-                    r += nr;
+                    r += count;
                     continue;
                 }
                 if (multirow_down && rows > 1 && td.dots && i1 - i0 > 1) {

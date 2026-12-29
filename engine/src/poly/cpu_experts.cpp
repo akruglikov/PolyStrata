@@ -1509,7 +1509,16 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
         return !(v && v[0] == '0');
     }();
-    const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
+    // Larger tasks reduce queue traffic for Qwen4's 2048 x 512 experts.
+    // Keep tiled and IQ paths on their original, fixed-size scratch buffers.
+    static const int down_rows = [] {
+        const char* s = std::getenv("STRATA_POLY_DOWN_ROWS");
+        if (s && std::strcmp(s, "32") == 0) return 32;
+        if (s && std::strcmp(s, "64") == 0) return 64;
+        return kRowsPerDownTask;
+    }();
+    const bool tune_down = n_embd == 2048 && n_ff == 512 && (d_type == 13 || d_type == 14);
+    const int d_per = any_lut_d ? Q::kTmacTileM : (tune_down ? down_rows : kRowsPerDownTask);
     const int d_tasks = (n_embd + d_per - 1) / d_per;
     workers.run(d_tasks, [&](int t) {
         const int r0 = t * d_per, r1 = std::min(n_embd, r0 + d_per);

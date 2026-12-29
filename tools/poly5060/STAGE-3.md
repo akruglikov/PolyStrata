@@ -1,7 +1,9 @@
 # Stage 3 | Measuring the expert swap ranker
 
-**CPU microbenchmark only.** The default remains asynchronous. No change in
-model throughput has been established for this stage.
+**Keep the asynchronous default.** On the RTX 5060 Ti, foreground ranking
+reduced measured ranker time from 0.161 to 0.076 ms/token. Throughput went
+from 66.65 to 65.82 tokens/s (−1.25%). The control runs varied by much more.
+See the [model results](#model-results) and [CPU microbenchmark](#cpu-results-on-xeon-e5-1650-v4).
 
 In the [stage 1 tuned runs](RESULTS.md), the engine used previously computed
 swap candidates on 25 of 1,235 attempts (tune18) and 31 of 1,203 (tuneB).
@@ -62,11 +64,71 @@ with the benchmark entry point relinked in place of the CLI. Run
 runtime DLLs on PATH. The Python runner enables bounded selection and
 disables timers for the paired measurements.
 
-## GPU comparison pending
+## Model results
 
-The CUDA Release build compiled and linked. A separate protocol fixture exercised the profile message, GPU
-sampling and report parser. Model-level speed, output checks and timing on
-the RTX 5060 Ti remain unverified for this stage.
+On 29 December 2026 the [stage 1 machine and model](RESULTS.md#test-conditions)
+ran the same SM120 binary in four new processes, with the stage 1 tuned
+settings and stage 2 switch off. Each process used a 64-token warmup and
+three rounds of four prompts at 192 tokens each, temperature 0, seed 42.
+The totals cover 48 requests and 9,216 output tokens. Loading, warmup and
+short answer checks are excluded.
+
+[Request timings](stage-3.csv) | [Decode profiles](stage-3-profile.csv)
+
+| Launch order | Experts in VRAM at load | Initial MTP threshold | Tokens/s | Time for 12 requests (s) |
+|---|---:|---:|---:|---:|
+| async1 | 4,314 | 0.47 | 62.91 | 46.03 |
+| sync1 | 4,283 | 0.47 | 64.76 | 44.63 |
+| sync2 | 4,442 | 0.46 | 66.91 | 43.44 |
+| async2 | 4,474 | 0.46 | 70.85 | 41.33 |
+
+| Metric | Async | Foreground |
+|---|---:|---:|
+| Output tokens / total decode seconds | 66.65 | 65.82 |
+| Mean seconds per 12 requests including prompt processing | 43.68 | 44.04 |
+| Code (tokens/s) | 77.13 | 79.04 |
+| Russian (tokens/s) | 66.30 | 66.58 |
+| JSON (tokens/s) | 55.69 | 51.76 |
+| Long (tokens/s) | 71.37 | 72.55 |
+| Median first token, short (ms) | 320.44 | 312.82 |
+| Median first token, initial long (ms) | 3,696.49 | 3,626.53 |
+| Median first token, cached long (ms) | 1,229.78 | 1,213.36 |
+| Draft acceptance | 65.46% | 65.81% |
+| Expert cache hits | 80.82% | 80.36% |
+
+The first pair favored foreground and the second favored async. Available
+VRAM varied at load, the cache could resize between requests, and the
+[initial draft threshold](../../engine/src/poly/main.cpp) depends on expert
+placement. The measurements cannot attribute the speed difference to the
+worker alone. All 12 known-answer probes passed. Four of the 24 paired
+completions matched token for token. The two async controls matched on
+1/12. The probes do not establish overall output quality.
+
+### Profile during generation
+
+| Metric | Async | Foreground |
+|---|---:|---:|
+| Ranker on caller (ms/token) | 0.1606 | 0.0759 |
+| Ranker as share of decode | 1.07% | 0.50% |
+| Prediction submission (ms/token) | 0.0954 | 0 |
+| Wait on ranker condition variable (ms/token) | 0.0003 | 0 |
+| Foreground computation (ms/token) | 0.0635 | 0.0759 |
+| CPU expert time reported by engine (ms/token) | 6.4716 | 6.8579 |
+| Host wait in sync_st (ms/token) | 0.7953 | 0.8298 |
+| Route wait (ms/token) | 0.0184 | 0.0086 |
+| Staging wait (ms/token) | 0 | 0 |
+| Expert weights sent to GPU (MiB/token) | 3.98 | 3.95 |
+| GPU utilization, 277 samples per mode | 86.18% | 85.04% |
+| Memory utilization, sample mean | 40.48% | 39.21% |
+
+Async submitted 7,261 predictions and reused 135 of 2,320 attempts (5.82%).
+The other 2,185 attempts failed the prediction availability or shape check.
+The caller spent most of its ranker time submitting predictions. Waiting
+for the background thread took very little time. CPU expert execution is
+a larger interval to investigate. Its overlap with GPU execution prevents
+converting that interval into a potential speedup.
+
+## Reproduce the GPU comparison
 
 Use the [same benchmark setup](README.md), with the stage 2 option disabled,
 to run both modes on the same idle board and binary. Keep the draft

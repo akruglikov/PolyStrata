@@ -2875,6 +2875,15 @@ void Qwen4::upload_loop_adapter() {
 
 void Qwen4::alloc_caches() {
     const int ring = kv_ring_alloc();
+    staged_q8_host_zero_ = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    // While the cache is wholly on the card, both prompt writes and session loads
+    // go to VRAM. Zero the inactive mirror once instead of on every restore.
+    const char* zero_staged = std::getenv("STRATA_POLY_ZERO_STAGED_Q8");
+    staged_q8_host_zero_ = zero_staged && std::strcmp(zero_staged, "1") == 0 &&
+                           kv_staged_ && !kv_demoted_ && kv_ring() == 0 && opt_.batch == 0 &&
+                           opt_.kv_format == KvFmt::kQ8_0 && !basinkv_on() && !axes_;
+#endif
     const bool batch_hk = batch_hostkv_on();
     if (ring > 0 && !axes_) {
 #if defined(STRATA_GPU_METAL)
@@ -3122,6 +3131,12 @@ void Qwen4::alloc_caches() {
                         S.h_k_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention k_scales", hk_live);
                         S.h_v_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention v_codes", hk_live);
                         S.h_v_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention v_scales", hk_live);
+                        if (staged_q8_host_zero_) {
+                            std::memset(S.h_k_codes, 0, full * codes_row);
+                            std::memset(S.h_v_codes, 0, full * codes_row);
+                            std::memset(S.h_k_scales, 0, full * scales_row);
+                            std::memset(S.h_v_scales, 0, full * scales_row);
+                        }
                     }
                 }
             } else {
@@ -15850,6 +15865,9 @@ void Qwen4::kv_layout_changed() {
 }
 
 void Qwen4::kv_to_host(int64_t pos) {
+    // demote_kv() calls this before switching layouts. Even a failed copy or
+    // later promotion must leave host clears enabled for this allocation.
+    staged_q8_host_zero_ = false;
     if (pos <= 0 || !hk_format()) return;
     ck(cudaStreamSynchronize(cs(st_)), "kv_to_host");   // (the rows the prompt wrote on the engine's stream)
     if (opt_.kv_format == KvFmt::kQ4_0) {   // the whole cache's Q4_0 rows (its Q8_0 rows are made from them)
@@ -20637,10 +20655,12 @@ int Qwen4::clear_stale_kv_at_restore(int64_t pos) {
                 zero_slot(S.k_scales, scales_row, "q8_0 k_scales");
                 zero_slot(S.v_scales, scales_row, "q8_0 v_scales");
             }
-            zero_host(S.h_k_codes, codes_row);
-            zero_host(S.h_v_codes, codes_row);
-            zero_host(S.h_k_scales, scales_row);
-            zero_host(S.h_v_scales, scales_row);
+            if (!staged_q8_host_zero_ || ring != 0 || !kv_staged_ || kv_demoted_) {
+                zero_host(S.h_k_codes, codes_row);
+                zero_host(S.h_v_codes, codes_row);
+                zero_host(S.h_k_scales, scales_row);
+                zero_host(S.h_v_scales, scales_row);
+            }
         } else {
             zero_slot(S.keys, row, "fp16 keys");
             zero_slot(S.vals, row, "fp16 vals");

@@ -783,6 +783,7 @@ private:
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const CacheSlot& S, int buf, int64_t row0, int m, bool wait_store = false);
     void sync_hot_ring(int64_t pos);
+    bool staged_q8_host_zero_ = false;  // Pristine until the first attempt to demote the whole cache.
     /// Zeroes stale K/V rows and indexer blocks at/above `pos` after restore_extra_only() (cold restore only).
     int clear_stale_kv_at_restore(int64_t pos);  // 0, or the cudaError_t that failed
     void turn_of(int64_t row, int32_t* thw) const;

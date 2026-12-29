@@ -38,7 +38,7 @@ constexpr int metal_fast_load_auto_threads(unsigned hw_threads) noexcept {
     return static_cast<int>(half);
 }
 
-// Parse opt-in STRATA_METAL_FAST_LOAD env var (default OFF = {0, false}):
+// Parse opt-in STRATA_METAL_FAST_LOAD / STRATA_METAL_GROW_FAST_LOAD env vars (default OFF = {0, false}):
 //   - unset / "" / "0" / "off" / "false": off ({0, false})
 //   - "1" / "on" / "auto" / "true": parallel with auto threads + RAM-tier drop policy
 //   - "msync" / "strict": parallel with auto threads + forced per-slab msync(MS_INVALIDATE)
@@ -90,6 +90,20 @@ inline MetalFastLoadConfig parse_metal_fast_load_env(const char* raw, unsigned h
     return {};
 }
 
+// Resolve STRATA_METAL_GROW_FAST_LOAD against a Metal tier default:
+//   - unset / whitespace-only: follow `tier_default` (auto threads + RAM-tier drop policy when true, else off)
+//   - any non-empty env value: delegate to parse_metal_fast_load_env() (explicit 0/off/false or invalid -> off;
+//     1/on/auto/true/msync/strict/2..16 explicitly override).
+inline MetalFastLoadConfig resolve_metal_grow_fast_load_config(
+    const char* raw, unsigned hw_threads, bool tier_default) noexcept {
+    if (raw) {
+        while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
+        if (*raw != '\0') return parse_metal_fast_load_env(raw, hw_threads);
+    }
+    return tier_default ? MetalFastLoadConfig{metal_fast_load_auto_threads(hw_threads), false}
+                        : MetalFastLoadConfig{};
+}
+
 constexpr size_t kMetalFastLoadMadviseMinRamBytes = size_t(96) << 30;
 constexpr size_t kMetalFastLoadMadviseHeadroomBytes = size_t(16) << 30;
 
@@ -106,6 +120,57 @@ constexpr bool metal_fast_load_madvise_safe(
     if (expert_cache_bytes > (kMax - kMetalFastLoadMadviseHeadroomBytes) / 2) return false;
     const size_t required = 2 * expert_cache_bytes + kMetalFastLoadMadviseHeadroomBytes;
     return metal_cap_bytes >= required;
+}
+
+constexpr size_t kMetalDenseDropBatchBytes = size_t(64) << 20;
+
+// Resolve batched dense-weight mmap drop mode on balanced Metal:
+// <= 64 GiB unified-memory Macs (as well as small_ram / !autotune_on / force_msync / tight headroom)
+// MUST use PerSlabMsync (msync(MS_INVALIDATE)), NEVER PerSlabMadvise, to prevent inactive mmap
+// double-residency and swap growth. Only >= 96 GiB unified-memory Macs with autotune ON, !force_msync,
+// and verified 2x + 16 GiB headroom may use PerSlabMadvise.
+constexpr MetalFastLoadDropMode resolve_metal_dense_drop_mode(
+    size_t host_ram_bytes,
+    size_t metal_cap_bytes,
+    size_t dense_bytes,
+    bool small_ram,
+    bool autotune_on,
+    bool force_msync) noexcept {
+    if (autotune_on && !small_ram && !force_msync &&
+        metal_fast_load_madvise_safe(host_ram_bytes, metal_cap_bytes, dense_bytes)) {
+        return MetalFastLoadDropMode::PerSlabMadvise;
+    }
+    return MetalFastLoadDropMode::PerSlabMsync;
+}
+
+// Resolve batched dense-weight mmap drop mode from STRATA_METAL_FAST_LOAD:
+//   - unset / empty / whitespace-only: bounded batched drop using normal RAM-tier rules.
+//   - explicit off / invalid (parse_metal_fast_load_env(env, 1u).threads == 0, e.g. "0"/"off"/"false"):
+//     returns Off to cleanly roll back to per-tensor drop_file_pages().
+//   - "msync"/"strict": bounded batched drop with forced PerSlabMsync.
+//   - "1"/"on"/"auto"/"true"/"2".."16": bounded batched drop using normal RAM-tier rules.
+inline MetalFastLoadDropMode resolve_metal_dense_drop_mode_from_env(
+    const char* env,
+    uint64_t total_ram_bytes,
+    size_t headroom_bytes,
+    size_t dense_bytes,
+    bool metal_auto,
+    bool is_small_ram) noexcept {
+    const size_t host_ram =
+        total_ram_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())
+            ? std::numeric_limits<size_t>::max()
+            : static_cast<size_t>(total_ram_bytes);
+    if (env) {
+        while (*env == ' ' || *env == '\t' || *env == '\r' || *env == '\n') ++env;
+        if (*env != '\0') {
+            const MetalFastLoadConfig cfg = parse_metal_fast_load_env(env, 1u);
+            if (cfg.threads <= 0) return MetalFastLoadDropMode::Off;
+            return resolve_metal_dense_drop_mode(
+                host_ram, headroom_bytes, dense_bytes, is_small_ram, metal_auto, cfg.force_msync);
+        }
+    }
+    return resolve_metal_dense_drop_mode(
+        host_ram, headroom_bytes, dense_bytes, is_small_ram, metal_auto, /*force_msync=*/false);
 }
 
 constexpr MetalFastLoadDropMode resolve_metal_fast_load_drop_mode(
@@ -176,6 +241,31 @@ inline std::vector<PageRange> coalesce_page_ranges(
         if (b > a) out.push_back({a, b});
     }
     return out;
+}
+
+struct MetalFastCopyItem {
+    uint8_t* dst = nullptr;
+    const uint8_t* g_src = nullptr;
+    const uint8_t* u_src = nullptr;
+    const uint8_t* d_src = nullptr;
+    size_t gu_bytes = 0;
+    size_t u_bytes = 0;
+    size_t gu2 = 0;
+    size_t d_bytes = 0;
+    size_t c_bytes = 0;
+};
+
+constexpr size_t metal_fast_load_chunk_size(size_t item_count, int threads) noexcept {
+    return (threads > 0 && item_count / 4 >= static_cast<size_t>(threads)) ? 4 : 1;
+}
+
+inline void copy_metal_fast_item(const MetalFastCopyItem& it) noexcept {
+    if (!it.dst) return;
+    if (it.gu_bytes > 0) std::memcpy(it.dst, it.g_src, it.gu_bytes);
+    if (it.u_bytes > 0) std::memcpy(it.dst + it.gu_bytes, it.u_src, it.u_bytes);
+    if (it.d_bytes > 0) std::memcpy(it.dst + it.gu2, it.d_src, it.d_bytes);
+    const size_t used_b = it.gu2 + it.d_bytes;
+    if (it.c_bytes > used_b) std::memset(it.dst + used_b, 0, it.c_bytes - used_b);
 }
 
 }  // namespace strata::poly

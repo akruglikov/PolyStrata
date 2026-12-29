@@ -45,12 +45,6 @@ inline bool metal_gr_a10_v5_enabled() noexcept { return gr_a10_v5_enabled(); }
 /// Test-only runtime override for STRATA_METAL_GR_A10_V5 (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_set_v5_override(int v) noexcept;
 
-/// Preferred Split-K factor for gr_a10 v5 down kernel (STRATA_METAL_GR_A10_V5_SK in {4, 8}, default 8).
-int metal_gr_a10_v5_sk() noexcept;
-
-/// Test-only runtime override for STRATA_METAL_GR_A10_V5_SK (-1 = env default, 4 or 8 = forced SK).
-void metal_gr_a10_set_v5_sk_override(int v) noexcept;
-
 /// Opt-in gate (STRATA_METAL_GR_A10_PAD_ARRIVE, default 0): 128B cacheline-padded down_arrive
 /// stride (32 u32s/tile, 2 KiB total) in poly_a10_gr_down_v5 (0 extra bytes when OFF or non-Apple10).
 bool metal_gr_a10_pad_arrive_enabled() noexcept;
@@ -75,6 +69,16 @@ bool metal_gr_a10_down_inj_simt_k8_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8 (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_set_down_inj_simt_k8_override(int v) noexcept;
 
+/// Opt-in gate (STRATA_METAL_GR_A10_WIDEM, default OFF, 0-VRAM):
+/// Apple10 wide-M (rows in [9, 16]) TileQ8_0_K8 GR kernels: exact-12 single-pass SIMT Down+Inject
+/// (rows == 12) and software-pipelined MPP Up (rows in [9, 16]).
+/// Requires metal_gr_a10_enabled() && flag ON && gr_a10_widem_ready().
+/// When OFF or on non-Apple10: 0 extra pipelines compiled and 0 extra GPU bytes allocated.
+bool metal_gr_a10_widem_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GR_A10_WIDEM (-1 = env default, 0 = off, 1 = on).
+void metal_gr_a10_widem_set_override(int v) noexcept;
+
 /// Opt-in gate (STRATA_METAL_GR_A10_SK_FUSE, default 0):
 /// Atomic-free Split-K (sk=8) Apple10 MPP TileQ8_0_K8 GR down+inject + prologue-fused reduction in GR up
 /// for rows in [9, 16]. Automatically enables TileQ8_0_K8 repack of HC weights (when --metal-optimize is
@@ -84,6 +88,26 @@ bool metal_gr_a10_sk_fuse_enabled() noexcept;
 
 /// Test-only runtime override for STRATA_METAL_GR_A10_SK_FUSE (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_set_sk_fuse_override(int v) noexcept;
+
+/// Opt-in gate (STRATA_METAL_GR_A10_BF16_UP, default 0):
+/// Apple10 Metal 4 Mixed Hyper-Connection GR (Q8_0 / TileQ8_0_K8 down + BF16 up) using hoisted
+/// MPP BF16 GR up (TM=16, TN=16, TK=32, 8 SGs). Automatically enables TileQ8_0_K8 repack of Q8_0
+/// HC down/inject weights (leaving BF16 up untouched) when --metal-optimize is set without
+/// --dense-requant. Requires metal_gr_a10_enabled() && flag ON && bf16_up pipeline ready.
+/// When OFF or on non-Apple10: 0 extra pipelines compiled and 0 extra GPU bytes allocated.
+bool metal_gr_a10_bf16_up_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GR_A10_BF16_UP (-1 = env default, 0 = off, 1 = on).
+void metal_gr_a10_set_bf16_up_override(int v) noexcept;
+
+/// Opt-in gate (STRATA_METAL_GR_A10_ALLOW_XQ, default OFF, 0-VRAM):
+/// Allows Qwen4::try_gr_a10 to enter metal_gr_a10_read / metal_gr_a10_b32_read when out_xq != nullptr
+/// (and (n_embd % 32) == 0), quantizing out_mixed into out_xq via native_quantize_q8_1.
+/// Requires metal_gr_a10_enabled() && flag ON.
+bool metal_gr_a10_allow_xq_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GR_A10_ALLOW_XQ (-1 = env default, 0 = off, 1 = on).
+void metal_gr_a10_set_allow_xq_override(int v) noexcept;
 
 /// Standalone pure-SIMT TileQ8_0_K8 GR gate for non-Apple10 Apple9+ (M4+) GPUs.
 /// Strictly default OFF (requires STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8=1, gpu_gen >= 16,
@@ -110,12 +134,12 @@ bool metal_gr_a10_moe_combine_gr_write_ss(float* r_io, const float* sh_fo, const
                                           float* tap_dst, int64_t tap_stride,
                                           int n_embd, int n_used, int hc, int rows, void* stream);
 
-/// Execute Apple10 GR fast path (v3 when enabled & eligible, else v1).
+/// Execute Apple10 GR fast path (v3/v5/SIMT-K8/SK-fuse/BF16-up when enabled & eligible, else v1).
 /// When out_xh_ptr != nullptr, writes direct FP16 out_xh into gr_a10's dedicated non-aliasing scratch
 /// buffer and stores its device pointer in *out_xh_ptr (eliminating downstream poly_a10_f32_to_half).
 /// When use_cached_part_ss == true (and !apply && v3_norm enabled), uses 512-TG poly_a10_gr_apply_norm_h
 /// consuming GrA10Scratch::part_ss written by metal_gr_a10_moe_combine_gr_write_ss.
-/// Callers needing Q8_1 xq must not call this path (gr_a10 never writes Q8_1 xq).
+/// When out_xq != nullptr, quantizes out_mixed to Q8_1 via native_quantize_q8_1 into out_xq.
 bool metal_gr_a10_read(int w_down_type, const void* w_down,
                        int w_inj_type, const void* w_inj,
                        bool has_inject,
@@ -129,7 +153,8 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
                        void** out_xh_ptr,
                        int n_embd, int hc, int hc_lr, int rows, float eps,
                        void* stream,
-                       bool use_cached_part_ss = false);
+                       bool use_cached_part_ss = false,
+                       void* out_xq = nullptr);
 
 namespace metal_detail {
 
@@ -168,11 +193,26 @@ bool gr_a10_v5_gz2_flag_on() noexcept;
 /// Pure env/override check for STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8 (for policy tests on all Macs).
 bool gr_a10_down_inj_simt_k8_flag_on() noexcept;
 
+/// Pure row-cap policy check for the Apple10 GR down+inj SIMT-K8 path (used by metal_gr_a10_read() and policy tests).
+bool gr_a10_down_inj_simt_k8_row_allowed(int rows) noexcept;
+
+/// Pure env/override check for STRATA_METAL_GR_A10_WIDEM (for policy tests on all Macs).
+bool gr_a10_widem_flag_on() noexcept;
+
 /// Pure env/override check for STRATA_METAL_GR_A10_SK_FUSE (for policy tests on all Macs).
 bool gr_a10_sk_fuse_flag_on() noexcept;
 
+/// Pure env/override check for STRATA_METAL_GR_A10_ALLOW_XQ (for policy tests on all Macs).
+bool gr_a10_allow_xq_flag_on() noexcept;
+
 /// True iff gr_a10_sk_fuse_ready() has been probed/compiled in this process (guaranteed false when OFF or non-Apple10).
 bool gr_a10_sk_fuse_ready_probed() noexcept;
+
+/// Pure env/override check for STRATA_METAL_GR_A10_BF16_UP (for policy tests on all Macs).
+bool gr_a10_bf16_up_flag_on() noexcept;
+
+/// True iff gr_a10_bf16_up_ready() has been probed/compiled in this process (guaranteed false when OFF or non-Apple10).
+bool gr_a10_bf16_up_ready_probed() noexcept;
 
 /// Direct utility kernel launchers into caller-supplied device buffers (for unit parity tests on M4 & Apple10).
 void gr_a10_norm_write_h_raw(float* r_io, const float* block_out, const float* prev_inject,
@@ -201,12 +241,28 @@ void gr_a10_up_simt_k8_raw(const void* w_up, const void* lo_h, const void* xn_h,
                            float* out_mixed, void* out_xh,
                            int n_embd, int hc_lr, int rows, void* stream);
 
+/// Exact-12 single-pass grid_y=1 Pure-SIMT TileQ8_0_K8 GR Down+Inject (rows == 12, 0 atomics; M4 & Apple10).
+void gr_a10_down_inj_simt_k8_r12_raw(const void* w_down, const void* w_inj, bool has_inject,
+                                     const void* xn_h, void* lo_h, float* out_inj,
+                                     int hc_dim, int hc, int hc_lr, int rows, void* stream);
+
+/// Software-pipelined MPP matmul2d<16,16,32> TileQ8_0_K8 GR Up + gate-mean (rows in [1, 32], Apple10 only).
+void gr_a10_up_v5_k8_pipe_raw(const void* w_up, const void* lo_h, const void* xn_h,
+                              float* out_mixed, void* out_xh,
+                              int n_embd, int hc_lr, int rows, void* stream);
+
 /// Direct Apple10 atomic-free Split-K (sk=8) TileQ8_0_K8 GR Down+Inject + Prologue-Fused Up launcher
 /// (rows in [1, 16], hc == 4, hc_lr == 256, (hc_dim % 2048) == 0).
 void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
                          const void* w_up, const void* xn_h, void* down_part,
                          float* out_mixed, float* out_inj, void* out_xh,
                          int n_embd, int hc, int hc_lr, int rows, void* stream);
+
+/// Direct Apple10 Metal 4 MPP BF16 GR Up + gate-mean launcher into caller-supplied device buffers
+/// (rows in [1, 32], hc == 4, (hc_lr % 32) == 0, (n_embd % 16) == 0, w_up 8B-aligned BF16).
+void gr_a10_up_bf16_mpp_raw(const void* w_up, const void* lo_h, const void* xn_h,
+                            float* out_mixed, void* out_xh,
+                            int n_embd, int hc_lr, int rows, void* stream);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

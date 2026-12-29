@@ -8,6 +8,10 @@
 #include <cstdint>
 #include <string>
 
+namespace strata::gpu::metal {
+struct Resources;
+}  // namespace strata::gpu::metal
+
 namespace strata::poly {
 
 struct PolyCommitPath;
@@ -79,8 +83,19 @@ bool metal_gdn_a10_seqs_adjoint_enabled(bool state_bf16 = false) noexcept;
 /// Test-only runtime override for STRATA_METAL_GDN_A10_SEQS_ADJOINT (-1 = env default, 0 = off, 1 = on).
 void metal_gdn_a10_set_seqs_adjoint_override(int v) noexcept;
 
-/// Compile all gdn_a10 pipelines (and multi-seq / commit_v2 / adjoint_seqs pipelines when enabled) and pre-allocate
-/// head_done scratch once when gdn_a10 is enabled. Zero-cost immediate return when disabled
+/// Gate for Apple10 vectorized P=8 float4 strict (fast_math=false) multi-sequence read-only GDN state
+/// kernel q4_gdn_state_reg_ro_128_seqs_p8_f4 (STRATA_METAL_GDN_RO_SEQS_P8):
+/// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
+/// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_GDN_RO_SEQS_P8=0/1 always wins.
+/// Active ONLY when gpu::metal::optimize() && hw_topo().is_apple10 && gdn_ro_seqs_p8_flag_on() &&
+/// pipeline compiled cleanly. Compiles 0 pipelines and allocates 0 bytes when disabled or on non-Apple10.
+bool metal_gdn_ro_seqs_p8_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GDN_RO_SEQS_P8 (-1 = env/tier default, 0 = off, 1 = on).
+void metal_gdn_ro_seqs_p8_set_override(int v) noexcept;
+
+/// Compile all gdn_a10 pipelines (and multi-seq / commit_v2 / adjoint_seqs / ro_seqs_p8 pipelines when enabled)
+/// and pre-allocate head_done scratch once when gdn_a10 is enabled. Zero-cost immediate return when disabled
 /// or on non-Apple10. Safe before ICB capture.
 void warm_gdn_a10_pipelines();
 
@@ -97,17 +112,6 @@ void* metal_gdn_a10_decode_ro(const float* qkv_gate, const float* beta_alpha, co
                               const float* state, const float* o_norm, float* gated_io,
                               int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
                               bool state_bf16 = false);
-
-/// Opt-in gate for 2-dispatch compact-TGSM Tree16 RO-GDN Stage 2 (STRATA_METAL_GDN_A10_TREE16_COMPACT, default 0).
-/// Stage 1 (q4_gdn_conv_l2_gates_ro_tree16) stays unchanged; rare branch slots >= MAX_B replay exactly from a.state + ro_*.
-///   0 = OFF (poly_a10_gdn_state_out_h_ro_tree16_p32, 14 KiB TGSM, 7 slots)
-///   1 = p16_b2 (P=16, MAX_B=2,  8 KiB TGSM, 512 TGs @ v_heads=32, max 1024 @ kMaxVHeads=64)
-///   2 = p32_b2 (P=32, MAX_B=2,  4 KiB TGSM, 1024 TGs @ v_heads=32, max 2048 @ kMaxVHeads=64)
-///   3 = p16_b4 (P=16, MAX_B=4, 16 KiB TGSM, 512 TGs @ v_heads=32, max 1024 @ kMaxVHeads=64)
-int metal_gdn_a10_tree16_compact_mode() noexcept;
-
-/// Test-only runtime override for STRATA_METAL_GDN_A10_TREE16_COMPACT (-1 = env default, 0/1/2/3).
-void metal_gdn_a10_set_tree16_compact_override(int v) noexcept;
 
 /// Tree16 (B <= 16) RO verify GDN decode (P=32, 14 KiB branch checkpoints) -> DenseA10Scratch::xh_main FP16 buffer.
 /// Returns device half* (xh_main) on success, or nullptr if ineligible / disabled / scratch fails.
@@ -163,6 +167,22 @@ void* metal_gdn_a10_decode_mutable(const float* qkv_gate, const float* beta_alph
                                    float* gated_io, int s_dim, int v_heads, int k_heads, int rows,
                                    float eps, void* stream, bool state_bf16 = false);
 
+/// Shared 16B-aligned FP16 scratch buffer for Apple10 serial B.wo fusions (QSA & GDN, up to 256 x 4096 half = 2 MiB).
+/// Reuses DenseA10Scratch::xh_main at rows <= 32 when available (0 extra VRAM); lazily allocates GdnSerialXhScratch
+/// only when STRATA_METAL_A10_SERIAL_FUSE QSA or GDN bit is active on Apple10 Metal 4. Never allocates inside capture.
+void* metal_a10_serial_wo_xh_buf(int cols, int rows, void* stream);
+
+/// Multi-sequence RO GDN decode (Stage 1 conv/L2/gates + Stage 2 P=8 float4 strict scan +
+/// Stage 3 out_sigmoid directly to FP16 out_xh, skipping FP32 gated_ write-back and f32_to_half).
+/// Requires metal_a10_serial_fuse_gdn_enabled(), !state_bf16, s_dim == 128, and metal_gdn_ro_seqs_p8_enabled().
+/// Returns device half* (out_xh) on success, or nullptr to fall back safely to q4_gdn_decode_fused_ro_seqs.
+void* metal_gdn_a10_decode_ro_seqs_to_half(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                           const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
+                                           float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
+                                           const float* o_norm, float* gated_scratch,
+                                           int s_dim, int v_heads, int k_heads, int total_rows,
+                                           float eps, void* stream, bool state_bf16 = false);
+
 namespace metal_detail {
 
 /// Embedded/read MSL source for gdn_a10.metal (for compile-checks and parity tests).
@@ -187,9 +207,6 @@ size_t gdn_a10_scratch_allocated_bytes() noexcept;
 
 /// Pure mode string parser for unit testing (null/empty -> 1, "0" -> 0, "1" -> 1, "2" -> 2, "16" -> 16).
 int parse_gdn_a10_mode_str(const char* raw) noexcept;
-
-/// Pure mode string parser for STRATA_METAL_GDN_A10_TREE16_COMPACT (null/empty/invalid -> 0, "1".."3" -> 1..3).
-int parse_gdn_a10_tree16_compact_str(const char* raw) noexcept;
 
 /// Pure flag helper for STRATA_METAL_GDN_A10_PAD_HEAD_DONE (respects test override, independent of hw_topo).
 bool gdn_a10_pad_head_done_flag_on() noexcept;
@@ -276,15 +293,6 @@ bool gdn_a10_state_out_h_ro_tree16_raw(const float* qkv_gate, const float* qkv,
                                        int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
                                        uint32_t head_done_stride = 1u, bool state_bf16 = false);
 
-/// Direct raw launcher for 2-dispatch compact-TGSM Tree16 RO-GDN Stage 2 (for live parity on M4 & Apple10).
-/// compact_mode: 1 = p16_b2 (8 KiB, 512 TGs @ vh=32), 2 = p32_b2 (4 KiB, 1024 TGs @ vh=32), 3 = p16_b4 (16 KiB, 512 TGs @ vh=32).
-bool gdn_a10_state_out_h_ro_tree16_compact_raw(int compact_mode, const float* qkv_gate, const float* qkv,
-                                               const float* alpha, const float* beta, const float* state,
-                                               const float* o_norm, float* gated_io, void* out_xh, uint32_t* head_done,
-                                               const PolyTreeSpec16* d_tree,
-                                               int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
-                                               uint32_t head_done_stride = 1u, bool state_bf16 = false);
-
 /// Dispatch vectorized P=8 float4/bfloat4 fast_math q4_gdn_commit_all_layers_v2_kernel inside poly_gdn_commit_v2[_bf16]
 /// using a caller-prepared device layer table & residency arrays (zero poly_qwen4_fm compile).
 bool gdn_a10_commit_all_layers_v2_dispatch(const void* dev_layers, uint64_t path_lo, uint64_t path_hi,
@@ -305,6 +313,45 @@ bool gdn_a10_seqs_adjoint_flag_on() noexcept;
 
 /// Pure flag helper for STRATA_METAL_GDN_STATE_BF16 (respects test override, independent of hw_topo).
 bool gdn_state_bf16_flag_on() noexcept;
+
+/// MSL source for Apple10 vectorized P=8 float4 strict (fast_math=false) multi-sequence RO GDN kernel
+/// (dedicated library poly_gdn_ro_seqs_p8, kernel q4_gdn_state_reg_ro_128_seqs_p8_f4).
+const std::string& gdn_ro_seqs_p8_source();
+
+/// Flag helper for STRATA_METAL_GDN_RO_SEQS_P8 (override > explicit env > metal_tier_defaults_now().gdn_ro_seqs_p8):
+/// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
+/// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_GDN_RO_SEQS_P8=0/1 always wins.
+bool gdn_ro_seqs_p8_flag_on() noexcept;
+
+/// Dispatch q4_gdn_state_reg_ro_128_seqs_p8_f4 (FP32 state, s_dim == 128, n_seqs in 1..64, fast_math=false)
+/// using the caller's exact Metal Resources for identical ICB residency and dependency tracking.
+/// Returns false with 0 GPU side effects if any pointer is null/misaligned, shape invalid, or pipeline unavailable.
+bool gdn_ro_seqs_p8_dispatch(const float* ro_qkv, const float* ro_alpha, const float* ro_beta,
+                             const void* const* states, const int* first, const int* rows,
+                             float* out, int s_dim, int v_heads, int k_heads, int n_seqs,
+                             void* stream, const gpu::metal::Resources& res);
+
+/// Test-only counter incremented once per validated gdn_ro_seqs_p8_dispatch launch.
+uint64_t gdn_ro_seqs_p8_dispatch_count_for_test() noexcept;
+
+/// MSL source for strict (fast_math=false) multi-sequence RO GDN direct-FP16 Stage 1 + Stage 3 kernels
+/// (dedicated lazy library poly_gdn_ro_seqs_half).
+const std::string& gdn_ro_seqs_half_source();
+
+/// Bytes currently allocated in GdnSerialXhScratch (guaranteed 0 when STRATA_METAL_A10_SERIAL_FUSE is OFF or non-Apple10).
+size_t gdn_serial_xh_scratch_allocated_bytes() noexcept;
+
+/// Direct raw launcher for Stage 1 (conv/L2/gates) + Stage 2 (P=8 float4 strict scan) + Stage 3 (out_sigmoid -> FP16 out_xh).
+/// Caller supplies 16B-aligned out_xh. Returns false with 0 GPU dispatches if any guard fails.
+bool gdn_ro_seqs_to_half_raw(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                             const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
+                             float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
+                             const float* o_norm, float* gated_scratch, void* out_xh,
+                             int s_dim, int v_heads, int k_heads, int total_rows,
+                             float eps, void* stream);
+
+/// Test-only counter incremented once per validated gdn_ro_seqs_to_half_raw launch.
+uint64_t gdn_ro_seqs_to_half_dispatch_count_for_test() noexcept;
 
 /// Direct raw launcher for the winning 2-dispatch adjoint Tree16/linear GDN champion
 /// (poly_a10_gdn_conv_l2_gates_ro_tree16_tgsm + poly_a10_gdn_adjoint_s2_v2_p16[_bf16], fast_math=true).

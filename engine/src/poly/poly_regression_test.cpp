@@ -9,7 +9,9 @@
 // Builds tiny synthetic GGUF v3 files in a temporary directory and deletes them on exit; no model downloads needed.
 // Exit 0: all checks passed; 77: no GPU device available.
 #include "basinkv.hpp"
+#include "cuda_hw_topo.hpp"
 #include "engine.hpp"
+#include "gr_norm_q8_policy.hpp"
 #include "guesses.hpp"
 #include "basinkv_paged.hpp"
 #include "runtime.hpp"
@@ -20,7 +22,9 @@
 #include "qwen4_kv_nvfp4.hpp"
 #include "sampler.hpp"
 #include "inkling2_kernels.hpp"
+#include "ttrace.hpp"
 #include "vram_physical.hpp"
+#include "wide_mmvq.hpp"
 #include "strata/poly/cpu_topology.hpp"
 #include "strata/poly/kernels.hpp"
 #include "poly_stack_limit_decl.hpp"
@@ -100,6 +104,114 @@ struct Qwen4RoVerifyTestAccess {
         }
         e.bound_ = saved;
         return threw;
+    }
+#endif
+#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+    static size_t kv_rs(const Qwen4& e) { return e.kv_rs_; }
+    static bool q8_uses_2slab_cow(const Qwen4& e) {
+        if (e.kv_rs_ == 0 || e.kv_codes_slab_buf_idx_ == SIZE_MAX || e.kv_scales_slab_buf_idx_ == SIZE_MAX)
+            return false;
+        for (const auto& S : e.slots_) {
+            if (S.kc_buf_idx != SIZE_MAX || S.ks_buf_idx != SIZE_MAX ||
+                S.vc_buf_idx != SIZE_MAX || S.vs_buf_idx != SIZE_MAX)
+                return false;
+        }
+        return true;
+    }
+    static size_t kv_cow_buf_count(const Qwen4& e) {
+        size_t n = 0;
+        for (const auto& b : e.bufs_) n += b.kv_cow ? 1u : 0u;
+        return n;
+    }
+    static size_t vmm_unit_bytes(const Qwen4& e) {
+        return e.pool_on_ ? e.pg_ : e.grain_;
+    }
+    static bool verify_cow_suffix_zeroed(const Qwen4& e, int64_t suffix_row_from, int64_t suffix_row_to,
+                                         int64_t suffix_blk_from, int64_t suffix_blk_to) {
+        if (e.st_) {
+            if (cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(e.st_)) != cudaSuccess) return false;
+        }
+        auto all_zero_dev = [](const void* p, size_t bytes) -> bool {
+            if (!p || bytes == 0) return true;
+            std::vector<uint8_t> h(bytes, 0xFFu);
+            if (cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            for (uint8_t v : h)
+                if (v != 0) return false;
+            return true;
+        };
+        auto any_nonzero_dev = [](const void* p, size_t bytes) -> bool {
+            if (!p || bytes == 0) return false;
+            std::vector<uint8_t> h(bytes, 0u);
+            if (cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            for (uint8_t v : h)
+                if (v != 0) return true;
+            return false;
+        };
+        const int64_t nrows = suffix_row_to - suffix_row_from;
+        if (nrows > 0) {
+            if (e.kv_codes_slab_ && e.kv_scales_slab_ && e.kv_rs_ > 0) {
+                const size_t sp = e.kv_rs_ / 32 * sizeof(uint16_t);
+                if (suffix_row_from > 0 && !any_nonzero_dev(e.kv_codes_slab_, e.kv_rs_)) return false;
+                if (!all_zero_dev(e.kv_codes_slab_ + (size_t) suffix_row_from * e.kv_rs_,
+                                  (size_t) nrows * e.kv_rs_))
+                    return false;
+                if (!all_zero_dev((const uint8_t*) e.kv_scales_slab_ + (size_t) suffix_row_from * sp,
+                                  (size_t) nrows * sp))
+                    return false;
+            } else if (e.nvfp4_kv()) {
+                const size_t rb = e.nvfp4_row_bytes();
+                for (const auto& S : e.slots_) {
+                    if (!S.k_nvfp4 || !S.v_nvfp4) continue;
+                    if (suffix_row_from > 0 && S.il < e.n_layer_ && !any_nonzero_dev(S.k_nvfp4, rb)) return false;
+                    if (!all_zero_dev(S.k_nvfp4 + (size_t) suffix_row_from * rb, (size_t) nrows * rb)) return false;
+                    if (!all_zero_dev(S.v_nvfp4 + (size_t) suffix_row_from * rb, (size_t) nrows * rb)) return false;
+                }
+            }
+        }
+        const int64_t nblks = suffix_blk_to - suffix_blk_from;
+        if (nblks > 0) {
+            const size_t bb = e.idx_pool_block_bytes();
+            for (const auto& S : e.slots_) {
+                const void* ip = e.idx_pool_ptr(S);
+                if (!ip || e.blocks_[(size_t) S.il].idx_block <= 0) continue;
+                if (suffix_blk_from > 0 && !any_nonzero_dev(ip, bb)) return false;
+                if (!all_zero_dev((const uint8_t*) ip + (size_t) suffix_blk_from * bb, (size_t) nblks * bb))
+                    return false;
+            }
+        }
+        return true;
+    }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    static int8_t gr_up_scratch_latched(const Qwen4& e) noexcept { return e.gr_up_scratch_latched_; }
+    static bool has_gr_up_scratch(const Qwen4& e) noexcept {
+        return e.gr_inv_ != nullptr || e.gr_lob_ != nullptr || e.gr_wup_ != nullptr;
+    }
+    static size_t recheck_prompt_scratch_floats(Qwen4& e) {
+        const bool was_prompt = e.prompt_scratch_;
+        const int saved_rows = e.buf_rows_;
+        const size_t saved_at = e.scratch_at_;
+        float* saved_scratch = e.scratch_;
+        e.buf_rows_ = e.rows_;
+        e.scratch_ = nullptr;
+        e.scratch_at_ = 0;
+        e.shared_scratch();
+        e.assign_scratch();
+        const size_t need = e.scratch_at_;
+        e.scratch_ = saved_scratch;
+        e.buf_rows_ = saved_rows;
+        e.scratch_at_ = saved_at;
+        if (e.two_scratch_) {
+            e.use_scratch(was_prompt);
+        } else {
+            e.scratch_at_ = 0;
+            e.shared_scratch();
+            e.assign_scratch();
+        }
+        return need;
+    }
+    static void collect_dispatch_paths(const Qwen4& e, std::vector<DispatchPathState>& out) {
+        e.collect_arch_dispatch_paths(out);
     }
 #endif
 };
@@ -193,16 +305,30 @@ struct PinnedRowRingTestAccess {
     static void set_stage_override(Engine& e, size_t bytes) noexcept {
         e.row_ring_stage_override_ = bytes;
     }
+    static void set_pinned_park_min_bytes_override(Engine& e, size_t bytes) noexcept {
+        e.pinned_park_min_bytes_override_ = bytes;
+    }
     static bool has_ring(const Engine& e) noexcept {
         return e.row_ring_[0] != nullptr && e.row_ring_[1] != nullptr && e.row_ring_bytes_ > 0;
     }
     static size_t ring_bytes(const Engine& e) noexcept {
         return e.row_ring_bytes_;
     }
+    static bool has_pinned_park_pool(Engine& e) noexcept {
+        std::lock_guard<std::mutex> lk(e.pinned_park_pool_mu_);
+        return e.pinned_park_pool_ != nullptr;
+    }
     static size_t qwen4_kv_rs(const Engine& e) noexcept {
         const auto* q4 = dynamic_cast<const Qwen4*>(&e);
         return q4 ? q4->kv_rs_ : 0u;
     }
+#if defined(STRATA_POLY_HAS_KV_COW)
+    static size_t qwen4_cow_codes_sfx_cap(const Engine& e, int seq) noexcept {
+        const auto* q4 = dynamic_cast<const Qwen4*>(&e);
+        if (!q4 || q4->kv_codes_slab_buf_idx_ == SIZE_MAX) return 0u;
+        return e.kv_cow_buf_view(seq, q4->kv_codes_slab_buf_idx_).sfx_cap;
+    }
+#endif
     static bool save_spans(Engine& e, const std::vector<Span>& spans, uint8_t* dst,
                            size_t total_bytes, size_t stage_override = 0) {
         return e.save_spans_pinned(spans, dst, total_bytes, stage_override);
@@ -441,8 +567,11 @@ void write_synthetic_inkling2(const fs::path& model_path, bool mixed_odd_quant =
 }
 
 void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16, bool with_draft = false,
-                                 uint32_t idx_dim = 64, bool omit_vocab_meta = false, bool pad_4d = false) {
-    constexpr uint32_t kTrunk = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
+                                 uint32_t idx_dim = 64, bool omit_vocab_meta = false, bool pad_4d = false,
+                                 uint32_t n_qsa_layers = 1) {
+    const uint32_t n_qsa = std::max(1u, n_qsa_layers);
+    const uint32_t kTrunk = 1u + n_qsa;
+    constexpr uint32_t kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
     const uint32_t kLayers = with_draft ? (kTrunk + 1u) : kTrunk;
     constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
     constexpr uint32_t kHead = 16, kKv = 2, kDim = 256, kRot = 64;
@@ -474,12 +603,13 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
     m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
     m.add_u32("qwen4exp.ssm.inner_size", kDInner);
     m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
-    if (with_draft) {
-        m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u, 0u});
-        m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u, 0u});
-    } else {
-        m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u});
-        m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u});
+    {
+        std::vector<uint32_t> rec_layers(kLayers, 0u);
+        std::vector<uint32_t> comp_ratios(kLayers, 0u);
+        rec_layers[0] = 1u;
+        for (uint32_t il = 1; il < kTrunk; ++il) comp_ratios[il] = 4u;
+        m.add_u32_arr("qwen4exp.attention.recurrent_layers", rec_layers);
+        m.add_u32_arr("qwen4exp.attention.compress_ratios", comp_ratios);
     }
     m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
     m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
@@ -519,7 +649,7 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
             m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
             m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
             m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
-            if (il == 1) {
+            if (il < kTrunk) {
                 m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
                 m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
                 m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
@@ -1342,7 +1472,7 @@ struct StageNextTestAccess {
         uint8_t* saved_s1 = L.slot[1];
         const auto saved_mirror = e.mirror_of_;
         const auto saved_dropped = e.host_dropped_;
-        const bool saved_pages_dropped = e.host_pages_dropped_;
+        const bool saved_pages_dropped = e.host_pages_dropped_.load(std::memory_order_relaxed);
         const bool saved_soft = e.soft_mmap_;
         const bool saved_bp = e.bounded_pinned_;
         const auto saved_kept = e.kept_;
@@ -1354,7 +1484,7 @@ struct StageNextTestAccess {
         e.bounded_pinned_ = false;
         e.kept_.clear();
         e.host_dropped_.clear();
-        e.host_pages_dropped_ = false;
+        e.host_pages_dropped_.store(false, std::memory_order_relaxed);
         e.mirror_of_.assign(total, nullptr);
         // Expert 1 is in pinned mirror_of_; expert 0 is not.
         e.mirror_of_[(size_t) il * ne + 1] = &dummy_mirror_byte;
@@ -1371,7 +1501,7 @@ struct StageNextTestAccess {
         L.slot[1] = saved_s1;
         e.mirror_of_ = saved_mirror;
         e.host_dropped_ = saved_dropped;
-        e.host_pages_dropped_ = saved_pages_dropped;
+        e.host_pages_dropped_.store(saved_pages_dropped, std::memory_order_relaxed);
         e.soft_mmap_ = saved_soft;
         e.bounded_pinned_ = saved_bp;
         e.kept_ = saved_kept;
@@ -2337,6 +2467,2001 @@ void test_cuda_pinned_row_ring_parity(const fs::path& qwen4_s128_path) {
 }  // namespace
 #endif
 
+#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+namespace {
+
+void test_cuda_cow_pinned_ring_and_pinned_park(const fs::path& tmp_dir) {
+    // Env parser & tier tri-state unit checks (no GPU work).
+    bool mib_parse_ok = true;
+    {
+        struct ScopedTierRestore {
+            cuda_detail::CudaTierDefaults saved = cuda_detail::active_cuda_tier_defaults();
+            ScopedTierRestore() { cuda_detail::set_active_cuda_tier_defaults(cuda_detail::CudaTierDefaults{}); }
+            ~ScopedTierRestore() { cuda_detail::set_active_cuda_tier_defaults(saved); }
+        } tier_restore;
+
+        for (const char* bad : {static_cast<const char*>(nullptr), "", "   ", "0", "-1", "abc", "16m",
+                                "999999999999999999999999"}) {
+            mib_parse_ok = mib_parse_ok && Engine::parse_cuda_pinned_park_mib_env(bad) == 0;
+        }
+        mib_parse_ok = mib_parse_ok &&
+                       Engine::parse_cuda_pinned_park_mib_env("1") == 1 &&
+                       Engine::parse_cuda_pinned_park_mib_env(" 256 ") == 256 &&
+                       Engine::parse_cuda_pinned_park_mib_env("2048") == 2048 &&
+                       Engine::parse_cuda_pinned_park_mib_env("200000") == 131072;
+        {
+            ScopedEnv off("STRATA_POLY_CUDA_PINNED_PARK", nullptr);
+            mib_parse_ok = mib_parse_ok && !Engine::cuda_pinned_park_enabled();
+        }
+        for (const char* on : {"1", "true", "ON", " yes "}) {
+            ScopedEnv e("STRATA_POLY_CUDA_PINNED_PARK", on);
+            mib_parse_ok = mib_parse_ok && Engine::cuda_pinned_park_enabled();
+        }
+        for (const char* bad : {"0", "false", "off", "no", "2", "1abc"}) {
+            ScopedEnv e("STRATA_POLY_CUDA_PINNED_PARK", bad);
+            mib_parse_ok = mib_parse_ok && !Engine::cuda_pinned_park_enabled();
+        }
+
+        // Active tier auto-promotion tri-state & default budget cap checks.
+        cuda_detail::CudaTierDefaults d_tier{};
+        d_tier.cuda_pinned_park = true;
+        d_tier.cuda_pinned_park_mib = 1024;
+        cuda_detail::set_active_cuda_tier_defaults(d_tier);
+        {
+            ScopedEnv unset("STRATA_POLY_CUDA_PINNED_PARK", nullptr);
+            mib_parse_ok = mib_parse_ok && Engine::cuda_pinned_park_enabled();
+        }
+        {
+            ScopedEnv empty("STRATA_POLY_CUDA_PINNED_PARK", "");
+            mib_parse_ok = mib_parse_ok && Engine::cuda_pinned_park_enabled();
+        }
+        for (const char* off : {"0", "false", "off", "no"}) {
+            ScopedEnv e("STRATA_POLY_CUDA_PINNED_PARK", off);
+            mib_parse_ok = mib_parse_ok && !Engine::cuda_pinned_park_enabled();
+        }
+        {
+            ScopedEnv on("STRATA_POLY_CUDA_PINNED_PARK", "1");
+            mib_parse_ok = mib_parse_ok && Engine::cuda_pinned_park_enabled();
+        }
+        mib_parse_ok = mib_parse_ok &&
+                       cuda_detail::resolve_cuda_pinned_park_default_mib(4096, nullptr, 1024) == 1024 &&
+                       cuda_detail::resolve_cuda_pinned_park_default_mib(4096, "", 1024) == 1024 &&
+                       cuda_detail::resolve_cuda_pinned_park_default_mib(512, nullptr, 1024) == 512 &&
+                       cuda_detail::resolve_cuda_pinned_park_default_mib(0, nullptr, 1024) == 0 &&
+                       cuda_detail::resolve_cuda_pinned_park_default_mib(4096, "1", 1024) == 4096;
+    }
+    expect(mib_parse_ok,
+           "CUDA pinned park: env parsers & tier tri-state handle default-OFF, rollback, and 1024 MiB cap");
+
+    const fs::path model_path = tmp_dir / "qwen4_cuda_fast_park_4qsa.gguf";
+    write_synthetic_qwen4_nvfp4(model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64,
+                                /*omit_vocab_meta=*/false, /*pad_4d=*/false, /*n_qsa_layers=*/4);
+
+    auto eval_all = [](Engine& e, const std::vector<int32_t>& toks) {
+        const size_t chunk = static_cast<size_t>(std::max<int>(1, e.max_rows()));
+        for (size_t i = 0; i < toks.size();) {
+            const int take = static_cast<int>(std::min(chunk, toks.size() - i));
+            e.eval(toks.data() + i, take, false);
+            i += static_cast<size_t>(take);
+        }
+    };
+
+    // 1. STRATA_POLY_CUDA_COW_PINNED_RING=1 parity on 4-QSA Q8_0 and (SM80+) NVFP4 KV_COW (save crossing pfx_len,
+    //    full/sub-slice load, dev_row_base==0 boundary, and materialize on first < pfx_len).
+    int cow_dev = 0, cow_major = 0;
+    const bool cow_sm80_ok =
+        cudaGetDevice(&cow_dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&cow_major, cudaDevAttrComputeCapabilityMajor, cow_dev) == cudaSuccess &&
+        cow_major >= 8;
+    for (const KvFmt fmt : {KvFmt::kQ8_0, KvFmt::kNvfp4}) {
+        if (fmt == KvFmt::kNvfp4 && !cow_sm80_ok) continue;
+        const char* fmt_name = (fmt == KvFmt::kNvfp4) ? "NVFP4" : "Q8_0";
+        bool cow_ring_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            ScopedEnv env_cidx("STRATA_POLY_COMPACT_IDX_SAVE", "1");
+            ScopedEnv env_ring("STRATA_POLY_PINNED_ROW_RING", "1");
+            ScopedEnv env_cow_ring_off("STRATA_POLY_CUDA_COW_PINNED_RING", "0");
+            ScopedEnv env_cow("STRATA_POLY_CUDA_KV_COW", "1");
+
+            Options o;
+            o.model = model_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.threads = 2;
+            o.draft = false;
+            o.graphs = false;
+            o.kv_grow = true;
+            o.batch = 2;
+            o.kv_format = fmt;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+            auto eng = Engine::open(o);
+            if (!eng->supports_kv_cow_prefix()) throw std::runtime_error("KV CoW not enabled");
+            PinnedRowRingTestAccess::set_stage_override(*eng, 4096u);
+
+            constexpr int64_t kPfx = 24;
+            constexpr int64_t kTotal = 38;
+            std::vector<int32_t> prompt((size_t) kTotal), alt_prompt((size_t) kTotal);
+            for (int64_t i = 0; i < kTotal; ++i) {
+                prompt[(size_t) i] = (int32_t) ((i * 7 + 3) % 60 + 1);
+                alt_prompt[(size_t) i] = (int32_t) ((i * 13 + 29) % 60 + 1);
+            }
+            eng->bind(0);
+            eval_all(*eng, prompt);
+            std::vector<uint8_t> state_ref(eng->state_bytes());
+            eng->save_state(state_ref.data());
+            const uint64_t slab_id = eng->capture_kv_cow_prefix_keep_live(kPfx);
+            if (slab_id == 0 || eng->kv_cow_bound_len() != kPfx) throw std::runtime_error("capture_kv_cow_prefix failed");
+
+            const size_t rb = eng->row_bytes();
+            auto cmp_save = [&](int64_t first, int64_t n, std::vector<uint8_t>& out_ring) -> bool {
+                std::vector<uint8_t> leg((size_t) n * rb, 0xCCu);
+                out_ring.assign((size_t) n * rb, 0xDDu);
+                eng->save_rows(first, n, leg.data());
+                {
+                    ScopedEnv on("STRATA_POLY_CUDA_COW_PINNED_RING", "1");
+                    eng->save_rows(first, n, out_ring.data());
+                }
+                return std::memcmp(leg.data(), out_ring.data(), leg.size()) == 0;
+            };
+            std::vector<uint8_t> full_ring, cross_ring, sfx_ring, pfx_ring, tiny_ring;
+            const bool saves_ok = cmp_save(0, kTotal, full_ring) &&
+                                  cmp_save(8, 26, cross_ring) &&
+                                  cmp_save(kPfx, kTotal - kPfx, sfx_ring) &&
+                                  cmp_save(0, 20, pfx_ring) &&
+                                  cmp_save(0, 2, tiny_ring);
+
+            // Reference logits via legacy load_rows on suffix [kPfx, kTotal).
+            const int seq0 = 0;
+            const int32_t dec_tok = 19;
+            eng->bind(1);
+            eval_all(*eng, alt_prompt);
+            std::vector<uint8_t> alt_rows((size_t) kTotal * rb);
+            eng->save_rows(0, kTotal, alt_rows.data());
+            eng->bind(0);
+            eng->step(&seq0, &dec_tok, 1);
+            const std::vector<float> ref_logits(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
+
+            auto check_load_exact = [&](const char* what, const std::vector<uint8_t>& src,
+                                        int64_t from, int64_t count, int64_t first, int64_t n,
+                                        bool expect_still_cow) -> bool {
+                eng->load_rows(alt_rows.data(), 0, kTotal, first, n);
+                {
+                    ScopedEnv on("STRATA_POLY_CUDA_COW_PINNED_RING", "1");
+                    eng->load_rows(src.data(), from, count, first, n);
+                }
+                if (expect_still_cow && eng->kv_cow_bound_id() != slab_id) {
+                    std::fprintf(stderr, "  COW pinned ring %s (%s) lost CoW binding\n", fmt_name, what);
+                    return false;
+                }
+                std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
+                eng->save_rows(0, kTotal, rb_buf.data());
+                if (std::memcmp(rb_buf.data(), full_ring.data(), full_ring.size()) != 0) {
+                    std::fprintf(stderr, "  COW pinned ring %s (%s) bytes mismatch\n", fmt_name, what);
+                    return false;
+                }
+                eng->load_state(state_ref.data(), kTotal);
+                eng->step(&seq0, &dec_tok, 1);
+                if (std::memcmp(eng->logits_of(0), ref_logits.data(), (size_t) eng->n_vocab() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "  COW pinned ring %s (%s) logits mismatch\n", fmt_name, what);
+                    return false;
+                }
+                return true;
+            };
+            const bool loads_ok =
+                check_load_exact("sfx_dev0", full_ring, 0, kTotal, kPfx, kTotal - kPfx, true) &&
+                check_load_exact("sfx_partial", cross_ring, 8, 26, 26, 8, true) &&
+                check_load_exact("sfx_only_buf", sfx_ring, kPfx, kTotal - kPfx, kPfx, kTotal - kPfx, true) &&
+                check_load_exact("materialize_below_pfx", full_ring, 0, kTotal, 10, kTotal - 10, false);
+
+            cow_ring_ok = saves_ok && loads_ok;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  CUDA COW pinned ring (%s) test threw: %s\n", fmt_name, e.what());
+        }
+        const std::string cow_label = std::string("CUDA COW pinned ring: 4-QSA ") + fmt_name +
+                                      " cross-pfx save, full/partial/dev0 load, and materialize 0-bit exact";
+        expect(cow_ring_ok, cow_label.c_str());
+    }
+
+    // 2. STRATA_POLY_CUDA_PINNED_PARK=1 parity for BOTH default COMPACT_IDX_SAVE=0 (full-block idx_pool)
+    //    AND COMPACT_IDX_SAVE=1 (compact slice idx_pool), across nocow and cow_active at non-aligned length
+    //    kTotal=38 (38 % 4 = 2 != 3, so block 8 trailing slices are preserved cleanly), plus pool cap/reuse.
+    for (const int cidx_mode : {0, 1}) {
+        bool pinned_park_ok = false;
+        try {
+            // Pin autotune OFF around default-OFF checks so this test is deterministic on sm89-24g-linux-resident.
+            struct ScopedAutotuneOff {
+                ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(0); }
+                ~ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(-1); }
+            } at_off;
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            ScopedEnv env_cidx("STRATA_POLY_COMPACT_IDX_SAVE", cidx_mode ? "1" : "0");
+            ScopedEnv env_cow("STRATA_POLY_CUDA_KV_COW", "1");
+            ScopedEnv env_park_off("STRATA_POLY_CUDA_PINNED_PARK", nullptr);
+            ScopedEnv env_park_mib("STRATA_POLY_CUDA_PINNED_PARK_MIB", "64");
+
+            Options o;
+            o.model = model_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.threads = 2;
+            o.draft = false;
+            o.graphs = false;
+            o.kv_grow = true;
+            o.batch = 1;
+            o.kv_format = KvFmt::kQ8_0;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+            auto eng = Engine::open(o);
+            PinnedRowRingTestAccess::set_pinned_park_min_bytes_override(*eng, 1u);
+
+            constexpr int64_t kTotal = 38;  // 38 % idx_block(4) == 2 != 3 (exercises final completed block 8)
+            constexpr int64_t kPfx = 24;
+            std::vector<int32_t> prompt((size_t) kTotal), alt_prompt((size_t) kTotal);
+            for (int64_t i = 0; i < kTotal; ++i) {
+                prompt[(size_t) i] = (int32_t) ((i * 7 + 3) % 60 + 1);
+                alt_prompt[(size_t) i] = (int32_t) ((i * 13 + 29) % 60 + 1);
+            }
+            const int seq0 = 0;
+            const int32_t dec_tok = 19;
+            const size_t rb = eng->row_bytes();
+
+            // Expected flat byte size: KV (4096 + 256 per row) + 4 QSA slots (compact vs full completed blocks).
+            auto expected_flat_bytes = [&](int64_t first, int64_t n) -> size_t {
+                const size_t kv_bytes = static_cast<size_t>(n) * (4096u + 256u);
+                if (cidx_mode != 0) {
+                    return kv_bytes + 4u * static_cast<size_t>(n) * ((64u / 4u) * sizeof(float));
+                }
+                const int64_t b0 = (first + 4) / 4 - 1;
+                const int64_t b1 = (first + n) / 4;
+                const int64_t nb = (b0 >= 0 && b1 > b0) ? (b1 - b0) : 0;
+                return kv_bytes + 4u * static_cast<size_t>(nb) * (64u * sizeof(float));
+            };
+
+            // Default-OFF check (eligible Q8_0 Qwen4 reports supports_pinned_park() == true, disabled by default).
+            const bool default_off_ok =
+                eng->supports_pinned_park() &&
+                eng->pinned_park_flat_bytes(0, kTotal) == 0 &&
+                eng->alloc_pinned_park_buffer(4096u).ptr == nullptr;
+
+            ScopedEnv env_park_on("STRATA_POLY_CUDA_PINNED_PARK", "1");
+            eng->set_pinned_park_budget_mib(64);
+
+            // 2a. nocow full & sub-slice roundtrip (multi-block idx_pool: 38 tokens -> 9 completed blocks).
+            eval_all(*eng, prompt);
+            std::vector<uint8_t> state_ref(eng->state_bytes());
+            eng->save_state(state_ref.data());
+            std::vector<uint8_t> ref_rows((size_t) kTotal * rb);
+            eng->save_rows(0, kTotal, ref_rows.data());
+            eng->step(&seq0, &dec_tok, 1);
+            const std::vector<float> ref_logits(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
+
+            const size_t fb_full = eng->pinned_park_flat_bytes(0, kTotal);
+            const size_t fb_part = eng->pinned_park_flat_bytes(7, 24);
+            auto a_full = eng->alloc_pinned_park_buffer(fb_full);
+            auto a_part = eng->alloc_pinned_park_buffer(fb_part);
+            bool nocow_ok = default_off_ok && fb_full == expected_flat_bytes(0, kTotal) &&
+                            fb_part == expected_flat_bytes(7, 24) &&
+                            a_full.ptr && a_part.ptr &&
+                            eng->save_rows_flat_pinned(0, kTotal, a_full.ptr) &&
+                            eng->save_rows_flat_pinned(7, 24, a_part.ptr);
+            if (nocow_ok) {
+                eng->reset();
+                eval_all(*eng, alt_prompt);
+                eng->reset();
+                nocow_ok = eng->load_rows_flat_pinned(a_full.ptr, 0, kTotal, 0, 15) &&
+                           eng->load_rows_flat_pinned(a_full.ptr, 0, kTotal, 15, kTotal - 15);
+                std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
+                eng->save_rows(0, kTotal, rb_buf.data());
+                eng->load_state(state_ref.data(), kTotal);
+                eng->step(&seq0, &dec_tok, 1);
+                nocow_ok = nocow_ok &&
+                           std::memcmp(rb_buf.data(), ref_rows.data(), ref_rows.size()) == 0 &&
+                           std::memcmp(eng->logits_of(0), ref_logits.data(),
+                                       (size_t) eng->n_vocab() * sizeof(float)) == 0;
+            }
+            if (nocow_ok) {
+                std::vector<uint8_t> alt_rows((size_t) kTotal * rb);
+                eng->reset();
+                eval_all(*eng, alt_prompt);
+                eng->save_rows(0, kTotal, alt_rows.data());
+                eng->load_rows(ref_rows.data(), 0, kTotal, 0, kTotal);
+                eng->load_rows(alt_rows.data(), 0, kTotal, 11, 16);
+                nocow_ok = nocow_ok && eng->load_rows_flat_pinned(a_part.ptr, 7, 24, 11, 16);
+                std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
+                eng->save_rows(0, kTotal, rb_buf.data());
+                eng->load_state(state_ref.data(), kTotal);
+                eng->step(&seq0, &dec_tok, 1);
+                nocow_ok = nocow_ok &&
+                           std::memcmp(rb_buf.data(), ref_rows.data(), ref_rows.size()) == 0 &&
+                           std::memcmp(eng->logits_of(0), ref_logits.data(),
+                                       (size_t) eng->n_vocab() * sizeof(float)) == 0;
+            }
+            // Out-of-range block sub-slice rejection for non-compact mode (0-block save [0, 3) cannot load [0, 4)).
+            if (nocow_ok && cidx_mode == 0) {
+                const size_t fb_tiny = eng->pinned_park_flat_bytes(0, 3);
+                auto a_tiny = eng->alloc_pinned_park_buffer(fb_tiny);
+                nocow_ok = fb_tiny == expected_flat_bytes(0, 3) && a_tiny.ptr &&
+                           eng->save_rows_flat_pinned(0, 3, a_tiny.ptr) &&
+                           !eng->load_rows_flat_pinned(a_tiny.ptr, 0, 3, 0, 4);
+                if (a_tiny.ptr && a_tiny.deleter) a_tiny.deleter(a_tiny.ptr, a_tiny.bytes);
+            }
+            if (a_full.ptr && a_full.deleter) a_full.deleter(a_full.ptr, a_full.bytes);
+            if (a_part.ptr && a_part.deleter) a_part.deleter(a_part.ptr, a_part.bytes);
+
+            // 2b. cow_active roundtrip crossing pfx_len=24 (full, suffix sub-slice, and materialize).
+            bool cow_ok = nocow_ok;
+            if (cow_ok) {
+                eng->reset();
+                eval_all(*eng, alt_prompt);
+                std::vector<uint8_t> alt_rows((size_t) kTotal * rb);
+                eng->save_rows(0, kTotal, alt_rows.data());
+                eng->reset();
+                eval_all(*eng, prompt);
+                const uint64_t slab_id = eng->capture_kv_cow_prefix_keep_live(kPfx);
+                cow_ok = slab_id != 0 && eng->kv_cow_bound_len() == kPfx;
+                if (cow_ok) {
+                    const size_t fb_cow_full = eng->pinned_park_flat_bytes(0, kTotal);
+                    const size_t fb_cow_cross = eng->pinned_park_flat_bytes(7, kTotal - 7);
+                    auto ac_full = eng->alloc_pinned_park_buffer(fb_cow_full);
+                    auto ac_cross = eng->alloc_pinned_park_buffer(fb_cow_cross);
+                    cow_ok = fb_cow_full == expected_flat_bytes(0, kTotal) &&
+                             fb_cow_cross == expected_flat_bytes(7, kTotal - 7) &&
+                             ac_full.ptr && ac_cross.ptr &&
+                             eng->save_rows_flat_pinned(0, kTotal, ac_full.ptr) &&
+                             eng->save_rows_flat_pinned(7, kTotal - 7, ac_cross.ptr);
+                    if (cow_ok) {
+                        eng->load_rows(alt_rows.data(), 0, kTotal, kPfx, kTotal - kPfx);
+                        cow_ok = eng->load_rows_flat_pinned(ac_full.ptr, 0, kTotal, kPfx, kTotal - kPfx) &&
+                                 eng->kv_cow_bound_id() == slab_id;
+                        std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
+                        eng->save_rows(0, kTotal, rb_buf.data());
+                        eng->load_state(state_ref.data(), kTotal);
+                        eng->step(&seq0, &dec_tok, 1);
+                        cow_ok = cow_ok &&
+                                 std::memcmp(rb_buf.data(), ref_rows.data(), ref_rows.size()) == 0 &&
+                                 std::memcmp(eng->logits_of(0), ref_logits.data(),
+                                             (size_t) eng->n_vocab() * sizeof(float)) == 0;
+                    }
+                    if (cow_ok) {
+                        eng->load_rows(alt_rows.data(), 0, kTotal, 29, 9);
+                        cow_ok = eng->load_rows_flat_pinned(ac_cross.ptr, 7, kTotal - 7, 29, 9) &&
+                                 eng->kv_cow_bound_id() == slab_id;
+                        std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
+                        eng->save_rows(0, kTotal, rb_buf.data());
+                        eng->load_state(state_ref.data(), kTotal);
+                        eng->step(&seq0, &dec_tok, 1);
+                        cow_ok = cow_ok &&
+                                 std::memcmp(rb_buf.data(), ref_rows.data(), ref_rows.size()) == 0 &&
+                                 std::memcmp(eng->logits_of(0), ref_logits.data(),
+                                             (size_t) eng->n_vocab() * sizeof(float)) == 0;
+                    }
+                    if (cow_ok) {
+                        // Restore crossing below pfx_len triggers materialize and stays 0-bit exact.
+                        eng->load_rows(alt_rows.data(), 0, kTotal, 10, kTotal - 10);
+                        cow_ok = eng->load_rows_flat_pinned(ac_full.ptr, 0, kTotal, 10, kTotal - 10);
+                        std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
+                        eng->save_rows(0, kTotal, rb_buf.data());
+                        eng->load_state(state_ref.data(), kTotal);
+                        eng->step(&seq0, &dec_tok, 1);
+                        cow_ok = cow_ok &&
+                                 std::memcmp(rb_buf.data(), ref_rows.data(), ref_rows.size()) == 0 &&
+                                 std::memcmp(eng->logits_of(0), ref_logits.data(),
+                                             (size_t) eng->n_vocab() * sizeof(float)) == 0;
+                    }
+                    if (ac_full.ptr && ac_full.deleter) ac_full.deleter(ac_full.ptr, ac_full.bytes);
+                    if (ac_cross.ptr && ac_cross.deleter) ac_cross.deleter(ac_cross.ptr, ac_cross.bytes);
+                }
+            }
+
+            // 2c. Arena budget cap, reuse, and interval coalescing check (once on default compact_idx=0).
+            bool pool_ok = cow_ok;
+            if (pool_ok && cidx_mode == 0) {
+                ScopedEnv tight_mib("STRATA_POLY_CUDA_PINNED_PARK_MIB", "1");
+                eng->set_pinned_park_budget_mib(1);
+                constexpr size_t k600K = size_t(600) << 10;
+                constexpr size_t k500K = size_t(500) << 10;
+                constexpr size_t k400K = size_t(400) << 10;
+                constexpr size_t k900K = size_t(900) << 10;
+                auto b1 = eng->alloc_pinned_park_buffer(k600K);
+                auto b2 = eng->alloc_pinned_park_buffer(k600K);
+                uint8_t* p1 = b1.ptr;
+                pool_ok = b1.ptr != nullptr && b2.ptr == nullptr;
+                if (b1.ptr && b1.deleter) b1.deleter(b1.ptr, b1.bytes);
+                auto b3 = eng->alloc_pinned_park_buffer(k500K);
+                pool_ok = pool_ok && b3.ptr != nullptr && b3.ptr == p1;
+                if (b3.ptr && b3.deleter) b3.deleter(b3.ptr, b3.bytes);
+                // Two adjacent 400 KiB allocations released in order must coalesce to satisfy a 900 KiB request.
+                auto c1 = eng->alloc_pinned_park_buffer(k400K);
+                auto c2 = eng->alloc_pinned_park_buffer(k400K);
+                auto c3 = eng->alloc_pinned_park_buffer(k400K);
+                uint8_t* cp1 = c1.ptr;
+                pool_ok = pool_ok && c1.ptr != nullptr && c2.ptr != nullptr && c3.ptr == nullptr;
+                if (c1.ptr && c1.deleter) c1.deleter(c1.ptr, c1.bytes);
+                if (c2.ptr && c2.deleter) c2.deleter(c2.ptr, c2.bytes);
+                auto c4 = eng->alloc_pinned_park_buffer(k900K);
+                pool_ok = pool_ok && c4.ptr != nullptr && c4.ptr == cp1;
+                if (c4.ptr && c4.deleter) c4.deleter(c4.ptr, c4.bytes);
+                // Explicit "0" uses engine default budget; invalid non-numeric values fail closed (0).
+                {
+                    ScopedEnv zero_mib("STRATA_POLY_CUDA_PINNED_PARK_MIB", "0");
+                    eng->set_pinned_park_budget_mib(1);
+                    auto z1 = eng->alloc_pinned_park_buffer(k600K);
+                    pool_ok = pool_ok && z1.ptr != nullptr;
+                    if (z1.ptr && z1.deleter) z1.deleter(z1.ptr, z1.bytes);
+                }
+                {
+                    ScopedEnv bad_mib("STRATA_POLY_CUDA_PINNED_PARK_MIB", "abc");
+                    eng->set_pinned_park_budget_mib(1);
+                    auto z2 = eng->alloc_pinned_park_buffer(k600K);
+                    pool_ok = pool_ok && z2.ptr == nullptr;
+                    if (z2.ptr && z2.deleter) z2.deleter(z2.ptr, z2.bytes);
+                }
+                // Live tier-autotune tri-state & bounded budget cap checks (1 MiB tier cap vs 2 MiB explicit override).
+                {
+                    struct ScopedTierRestore {
+                        cuda_detail::CudaTierDefaults saved = cuda_detail::active_cuda_tier_defaults();
+                        ~ScopedTierRestore() { cuda_detail::set_active_cuda_tier_defaults(saved); }
+                    } tier_restore;
+                    cuda_detail::CudaTierDefaults d_tier{};
+                    d_tier.cuda_pinned_park = true;
+                    d_tier.cuda_pinned_park_mib = 1;
+                    cuda_detail::set_active_cuda_tier_defaults(d_tier);
+
+                    ScopedEnv park_unset("STRATA_POLY_CUDA_PINNED_PARK", nullptr);
+                    ScopedEnv mib_unset("STRATA_POLY_CUDA_PINNED_PARK_MIB", nullptr);
+                    pool_ok = pool_ok && Engine::cuda_pinned_park_enabled();
+                    eng->set_pinned_park_budget_mib(2);
+                    auto t1 = eng->alloc_pinned_park_buffer(k600K);
+                    auto t2 = eng->alloc_pinned_park_buffer(k600K);
+                    pool_ok = pool_ok && t1.ptr != nullptr && t2.ptr == nullptr;
+                    if (t1.ptr && t1.deleter) t1.deleter(t1.ptr, t1.bytes);
+                    if (t2.ptr && t2.deleter) t2.deleter(t2.ptr, t2.bytes);
+
+                    // Explicit STRATA_POLY_CUDA_PINNED_PARK_MIB=2 overrides the 1 MiB tier cap.
+                    {
+                        ScopedEnv mib_ovr("STRATA_POLY_CUDA_PINNED_PARK_MIB", "2");
+                        eng->set_pinned_park_budget_mib(2);
+                        auto m1 = eng->alloc_pinned_park_buffer(k600K);
+                        auto m2 = eng->alloc_pinned_park_buffer(k600K);
+                        pool_ok = pool_ok && m1.ptr != nullptr && m2.ptr != nullptr;
+                        if (m1.ptr && m1.deleter) m1.deleter(m1.ptr, m1.bytes);
+                        if (m2.ptr && m2.deleter) m2.deleter(m2.ptr, m2.bytes);
+                    }
+                    // Explicit STRATA_POLY_CUDA_PINNED_PARK=1 (MIB unset) preserves legacy min(def, 4096) = 2 MiB.
+                    {
+                        ScopedEnv park_exp("STRATA_POLY_CUDA_PINNED_PARK", "1");
+                        eng->set_pinned_park_budget_mib(2);
+                        auto e1 = eng->alloc_pinned_park_buffer(k600K);
+                        auto e2 = eng->alloc_pinned_park_buffer(k600K);
+                        pool_ok = pool_ok && e1.ptr != nullptr && e2.ptr != nullptr;
+                        if (e1.ptr && e1.deleter) e1.deleter(e1.ptr, e1.bytes);
+                        if (e2.ptr && e2.deleter) e2.deleter(e2.ptr, e2.bytes);
+                    }
+                    // Zero default budget allocates 0 B even when tier auto-promotes pinned park.
+                    eng->set_pinned_park_budget_mib(0);
+                    auto z0 = eng->alloc_pinned_park_buffer(4096u);
+                    pool_ok = pool_ok && z0.ptr == nullptr;
+                    if (z0.ptr && z0.deleter) z0.deleter(z0.ptr, z0.bytes);
+
+                    // Explicit STRATA_POLY_CUDA_PINNED_PARK=0 rolls back cleanly under active tier autotune.
+                    {
+                        ScopedEnv park_zero("STRATA_POLY_CUDA_PINNED_PARK", "0");
+                        eng->set_pinned_park_budget_mib(2);
+                        pool_ok = pool_ok && !Engine::cuda_pinned_park_enabled() &&
+                                  eng->pinned_park_flat_bytes(0, kTotal) == 0 &&
+                                  eng->alloc_pinned_park_buffer(4096u).ptr == nullptr;
+                    }
+                }
+            }
+
+            pinned_park_ok = pool_ok;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  CUDA pinned park (compact_idx=%d) test threw: %s\n", cidx_mode, e.what());
+        }
+        const std::string label =
+            std::string("CUDA pinned park (compact_idx=") + (cidx_mode ? "1" : "0") +
+            "): nocow + cow_active flat roundtrip (non-aligned kTotal=38, full/sub-slice/materialize) 0-bit exact";
+        expect(pinned_park_ok, label.c_str());
+    }
+
+    // 3. Warm multi-wave CoW VMM suffix-growth regression (PR #1298):
+    //    On CUDA VMM (kv_grow=true, batch=2 => kKvGrowBatch=1024), a reused sequence slot from an earlier
+    //    short-suffix wave retains 0 < cs_view.sfx_cap (4 MiB = 1024 rows) < kBigSfx * kv_rs_ across reset() +
+    //    mount_kv_cow_prefix(). Restoring a larger suffix (kBigSfx = 1202 > 1024) via load_rows_flat_pinned()
+    //    must grow VMM inside cover(first + n) rather than failing prematurely in Phase 1, and stay 0-bit exact
+    //    across suffix-only, full-buffer, and partial sub-slice restores for both COMPACT_IDX_SAVE=0 and =1.
+    for (const int cidx_mode : {0, 1}) {
+        bool warm_cow_grow_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            ScopedEnv env_cidx("STRATA_POLY_COMPACT_IDX_SAVE", cidx_mode ? "1" : "0");
+            ScopedEnv env_cow("STRATA_POLY_CUDA_KV_COW", "1");
+            ScopedEnv env_park_on("STRATA_POLY_CUDA_PINNED_PARK", "1");
+            ScopedEnv env_park_mib("STRATA_POLY_CUDA_PINNED_PARK_MIB", "64");
+
+            Options o;
+            o.model = model_path.string();
+            o.max_context = 2048;
+            o.prompt_batch = 64;
+            o.threads = 2;
+            o.draft = false;
+            o.graphs = false;
+            o.kv_grow = true;
+            o.batch = 2;
+            o.kv_format = KvFmt::kQ8_0;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+            auto eng = Engine::open(o);
+            if (!eng->supports_kv_cow_prefix()) throw std::runtime_error("KV CoW not enabled");
+            PinnedRowRingTestAccess::set_pinned_park_min_bytes_override(*eng, 1u);
+            eng->set_pinned_park_budget_mib(64);
+
+            const size_t kv_rs = PinnedRowRingTestAccess::qwen4_kv_rs(*eng);
+            if (kv_rs == 0) throw std::runtime_error("expected interleaved Q8_0 kv_rs > 0");
+
+            constexpr int64_t kPfx = 24;
+            constexpr int64_t kBigSfx = 1202;  // > kKvGrowBatch (1024); kTotal = 1226 (1226 % 4 == 2)
+            constexpr int64_t kTotal = kPfx + kBigSfx;
+            constexpr int64_t kSubOff = 64;
+            std::vector<int32_t> prompt((size_t) kTotal);
+            for (int64_t i = 0; i < kTotal; ++i) {
+                prompt[(size_t) i] = (int32_t) ((i * 7 + 3) % 60 + 1);
+            }
+            const std::vector<int32_t> pfx_toks(prompt.begin(), prompt.begin() + kPfx);
+            const std::vector<int32_t> sfx_toks(prompt.begin() + kPfx, prompt.end());
+            const std::vector<int32_t> short_sfx = {31, 17, 43, 11, 53, 23, 37, 29};
+
+            const int seq0 = 0;
+            const int seq1 = 1;
+            const int32_t dec_tok = 19;
+            const size_t rb = eng->row_bytes();
+
+            // seq 0: evaluate prefix + large suffix, capture CoW slab at kPfx, save both flat_pinned blobs + reference.
+            eng->bind(seq0);
+            eval_all(*eng, pfx_toks);
+            std::vector<uint8_t> pfx_state(eng->state_bytes());
+            eng->save_state(pfx_state.data());
+            eval_all(*eng, sfx_toks);
+            std::vector<uint8_t> state_ref(eng->state_bytes());
+            eng->save_state(state_ref.data());
+
+            const uint64_t slab_id = eng->capture_kv_cow_prefix_keep_live(kPfx);
+            if (slab_id == 0 || eng->kv_cow_bound_len() != kPfx) {
+                throw std::runtime_error("capture_kv_cow_prefix_keep_live failed");
+            }
+            std::vector<uint8_t> ref_rows((size_t) kTotal * rb);
+            eng->save_rows(0, kTotal, ref_rows.data());
+
+            const size_t fb_sfx = eng->pinned_park_flat_bytes(kPfx, kBigSfx);
+            const size_t fb_full = eng->pinned_park_flat_bytes(0, kTotal);
+            auto a_sfx = eng->alloc_pinned_park_buffer(fb_sfx);
+            auto a_full = eng->alloc_pinned_park_buffer(fb_full);
+            struct ParkAllocGuard {
+                Engine::PinnedParkAlloc& a;
+                ~ParkAllocGuard() {
+                    if (a.ptr && a.deleter) a.deleter(a.ptr, a.bytes);
+                }
+            } g_sfx{a_sfx}, g_full{a_full};
+
+            if (fb_sfx == 0 || fb_full == 0 || !a_sfx.ptr || !a_full.ptr ||
+                !eng->save_rows_flat_pinned(kPfx, kBigSfx, a_sfx.ptr) ||
+                !eng->save_rows_flat_pinned(0, kTotal, a_full.ptr)) {
+                throw std::runtime_error("save_rows_flat_pinned setup failed");
+            }
+
+            eng->step(&seq0, &dec_tok, 1);
+            const std::vector<float> ref_logits(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
+
+            // Put seq 1 in a warm reused CoW state where VMM suffix mapping satisfies 0 < sfx_cap < kBigSfx * kv_rs:
+            // release_kv() -> mount_kv_cow_prefix() -> eval 8 suffix tokens (maps kKvGrowBatch=1024 rows = 4 MiB) ->
+            // reset() (does NOT unmap VMM pages) -> re-mount slab_id.
+            auto prepare_warm_short_sfx = [&](const char* case_name) -> bool {
+                eng->bind(seq1);
+                eng->reset();
+                eng->release_kv();
+                if (!eng->mount_kv_cow_prefix(slab_id, kPfx) ||
+                    eng->kv_cow_bound_id() != slab_id || eng->kv_cow_bound_len() != kPfx) {
+                    std::fprintf(stderr, "  warm CoW (%s, cidx=%d): initial mount failed\n", case_name, cidx_mode);
+                    return false;
+                }
+                eng->load_state(pfx_state.data(), kPfx);
+                eval_all(*eng, short_sfx);
+                eng->reset();  // detaches CoW prefix without unmapping VMM pages
+                if (!eng->mount_kv_cow_prefix(slab_id, kPfx) ||
+                    eng->kv_cow_bound_id() != slab_id || eng->kv_cow_bound_len() != kPfx) {
+                    std::fprintf(stderr, "  warm CoW (%s, cidx=%d): warm re-mount failed\n", case_name, cidx_mode);
+                    return false;
+                }
+                const size_t pre_cap = PinnedRowRingTestAccess::qwen4_cow_codes_sfx_cap(*eng, seq1);
+                if (pre_cap == 0 || static_cast<size_t>(kBigSfx) <= pre_cap / kv_rs) {
+                    std::fprintf(stderr,
+                                 "  warm CoW (%s, cidx=%d): precondition failed pre_sfx_cap=%zu kv_rs=%zu kBigSfx=%lld\n",
+                                 case_name, cidx_mode, pre_cap, kv_rs, (long long) kBigSfx);
+                    return false;
+                }
+                return true;
+            };
+
+            auto verify_seq1_exact = [&](const char* case_name) -> bool {
+                const size_t post_cap = PinnedRowRingTestAccess::qwen4_cow_codes_sfx_cap(*eng, seq1);
+                if (eng->kv_cow_bound_id() != slab_id || eng->kv_cow_bound_len() != kPfx) {
+                    std::fprintf(stderr, "  warm CoW (%s, cidx=%d): lost CoW binding (id=%llu len=%lld)\n",
+                                 case_name, cidx_mode, (unsigned long long) eng->kv_cow_bound_id(),
+                                 (long long) eng->kv_cow_bound_len());
+                    return false;
+                }
+                if (post_cap < static_cast<size_t>(kBigSfx) * kv_rs) {
+                    std::fprintf(stderr, "  warm CoW (%s, cidx=%d): post_sfx_cap=%zu < need=%zu\n",
+                                 case_name, cidx_mode, post_cap, static_cast<size_t>(kBigSfx) * kv_rs);
+                    return false;
+                }
+                std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
+                eng->save_rows(0, kTotal, rb_buf.data());
+                if (std::memcmp(rb_buf.data(), ref_rows.data(), ref_rows.size()) != 0) {
+                    std::fprintf(stderr, "  warm CoW (%s, cidx=%d): save_rows bytes mismatch\n", case_name, cidx_mode);
+                    return false;
+                }
+                eng->load_state(state_ref.data(), kTotal);
+                eng->step(&seq1, &dec_tok, 1);
+                if (std::memcmp(eng->logits_of(0), ref_logits.data(),
+                                (size_t) eng->n_vocab() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "  warm CoW (%s, cidx=%d): step logits mismatch\n", case_name, cidx_mode);
+                    return false;
+                }
+                return true;
+            };
+
+            // (i) Suffix-only flat_pinned blob [kPfx, kTotal) -> first = kPfx, n = kBigSfx.
+            bool case1_ok = prepare_warm_short_sfx("sfx_only") &&
+                            eng->load_rows_flat_pinned(a_sfx.ptr, kPfx, kBigSfx, kPfx, kBigSfx) &&
+                            verify_seq1_exact("sfx_only");
+
+            // (ii) Full flat_pinned blob [0, kTotal) -> first = kPfx, n = kBigSfx.
+            bool case2_ok = case1_ok &&
+                            prepare_warm_short_sfx("full_blob_sfx_slice") &&
+                            eng->load_rows_flat_pinned(a_full.ptr, 0, kTotal, kPfx, kBigSfx) &&
+                            verify_seq1_exact("full_blob_sfx_slice");
+
+            // (iii) Partial sub-slice [kPfx + 64, kTotal) crossing the warm VMM mapping boundary:
+            //       first load [kPfx, kPfx + 64) (fits inside already-mapped 1024-row warm suffix),
+            //       verify sfx_cap is still < kBigSfx * kv_rs, then load [kPfx + 64, kTotal) to force VMM growth.
+            bool case3_ok = case2_ok && prepare_warm_short_sfx("partial_subslice");
+            if (case3_ok) {
+                case3_ok = eng->load_rows_flat_pinned(a_full.ptr, 0, kTotal, kPfx, kSubOff);
+                const size_t mid_cap = PinnedRowRingTestAccess::qwen4_cow_codes_sfx_cap(*eng, seq1);
+                if (mid_cap == 0 || static_cast<size_t>(kBigSfx) <= mid_cap / kv_rs) {
+                    std::fprintf(stderr,
+                                 "  warm CoW (partial_subslice, cidx=%d): mid_cap=%zu unexpectedly grew early\n",
+                                 cidx_mode, mid_cap);
+                    case3_ok = false;
+                }
+                case3_ok = case3_ok &&
+                           eng->load_rows_flat_pinned(a_full.ptr, 0, kTotal, kPfx + kSubOff, kBigSfx - kSubOff) &&
+                           verify_seq1_exact("partial_subslice");
+            }
+
+            warm_cow_grow_ok = case3_ok;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  CUDA warm CoW VMM suffix-growth (compact_idx=%d) test threw: %s\n",
+                         cidx_mode, e.what());
+        }
+        const std::string label =
+            std::string("CUDA pinned park warm CoW VMM suffix growth (compact_idx=") + (cidx_mode ? "1" : "0") +
+            "): sfx_only/full/partial load_rows_flat_pinned grows warm VMM suffix 0-bit exact";
+        expect(warm_cow_grow_ok, label.c_str());
+    }
+
+    // 4. Ineligible engine (FP16 KV) under active sm89-24g-linux-resident tier defaults:
+    //    (i)  PinnedParkPool must NOT eagerly pin a dead 1 GiB arena when supports_pinned_park() == false.
+    //    (ii) TTRACE v2 collect_dispatch_summary() must NOT report a false kv_cow downgrade for tier-only
+    //         cuda_kv_cow or STRATA_PARK_VRAM_MIB=0, while still reporting is_downgrade=true for explicit =1.
+    bool ineligible_park_ok = false;
+    bool kv_cow_ttrace_ok = false;
+    try {
+        struct ScopedAutotuneOff {
+            ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(0); }
+            ~ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(-1); }
+        } at_off;
+        ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+        ScopedEnv park_unset("STRATA_POLY_CUDA_PINNED_PARK", nullptr);
+        ScopedEnv mib_unset("STRATA_POLY_CUDA_PINNED_PARK_MIB", nullptr);
+        ScopedEnv cow_unset("STRATA_POLY_CUDA_KV_COW", nullptr);
+        ScopedEnv vram_park_unset("STRATA_PARK_VRAM_MIB", nullptr);
+
+        Options o;
+        o.model = model_path.string();
+        o.max_context = 128;
+        o.prompt_batch = 32;
+        o.threads = 2;
+        o.draft = false;
+        o.graphs = false;
+        o.kv_grow = true;
+        o.batch = 1;
+        o.kv_format = KvFmt::kFp16;
+        o.gpu_experts = true;
+        o.freeze_experts = true;
+        o.cpu_share = 0.0f;
+        auto eng = Engine::open(o);
+        PinnedRowRingTestAccess::set_pinned_park_min_bytes_override(*eng, 1u);
+
+        struct ScopedTierRestore {
+            cuda_detail::CudaTierDefaults saved = cuda_detail::active_cuda_tier_defaults();
+            ~ScopedTierRestore() { cuda_detail::set_active_cuda_tier_defaults(saved); }
+        } tier_restore;
+        cuda_detail::CudaHwTopo sm89_topo{};
+        sm89_topo.sm_major = 8;
+        sm89_topo.sm_minor = 9;
+        sm89_topo.sm_count = 128;
+        sm89_topo.total_vram_bytes = uint64_t(24) << 30;
+        sm89_topo.host_ram_bytes = uint64_t(64) << 30;
+        cuda_detail::CudaTierContext sm89_ctx{};
+        sm89_ctx.all_cached = true;
+        const cuda_detail::CudaTierDefaults sm89_d =
+            cuda_detail::cuda_tier_defaults(sm89_topo, sm89_ctx, /*autotune=*/true);
+        cuda_detail::set_active_cuda_tier_defaults(sm89_d);
+
+        // (i) Pinned park zero-allocation guard on ineligible FP16 KV engine.
+        eng->set_pinned_park_budget_mib(64);
+        ineligible_park_ok =
+            sm89_d.cuda_pinned_park && sm89_d.cuda_pinned_park_mib == 1024 &&
+            Engine::cuda_pinned_park_enabled() &&
+            !eng->supports_pinned_park() &&
+            eng->pinned_park_flat_bytes(0, 38) == 0 &&
+            !PinnedRowRingTestAccess::has_pinned_park_pool(*eng) &&
+            eng->alloc_pinned_park_buffer(4096u).ptr == nullptr;
+
+        // (ii) TTRACE v2 kv_cow downgrade semantics on ineligible FP16 KV engine.
+        auto find_kv_cow = [&](DispatchPathState& out) -> bool {
+            const DispatchSummary ds = eng->collect_dispatch_summary(/*batch_slots=*/1);
+            for (const DispatchPathState& st : ds.paths) {
+                if (st.name == "kv_cow") {
+                    out = st;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        DispatchPathState st_tier{}, st_park0{}, st_park0_env1{}, st_env1{}, st_env0{};
+        const bool got_tier = find_kv_cow(st_tier);
+        bool got_park0 = false, got_park0_env1 = false, got_env1 = false, got_env0 = false;
+        {
+            ScopedEnv park0("STRATA_PARK_VRAM_MIB", "0");
+            got_park0 = find_kv_cow(st_park0);
+            ScopedEnv cow1("STRATA_POLY_CUDA_KV_COW", "1");
+            got_park0_env1 = find_kv_cow(st_park0_env1);
+        }
+        {
+            ScopedEnv cow1("STRATA_POLY_CUDA_KV_COW", "1");
+            got_env1 = find_kv_cow(st_env1);
+        }
+        {
+            ScopedEnv cow0("STRATA_POLY_CUDA_KV_COW", "0");
+            got_env0 = find_kv_cow(st_env0);
+        }
+        kv_cow_ttrace_ok =
+            sm89_d.cuda_kv_cow && !eng->supports_kv_cow_prefix() &&
+            got_tier && !st_tier.active && st_tier.reason == "ineligible" && !st_tier.is_downgrade &&
+            got_park0 && !st_park0.active && st_park0.reason == "disabled_by_env" && !st_park0.is_downgrade &&
+            got_park0_env1 && !st_park0_env1.active && st_park0_env1.reason == "disabled_by_env" &&
+                !st_park0_env1.is_downgrade &&
+            got_env1 && !st_env1.active && st_env1.reason == "ineligible" && st_env1.is_downgrade &&
+            got_env0 && !st_env0.active && st_env0.reason == "disabled_by_env" && !st_env0.is_downgrade;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "  CUDA ineligible pinned park / kv_cow TTRACE test threw: %s\n", e.what());
+    }
+    expect(ineligible_park_ok,
+           "CUDA pinned park: ineligible FP16 engine under active tier allocates 0 B (no dead PinnedParkPool)");
+    expect(kv_cow_ttrace_ok,
+           "CUDA kv_cow TTRACE v2: tier-only ineligible & STRATA_PARK_VRAM_MIB=0 avoid false downgrade; explicit =1 downgrades");
+}
+
+}  // namespace
+#endif
+#endif
+
+#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+namespace {
+void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
+    const fs::path model_path = tmp_dir / "qwen4_cuda_kv_cow.gguf";
+    const fs::path idx128_model_path = tmp_dir / "qwen4_cuda_kv_cow_idx128.gguf";
+    const fs::path draft_model_path = tmp_dir / "qwen4_cuda_kv_cow_draft.gguf";
+    const fs::path multi_qsa_model_path = tmp_dir / "qwen4_cuda_kv_cow_4qsa.gguf";
+    write_synthetic_qwen4_nvfp4(model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64);
+    write_synthetic_qwen4_nvfp4(idx128_model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/128);
+    write_synthetic_qwen4_nvfp4(draft_model_path, /*idx_top_k=*/16, /*with_draft=*/true, /*idx_dim=*/64);
+    write_synthetic_qwen4_nvfp4(multi_qsa_model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64,
+                                /*omit_vocab_meta=*/false, /*pad_4d=*/false, /*n_qsa_layers=*/4);
+
+    struct ScopedIdxF16Override {
+        int prev_restore;
+        explicit ScopedIdxF16Override(int mode, int restore = -1) : prev_restore(restore) {
+            Qwen4::cuda_idx_pool_fp16_override(mode);
+        }
+        ~ScopedIdxF16Override() { Qwen4::cuda_idx_pool_fp16_override(prev_restore); }
+    };
+    struct ScopedIdxF16TcOverride {
+        explicit ScopedIdxF16TcOverride(int mode) { q4_qsa_score_f16_tc_override(mode); }
+        ~ScopedIdxF16TcOverride() { q4_qsa_score_f16_tc_override(-1); }
+    };
+
+    // CUDA 2-segment KV CoW supports STRATA_POLY_IDX_POOL_FP16=1 for both NVFP4 and Q8_0.
+    for (KvFmt fmt : {KvFmt::kNvfp4, KvFmt::kQ8_0}) {
+        bool f16_cow_ok = false;
+        try {
+            ScopedIdxF16Override f16_guard(1);
+            ScopedEnv cow_on("STRATA_POLY_CUDA_KV_COW", "1");
+            Options o;
+            o.model = model_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.threads = 2;
+            o.draft = false;
+            o.kv_grow = true;
+            o.batch = 1;
+            o.kv_format = fmt;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+            auto eng = Engine::open(o);
+            f16_cow_ok = eng->supports_kv_cow_prefix();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  CUDA KV CoW + IDX_POOL_FP16 enable check threw: %s\n", e.what());
+        }
+        expect(f16_cow_ok, fmt == KvFmt::kNvfp4
+                               ? "CUDA KV CoW enables prefix sharing for NVFP4 + STRATA_POLY_IDX_POOL_FP16=1"
+                               : "CUDA KV CoW enables prefix sharing for Q8_0 + STRATA_POLY_IDX_POOL_FP16=1");
+    }
+
+    auto argmax_of = [](const float* p, int n) -> int32_t {
+        int32_t best = 0;
+        for (int i = 1; i < n; ++i)
+            if (p[i] > p[best]) best = i;
+        return best;
+    };
+    auto max_diff_of = [](const float* a, const float* b, int n) -> double {
+        double md = 0.0;
+        for (int i = 0; i < n; ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 1e30;
+            md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+        }
+        return md;
+    };
+    struct ScopedMultiSegOverride {
+        explicit ScopedMultiSegOverride(int mode) { q4_multi_seg_attn_override(mode); }
+        ~ScopedMultiSegOverride() { q4_multi_seg_attn_override(-1); }
+    };
+    struct ScopedFp32AttnOverrides {
+        explicit ScopedFp32AttnOverrides(bool active) : on(active) {
+            // Explicitly force V3 ON (1) for default-TC cases so V3 2-seg prefill is always exercised
+            // even if STRATA_QSA_V3=0 is set in the outer environment.
+            q4_qsa_v3_override(on ? 0 : 1);
+            if (on) {
+                fdec_xor_override(0);
+                q4_qsa_select_v2_override(0);
+            }
+        }
+        ~ScopedFp32AttnOverrides() {
+            q4_qsa_v3_override(-1);
+            if (on) {
+                fdec_xor_override(-1);
+                q4_qsa_select_v2_override(-1);
+            }
+        }
+        bool on = false;
+    };
+
+    struct CowCase {
+        KvFmt fmt;
+        int64_t pfx_at;
+        bool use_vpool;
+        bool with_draft;
+        bool single_seg_fallback;
+        bool cap_experts_for_trim;
+        bool fp32_exact;
+        uint32_t n_qsa_layers;
+        const char* tag;
+        bool idx_pool_f16 = false;
+        bool idx_dim_128 = false;
+        bool idx_f16_tc = false;
+    };
+    const CowCase cases[] = {
+        {KvFmt::kQ8_0,  24, false, false, false, false, true,  1, "CUDA KV CoW Q8_0 QSA pfx=24 (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, false, false, false, false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 (FP32 exact)"},
+        {KvFmt::kNvfp4, 12, false, false, false, false, true,  1, "CUDA KV CoW NVFP4 dense pfx=12 (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, true,  false, false, true,  true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 --vram-pool + trim_kv (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, false, true,  false, false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 + MTP draft (FP32 exact)"},
+        {KvFmt::kQ8_0,  24, false, false, true,  false, true,  1, "CUDA KV CoW Q8_0 QSA pfx=24 MULTI_SEG_ATTN=0 (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, false, false, true,  false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 MULTI_SEG_ATTN=0 (FP32 exact)"},
+        {KvFmt::kQ8_0,  24, false, false, false, false, false, 1, "CUDA KV CoW Q8_0 QSA pfx=24 (default TC)"},
+        {KvFmt::kNvfp4, 24, false, false, false, false, false, 1, "CUDA KV CoW NVFP4 QSA pfx=24 (default TC)"},
+        {KvFmt::kQ8_0,  24, true,  false, false, true,  true,  4, "CUDA KV CoW Q8_0 4-layer QSA pfx=24 --vram-pool + trim_kv (FP32 exact)"},
+        {KvFmt::kQ8_0,  24, false, false, false, false, false, 4, "CUDA KV CoW Q8_0 4-layer QSA pfx=24 (default TC)"},
+        {KvFmt::kQ8_0,  24, false, false, false, false, true,  1, "CUDA KV CoW Q8_0 QSA pfx=24 + IDX_POOL_FP16 (FP32 exact)", true, false, false},
+        {KvFmt::kNvfp4, 24, false, false, false, false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 + IDX_POOL_FP16 (FP32 exact)", true, false, false},
+        {KvFmt::kNvfp4, 24, false, false, true,  false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 + IDX_POOL_FP16 MULTI_SEG_ATTN=0", true, false, false},
+        {KvFmt::kNvfp4, 24, false, false, false, false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 + IDX_POOL_FP16 dim=128 + TC=1", true, true, true},
+    };
+
+    for (const CowCase& tc : cases) {
+        bool ok = false;
+        std::string fail_msg;
+        try {
+            ScopedEnv gpu_cap("STRATA_GPU_EXPERTS", tc.cap_experts_for_trim ? "2" : nullptr);
+            ScopedEnv seg_env("STRATA_POLY_MULTI_SEG_ATTN", tc.single_seg_fallback ? "0" : nullptr);
+            ScopedEnv idx_f16_env("STRATA_POLY_IDX_POOL_FP16", tc.idx_pool_f16 ? "1" : nullptr);
+            ScopedEnv idx_tc_env("STRATA_POLY_IDX_POOL_FP16_TC", tc.idx_f16_tc ? "1" : nullptr);
+            ScopedEnv qsa_v3_env("STRATA_QSA_V3", tc.fp32_exact ? "0" : nullptr);
+            ScopedEnv fdec_xor_env("STRATA_POLY_FDEC_XOR", tc.fp32_exact ? "0" : nullptr);
+            ScopedEnv qsa_sel_env("STRATA_QSA_SELECT_V2", tc.fp32_exact ? "0" : nullptr);
+            ScopedEnv fattn_env("STRATA_FATTN", tc.fp32_exact ? "0" : nullptr);
+            ScopedEnv fdec_env("STRATA_FDEC", tc.fp32_exact ? "0" : nullptr);
+            ScopedMultiSegOverride seg_ovr(tc.single_seg_fallback ? 0 : -1);
+            ScopedIdxF16Override idx_f16_ovr(tc.idx_pool_f16 ? 1 : -1);
+            ScopedIdxF16TcOverride idx_tc_ovr(tc.idx_f16_tc ? 1 : -1);
+            ScopedFp32AttnOverrides fp32_ovr(tc.fp32_exact);
+
+            // Across 4 stacked QSA layers, cow_eng's tail chunk (m=6 <= 16) falls back from V3 BF16-TC to FP32
+            // q4_qsa_attend while ref_eng uses V3 TC, accumulating ~2.5e-3 FP32-vs-BF16-TC diff (4-layer FP32-exact
+            // still enforces 1e-4, and 1-layer default TC still enforces 1e-3).
+            // With idx_f16_tc, ref_eng uses SM80+ FP16 TC on prefill chunks while cow_eng uses tiled<true>.
+            const double step_tol = tc.idx_f16_tc
+                ? 5e-3
+                : (tc.fp32_exact ? 1e-4 : (tc.single_seg_fallback ? 1.5e-2 : (tc.n_qsa_layers > 1 ? 5e-3 : 1e-3)));
+            const double prefill_tol = tc.idx_f16_tc ? 5e-3 : (tc.fp32_exact ? 1e-4 : 5e-4);
+            const double solo_tol = tc.idx_f16_tc ? 5e-3 : (tc.fp32_exact ? 1e-4 : 1.5e-2);
+
+            Options o;
+            o.model = (tc.idx_dim_128
+                           ? idx128_model_path
+                           : (tc.n_qsa_layers > 1 ? multi_qsa_model_path
+                                                  : (tc.with_draft ? draft_model_path : model_path))).string();
+            o.max_context = (tc.use_vpool || tc.cap_experts_for_trim) ? 8192 : 128;
+            o.prompt_batch = 32;
+            o.window = 4;
+            o.threads = 2;
+            o.draft = tc.with_draft;
+            o.graphs = true;
+            o.kv_grow = true;
+            o.vram_pool = tc.use_vpool;
+            o.vram_reserve_mib = 256;
+            o.batch = 2;  // 3 sequences: 0, 1, 2
+            o.kv_format = tc.fmt;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+
+            std::unique_ptr<Engine> ref_eng;
+            {
+                // Explicitly disable KV CoW so sm120-96g-linux Phase 4d auto-promotion does not turn ref_eng into CoW.
+                ScopedEnv cow_off("STRATA_POLY_CUDA_KV_COW", "0");
+                ref_eng = Engine::open(o);
+            }
+            if (ref_eng->supports_kv_cow_prefix()) {
+                fail_msg = "default OFF engine reported supports_kv_cow_prefix() == true";
+                throw std::runtime_error(fail_msg);
+            }
+
+            std::unique_ptr<Engine> cow_eng;
+            {
+                ScopedEnv cow_on("STRATA_POLY_CUDA_KV_COW", "1");
+                cow_eng = Engine::open(o);
+            }
+            if (!cow_eng->supports_kv_cow_prefix() || cow_eng->kv_cow_idx_block() != 4) {
+                fail_msg = "opt-in CUDA KV CoW engine did not enable prefix sharing";
+                throw std::runtime_error(fail_msg);
+            }
+            const Qwen4* q4_cow = dynamic_cast<const Qwen4*>(cow_eng.get());
+            if (!q4_cow) {
+                fail_msg = "cow_eng is not a Qwen4 instance";
+                throw std::runtime_error(fail_msg);
+            }
+            if (tc.fmt == KvFmt::kQ8_0) {
+                const size_t expected_rs = (size_t) tc.n_qsa_layers * 2u * 2u * 256u;
+                const size_t expected_cow_bufs = 2u + (size_t) tc.n_qsa_layers;
+                if (!Qwen4RoVerifyTestAccess::q8_uses_2slab_cow(*q4_cow) ||
+                    Qwen4RoVerifyTestAccess::kv_rs(*q4_cow) != expected_rs ||
+                    Qwen4RoVerifyTestAccess::kv_cow_buf_count(*q4_cow) != expected_cow_bufs) {
+                    fail_msg = "Q8_0 CoW did not coalesce onto 2 shared VMM slabs (kv_rs=" +
+                               std::to_string(Qwen4RoVerifyTestAccess::kv_rs(*q4_cow)) + " cow_bufs=" +
+                               std::to_string(Qwen4RoVerifyTestAccess::kv_cow_buf_count(*q4_cow)) + ")";
+                    throw std::runtime_error(fail_msg);
+                }
+            }
+            if (tc.with_draft && (!cow_eng->drafts() || !ref_eng->drafts())) {
+                fail_msg = "MTP draft block did not load when o.draft = true";
+                throw std::runtime_error(fail_msg);
+            }
+            const size_t vpool_before = tc.use_vpool ? cow_eng->stage_vpool_bytes(0) : 0;
+            const int n_vocab = cow_eng->n_vocab();
+            const size_t sb = cow_eng->state_bytes();
+            const size_t rb = cow_eng->row_bytes();
+            auto check_logits = [&](const std::string& label, const float* cl, const float* rl, double tol) -> int32_t {
+                const int32_t ct = argmax_of(cl, n_vocab);
+                const int32_t rt = argmax_of(rl, n_vocab);
+                const double md = max_diff_of(cl, rl, n_vocab);
+                if (ct != rt || md >= tol) {
+                    fail_msg = label + " parity mismatch: ct=" + std::to_string(ct) +
+                               " rt=" + std::to_string(rt) + " md=" + std::to_string(md) +
+                               " tol=" + std::to_string(tol);
+                    throw std::runtime_error(fail_msg);
+                }
+                return rt;
+            };
+
+            const int64_t pfx_at = tc.pfx_at;
+            const int64_t align_pos = pfx_at - 4;
+            const int64_t unalign_pos = pfx_at - 5;
+            const int64_t live_tail_len = 6;  // unaligned live suffix (e.g. pos=30 > pfx_at=24)
+
+            std::vector<int32_t> shared_pfx((size_t) pfx_at);
+            for (int64_t i = 0; i < pfx_at; ++i) shared_pfx[(size_t) i] = (int32_t) ((i * 7 + 3) % 60 + 1);
+            std::vector<int32_t> live_tail((size_t) live_tail_len);
+            for (int64_t i = 0; i < live_tail_len; ++i) live_tail[(size_t) i] = (int32_t) ((i * 17 + 2) % 60 + 1);
+            // suffix_a (38 = 32 + 6 across prompt_batch=32) exercises both V3 2-seg prefill (m=32 > 16) and tail
+            // split-K fallback (m=6 <= 16) in read(); suffix_b (24 > 16) verifies direct V3 2-seg prefill logits!
+            std::vector<int32_t> suffix_a(38), suffix_b(24);
+            for (size_t i = 0; i < suffix_a.size(); ++i) suffix_a[i] = (int32_t) ((i * 11 + 5) % 60 + 1);
+            for (size_t i = 0; i < suffix_b.size(); ++i) suffix_b[i] = (int32_t) ((i * 13 + 9) % 60 + 1);
+
+            std::vector<uint8_t> cow_state_unalign(sb), cow_state_align(sb), cow_state_pfx(sb), cow_state_tail(sb);
+            std::vector<uint8_t> ref_state_unalign(sb), ref_state_align(sb), ref_state_pfx(sb);
+
+            // 1. Prefill shared prefix in 3 slices, save states, then advance by live_tail (pos_ = pfx_at + 6 > pfx_at)
+            //    so capture_kv_cow_prefix_keep_live(pfx_at) exercises live suffix copy + idx_pool partial block tail.
+            cow_eng->bind(0);
+            cow_eng->eval(shared_pfx.data(), (int) unalign_pos, false);
+            cow_eng->save_state(cow_state_unalign.data());
+            cow_eng->eval(shared_pfx.data() + unalign_pos, (int) (align_pos - unalign_pos), false);
+            cow_eng->save_state(cow_state_align.data());
+            cow_eng->eval(shared_pfx.data() + align_pos, (int) (pfx_at - align_pos), false);
+            cow_eng->save_state(cow_state_pfx.data());
+            cow_eng->eval(live_tail.data(), (int) live_tail.size(), false);
+            cow_eng->save_state(cow_state_tail.data());
+
+            ref_eng->bind(0);
+            ref_eng->eval(shared_pfx.data(), (int) unalign_pos, false);
+            ref_eng->save_state(ref_state_unalign.data());
+            ref_eng->eval(shared_pfx.data() + unalign_pos, (int) (align_pos - unalign_pos), false);
+            ref_eng->save_state(ref_state_align.data());
+            ref_eng->eval(shared_pfx.data() + align_pos, (int) (pfx_at - align_pos), false);
+            ref_eng->save_state(ref_state_pfx.data());
+            ref_eng->copy_seq(0, 1);  // ref seq 1 stops at pfx_at (mirrors mounted seq 1)
+            ref_eng->bind(0);
+            ref_eng->eval(live_tail.data(), (int) live_tail.size(), false);
+
+            const size_t pre_cap_bytes = cow_eng->kv_cow_capture_bytes();
+            const uint64_t slab_id = cow_eng->capture_kv_cow_prefix_keep_live(pfx_at);
+            const size_t slab_bytes = cow_eng->kv_cow_prefix_bytes(slab_id);
+            if (slab_id == 0 || cow_eng->pos() != pfx_at + live_tail_len ||
+                cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at ||
+                !cow_eng->has_kv_cow_prefix(slab_id) || slab_bytes == 0 ||
+                slab_bytes != pre_cap_bytes ||
+                cow_eng->kv_cow_total_prefix_bytes() != slab_bytes) {
+                fail_msg = "capture_kv_cow_prefix_keep_live(at < pos) postconditions failed";
+                throw std::runtime_error(fail_msg);
+            }
+            if (tc.fmt == KvFmt::kQ8_0) {
+                const size_t unit = Qwen4RoVerifyTestAccess::vmm_unit_bytes(*q4_cow);
+                const size_t uncoalesced_min = (4u * (size_t) tc.n_qsa_layers + (size_t) tc.n_qsa_layers) * unit;
+                if (unit > 0 && slab_bytes >= uncoalesced_min) {
+                    fail_msg = "Q8_0 CoW slab_bytes exploded to per-layer VMM footprint: slab_bytes=" +
+                               std::to_string(slab_bytes) + " uncoalesced_min=" + std::to_string(uncoalesced_min);
+                    throw std::runtime_error(fail_msg);
+                }
+            }
+
+            // 2. Fork seq 1 via zero-copy mount + divergent suffix prefill (> 16 rows -> V3 2-seg prompt_attn_warp);
+            //    seq 0 continues from preserved live_tail via multi-chunk read() (32 + 6).
+            cow_eng->bind(1);
+            if (!cow_eng->mount_kv_cow_prefix(slab_id, pfx_at) ||
+                cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                fail_msg = "mount_kv_cow_prefix on seq 1 failed";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->load_state(cow_state_pfx.data(), pfx_at);
+            cow_eng->eval(suffix_b.data(), (int) suffix_b.size(), true);
+
+            ref_eng->bind(1);
+            ref_eng->eval(suffix_b.data(), (int) suffix_b.size(), true);
+            (void) check_logits("2 suffix_b V3 2-seg prefill (n=24)", cow_eng->logits(), ref_eng->logits(), prefill_tol);
+
+            cow_eng->bind(0);
+            cow_eng->read(suffix_a.data(), (int) suffix_a.size());
+            cow_eng->end_read();
+
+            ref_eng->bind(0);
+            ref_eng->read(suffix_a.data(), (int) suffix_a.size());
+            ref_eng->end_read();
+
+            // 2b. When MTP draft is enabled, verify draft() + window() + keep() parity on CoW-mounted seq 0 & seq 1.
+            if (tc.with_draft) {
+                for (int s : {0, 1}) {
+                    cow_eng->bind(s);
+                    ref_eng->bind(s);
+                    const int32_t anchor = (s == 0) ? 19 : 31;
+                    float cp = 0.0f, rp = 0.0f;
+                    const int32_t cg = cow_eng->draft(anchor, 0, &cp);
+                    const int32_t rg = ref_eng->draft(anchor, 0, &rp);
+                    if (cg != rg || std::fabs(cp - rp) >= 1e-3f) {
+                        fail_msg = "MTP draft() parity mismatch on seq " + std::to_string(s) +
+                                   " cg=" + std::to_string(cg) + " rg=" + std::to_string(rg);
+                        throw std::runtime_error(fail_msg);
+                    }
+                    const int32_t win[2] = {anchor, rg};
+                    cow_eng->window(win, 2);
+                    ref_eng->window(win, 2);
+                    for (int wi = 0; wi < 2; ++wi) {
+                        (void) check_logits("MTP window(2) seq=" + std::to_string(s) + " wi=" + std::to_string(wi),
+                                            cow_eng->logits_of(wi), ref_eng->logits_of(wi), solo_tol);
+                    }
+                    cow_eng->keep(2);
+                    ref_eng->keep(2);
+                }
+            }
+
+            // 3. Multi-sequence concurrent step({0, 1}) exercising d_seg_slots_ (or MULTI_SEG_ATTN=0 fallback).
+            const int seqs2[2] = {0, 1};
+            int32_t toks2[2] = {17, 29};
+            for (int step = 0; step < 6; ++step) {
+                cow_eng->step(seqs2, toks2, 2);
+                ref_eng->step(seqs2, toks2, 2);
+                for (int k = 0; k < 2; ++k) {
+                    toks2[k] = check_logits("step({0,1}) step=" + std::to_string(step) + " slot=" + std::to_string(k),
+                                            cow_eng->logits_of(k), ref_eng->logits_of(k), step_tol);
+                }
+            }
+
+            // 4. copy_seq(1, 2) shares the CoW slab with zero duplicate prefix bytes + 3-seq step({0, 1, 2}).
+            cow_eng->copy_seq(1, 2);
+            ref_eng->copy_seq(1, 2);
+            cow_eng->bind(2);
+            if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at ||
+                cow_eng->kv_cow_total_prefix_bytes() != slab_bytes) {
+                fail_msg = "copy_seq(1, 2) did not preserve zero-copy CoW slab sharing";
+                throw std::runtime_error(fail_msg);
+            }
+            const int seqs3[3] = {0, 1, 2};
+            int32_t toks3[3] = {toks2[0], toks2[1], 41};
+            for (int step = 0; step < 3; ++step) {
+                cow_eng->step(seqs3, toks3, 3);
+                ref_eng->step(seqs3, toks3, 3);
+                for (int k = 0; k < 3; ++k) {
+                    toks3[k] = check_logits("step({0,1,2}) step=" + std::to_string(step) + " slot=" + std::to_string(k),
+                                            cow_eng->logits_of(k), ref_eng->logits_of(k), step_tol);
+                }
+            }
+
+            // 5. save_rows / load_rows spanning prefix+suffix boundary (both suffix-only CoW load and materializing load).
+            cow_eng->bind(0);
+            const int64_t pos0 = cow_eng->pos();
+            std::vector<uint8_t> saved_all_rows((size_t) pos0 * rb);
+            std::vector<uint8_t> saved_s0_state(sb);
+            cow_eng->save_rows(0, pos0, saved_all_rows.data());
+            cow_eng->save_state(saved_s0_state.data());
+
+            const int32_t probe_tok = 23;
+            ref_eng->bind(0);
+            ref_eng->eval(&probe_tok, 1, true);
+            const std::vector<float> ref_probe_logits(ref_eng->logits(), ref_eng->logits() + n_vocab);
+
+            // 5a. Suffix-only load_rows(first = pfx_at) into CoW-mounted seq 2 stays CoW and matches ref.
+            cow_eng->bind(2);
+            cow_eng->reset();
+            if (!cow_eng->mount_kv_cow_prefix(slab_id, pfx_at)) {
+                fail_msg = "remount on seq 2 for suffix load_rows failed";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->load_rows(saved_all_rows.data(), 0, pos0, pfx_at, pos0 - pfx_at);
+            cow_eng->load_state(saved_s0_state.data(), pos0);
+            if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                fail_msg = "suffix-only load_rows detached CoW slab unexpectedly";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5a suffix-only load_rows", cow_eng->logits(), ref_probe_logits.data(), solo_tol);
+
+            // 5b. Full-range load_rows(first = 0 < pfx_at) materializes seq 2 without disturbing seq 0's shared slab.
+            cow_eng->bind(2);
+            cow_eng->reset();
+            if (!cow_eng->mount_kv_cow_prefix(slab_id, pfx_at)) {
+                fail_msg = "remount on seq 2 for materializing load_rows failed";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->load_rows(saved_all_rows.data(), 0, pos0, 0, pos0);
+            cow_eng->load_state(saved_s0_state.data(), pos0);
+            if (cow_eng->kv_cow_bound_id() != 0 || cow_eng->kv_cow_bound_len() != 0) {
+                fail_msg = "load_rows(first < pfx_len) failed to materialize CoW slab";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5b materializing load_rows", cow_eng->logits(), ref_probe_logits.data(), solo_tol);
+
+            // 5b-f16. Cross-mode FP16 CoW <-> FP32 card-row round-trip (skipped if COMPACT_IDX_SAVE=1 alters row width).
+            if (tc.idx_pool_f16 && !tc.single_seg_fallback && !tc.idx_f16_tc) {
+                std::unique_ptr<Engine> f32_eng;
+                {
+                    ScopedEnv f32_env("STRATA_POLY_IDX_POOL_FP16", nullptr);
+                    ScopedEnv cow_off("STRATA_POLY_CUDA_KV_COW", "0");
+                    ScopedIdxF16Override f32_ovr(0, 1);
+                    Options o_f32 = o;
+                    o_f32.batch = 0;
+                    o_f32.graphs = false;
+                    f32_eng = Engine::open(o_f32);
+                }
+                if (f32_eng->row_bytes() == rb) {
+                    f32_eng->load_rows(saved_all_rows.data(), 0, pos0, 0, pos0);
+                    f32_eng->load_state(saved_s0_state.data(), pos0);
+                    std::vector<uint8_t> f32_rows((size_t) pos0 * rb);
+                    f32_eng->save_rows(0, pos0, f32_rows.data());
+                    f32_eng->eval(&probe_tok, 1, true);
+                    const double d_cross_f32 = max_diff_of(f32_eng->logits(), ref_probe_logits.data(), n_vocab);
+                    if (!std::isfinite(d_cross_f32) || d_cross_f32 >= 0.5) {
+                        fail_msg = "5b-f16 CoW FP16 -> FP32 load_rows diverged: md=" + std::to_string(d_cross_f32);
+                        throw std::runtime_error(fail_msg);
+                    }
+                    cow_eng->bind(2);
+                    cow_eng->reset();
+                    if (!cow_eng->mount_kv_cow_prefix(slab_id, pfx_at)) {
+                        fail_msg = "5b-f16 remount on seq 2 failed";
+                        throw std::runtime_error(fail_msg);
+                    }
+                    cow_eng->load_rows(f32_rows.data(), 0, pos0, pfx_at, pos0 - pfx_at);
+                    cow_eng->load_state(saved_s0_state.data(), pos0);
+                    if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                        fail_msg = "5b-f16 FP32 -> CoW FP16 suffix load_rows detached slab";
+                        throw std::runtime_error(fail_msg);
+                    }
+                    cow_eng->eval(&probe_tok, 1, true);
+                    (void) check_logits("5b-f16 FP32 -> CoW FP16 suffix load_rows",
+                                        cow_eng->logits(), ref_probe_logits.data(), solo_tol);
+                }
+            }
+
+            // 5c. trim_kv() on a CoW sequence (both live-suffix no-stall trim and post-rewind suffix unmap).
+            cow_eng->bind(0);
+            (void) cow_eng->trim_kv(cow_eng->pos());
+            if (cow_eng->kv_cow_bound_id() != slab_id) {
+                fail_msg = "seq 0 lost CoW slab after trim_kv(pos)";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5c seq 0 after trim_kv(pos)", cow_eng->logits(), ref_probe_logits.data(), solo_tol);
+            cow_eng->load_state(cow_state_pfx.data(), pfx_at);
+            (void) cow_eng->trim_kv(pfx_at);
+            if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                fail_msg = "trim_kv(pfx_at) corrupted bound CoW slab";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            ref_eng->bind(0);
+            ref_eng->load_state(ref_state_pfx.data(), pfx_at);
+            ref_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5c seq 0 after trim_kv(pfx_at)", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            // 5e. Cold restore with mounted CoW prefix: verify clear_stale_kv_at_restore shifts by pfx_len/pfx_blks
+            //     and zeroes stale suffix rows [4..12) and suffix idx_pool blocks [1..3) without disturbing [0..4).
+            cow_eng->bind(0);
+            cow_eng->load_state(cow_state_pfx.data(), pfx_at);
+            cow_eng->eval(live_tail.data(), 4, false);
+            std::vector<uint8_t> cow_state_mid(sb);
+            cow_eng->save_state(cow_state_mid.data());
+            cow_eng->eval(suffix_b.data(), 8, false);
+            cow_eng->load_state(cow_state_mid.data(), pfx_at + 4);
+            if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                fail_msg = "5e cold restore to suffix pos detached CoW slab";
+                throw std::runtime_error(fail_msg);
+            }
+            if (!Qwen4RoVerifyTestAccess::verify_cow_suffix_zeroed(*q4_cow, 4, 12, 1, 3)) {
+                fail_msg = "5e clear_stale_kv_at_restore did not zero stale suffix KV/idx_pool rows [4..12)";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            ref_eng->bind(0);
+            ref_eng->load_state(ref_state_pfx.data(), pfx_at);
+            ref_eng->eval(live_tail.data(), 4, false);
+            ref_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5e clear_stale_kv_at_restore with mounted prefix",
+                                cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            // 5d. Non-keep-live capture_kv_cow_prefix(at, tail_end, tail_dst) + suffix reload parity.
+            cow_eng->bind(2);
+            cow_eng->reset();
+            cow_eng->eval(shared_pfx.data(), (int) shared_pfx.size(), false);
+            cow_eng->eval(live_tail.data(), (int) live_tail.size(), false);
+            std::vector<uint8_t> cap_tail((size_t) live_tail_len * rb);
+            const uint64_t slab2_id = cow_eng->capture_kv_cow_prefix(pfx_at, pfx_at + live_tail_len, cap_tail.data());
+            if (slab2_id == 0 || slab2_id == slab_id || cow_eng->pos() != pfx_at ||
+                cow_eng->kv_cow_bound_id() != slab2_id || cow_eng->kv_cow_bound_len() != pfx_at ||
+                !cow_eng->has_kv_cow_prefix(slab2_id) || cow_eng->kv_cow_prefix_bytes(slab2_id) == 0) {
+                fail_msg = "capture_kv_cow_prefix(at, tail_end, tail_dst) postconditions failed";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->load_rows(cap_tail.data(), pfx_at, live_tail_len, pfx_at, live_tail_len);
+            cow_eng->load_state(cow_state_tail.data(), pfx_at + live_tail_len);
+            if (cow_eng->kv_cow_bound_id() != slab2_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                fail_msg = "suffix reload after capture_kv_cow_prefix detached slab2";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            ref_eng->bind(2);
+            ref_eng->reset();
+            ref_eng->eval(shared_pfx.data(), (int) shared_pfx.size(), false);
+            ref_eng->eval(live_tail.data(), (int) live_tail.size(), false);
+            ref_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5d capture_kv_cow_prefix tail reload", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            // 6. Aligned rewind < pfx_len stays CoW; unaligned rewind forces materialize_bound_kv_cow_prefix().
+            cow_eng->bind(1);
+            cow_eng->load_state(cow_state_align.data(), align_pos);
+            if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != align_pos) {
+                fail_msg = "aligned rewind < pfx_len did not stay CoW at aligned length";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            ref_eng->bind(1);
+            ref_eng->load_state(ref_state_align.data(), align_pos);
+            ref_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("6 aligned rewind", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            cow_eng->bind(1);
+            cow_eng->load_state(cow_state_unalign.data(), unalign_pos);
+            if (cow_eng->kv_cow_bound_id() != 0 || cow_eng->kv_cow_bound_len() != 0) {
+                fail_msg = "unaligned rewind did not materialize CoW slab";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            ref_eng->bind(1);
+            ref_eng->load_state(ref_state_unalign.data(), unalign_pos);
+            ref_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("6 unaligned rewind materialized", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            // 6b. Unaligned mount_kv_cow_prefix(slab_id, unalign_pos) materializes directly via materialize_kv_cow_slab.
+            cow_eng->bind(1);
+            cow_eng->reset();
+            if (!cow_eng->mount_kv_cow_prefix(slab_id, unalign_pos) ||
+                cow_eng->kv_cow_bound_id() != 0 || cow_eng->kv_cow_bound_len() != 0) {
+                fail_msg = "unaligned mount_kv_cow_prefix did not materialize cleanly";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->load_state(cow_state_unalign.data(), unalign_pos);
+            cow_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("6b unaligned mount_kv_cow_prefix", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            // 7. Full release & zero slab / VRAM pool leak.
+            for (int s = 0; s < 3; ++s) {
+                cow_eng->bind(s);
+                cow_eng->reset();
+                cow_eng->release_kv();
+            }
+            cow_eng->release_kv_cow_prefix(slab_id);
+            cow_eng->release_kv_cow_prefix(slab2_id);
+            if (cow_eng->has_kv_cow_prefix(slab_id) || cow_eng->has_kv_cow_prefix(slab2_id) ||
+                cow_eng->kv_cow_total_prefix_bytes() != 0) {
+                fail_msg = "slab leak after release_kv + release_kv_cow_prefix";
+                throw std::runtime_error(fail_msg);
+            }
+            if (tc.use_vpool && cow_eng->stage_vpool_bytes(0) < vpool_before) {
+                fail_msg = "vpool handle leak after release_kv_cow_prefix";
+                throw std::runtime_error(fail_msg);
+            }
+            if (cudaGetLastError() != cudaSuccess) {
+                fail_msg = "sticky CUDA error after CoW lifecycle";
+                throw std::runtime_error(fail_msg);
+            }
+            ok = true;
+        } catch (const std::exception& e) {
+            if (fail_msg.empty()) fail_msg = e.what();
+            std::fprintf(stderr, "  %s failed: %s\n", tc.tag, fail_msg.c_str());
+        }
+        expect(ok, tc.tag);
+    }
+}
+}  // namespace
+#endif
+
+#if !defined(STRATA_GPU_SYCL)
+namespace {
+
+// End-to-end regression suite for opt-in Qwen4 asymmetric KV cache (--kv k8v4: K=Q8_0, V=Q4_0;
+// 832 B/cell host/card per attention slot, flat Q8_0 in VRAM).
+void test_qwen4_k8v4(const fs::path& tmp_dir) {
+    const fs::path k8v4_path = tmp_dir / "qwen4_k8v4.gguf";
+    write_synthetic_qwen4_nvfp4(k8v4_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64);
+
+    const auto all_finite = [](const float* p, int n) -> bool {
+        if (!p || n <= 0) return false;
+        for (int i = 0; i < n; ++i)
+            if (!std::isfinite(p[i])) return false;
+        return true;
+    };
+    const auto bits_equal = [&](const float* a, const std::vector<float>& b) -> bool {
+        return !b.empty() && all_finite(a, (int) b.size()) &&
+               std::memcmp(a, b.data(), b.size() * sizeof(float)) == 0;
+    };
+    const auto max_diff = [](const float* a, const std::vector<float>& b) -> double {
+        double md = 0.0;
+        for (size_t i = 0; i < b.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 1e30;
+            md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+        }
+        return md;
+    };
+    const auto expected_k8v4_row_bytes = [](const Engine& e, size_t n_attn_slots, size_t n_qsa_slots,
+                                            size_t idx_dim, size_t idx_block) -> size_t {
+        const bool compact_idx = e.row_format_tag().find("cidx1") != std::string::npos;
+        const size_t idx_per_qsa = compact_idx ? (idx_dim / idx_block) * sizeof(float) : idx_dim * sizeof(float);
+        return n_attn_slots * 832u + n_qsa_slots * idx_per_qsa;
+    };
+
+    std::vector<int32_t> prompt64(64), alt64(64);
+    for (int i = 0; i < 64; ++i) {
+        prompt64[(size_t) i] = (i * 7 + 3) % 64;
+        alt64[(size_t) i] = (i * 11 + 19) % 64;
+    }
+    const int32_t dec3[3] = {17, 29, 41};
+
+    // 1. Whole-cache single-seq + exact row_bytes() (832 B/cell + idx bytes) + full & sub-slice checkpoint restore.
+    {
+        bool ok = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.graphs = true;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            auto eng = Engine::open(o);
+            const size_t want_rb = expected_k8v4_row_bytes(*eng, 1u, 1u, 64u, 4u);
+            const bool fmt_ok = eng->kv_format() == (int) KvFmt::kK8V4 && eng->row_bytes() == want_rb;
+
+            eng->eval(prompt64.data(), (int) prompt64.size(), false);
+            std::vector<uint8_t> state_ref(eng->state_bytes());
+            eng->save_state(state_ref.data());
+            const size_t full_b = 64u * eng->row_bytes();
+            std::vector<uint8_t> rows_full(full_b, 0xCCu);
+            std::vector<uint8_t> rows_part(45u * eng->row_bytes(), 0xDDu);
+            eng->save_rows(0, 64, rows_full.data());
+            eng->save_rows(7, 45, rows_part.data());
+            for (int32_t tok : dec3) eng->eval(&tok, 1, true);
+            const std::vector<float> ref_logits(eng->logits(), eng->logits() + eng->n_vocab());
+            const bool ref_fin = all_finite(ref_logits.data(), eng->n_vocab());
+
+            // Capture alt64 rows to clobber VRAM before full & sub-slice restores.
+            eng->reset();
+            eng->eval(alt64.data(), (int) alt64.size(), false);
+            std::vector<uint8_t> alt_rows(full_b, 0xAAu);
+            eng->save_rows(0, 64, alt_rows.data());
+
+            // Full checkpoint restore into reset state -> 0-bit exact logits.
+            eng->reset();
+            eng->load_rows(rows_full.data(), 0, 64, 0, 64);
+            eng->load_state(state_ref.data(), 64);
+            for (int32_t tok : dec3) eng->eval(&tok, 1, true);
+            const bool full_exact = bits_equal(eng->logits(), ref_logits);
+
+            // Sub-slice restore (from=7, count=45, first=11, n=20) after clobbering [11, 31) with alt_rows.
+            eng->reset();
+            eng->load_rows(rows_full.data(), 0, 64, 0, 64);
+            eng->load_rows(alt_rows.data(), 0, 64, 11, 20);
+            std::vector<uint8_t> clobbered(full_b, 0u);
+            eng->save_rows(0, 64, clobbered.data());
+            const bool clobber_diff = std::memcmp(clobbered.data(), rows_full.data(), full_b) != 0;
+            eng->load_rows(rows_part.data(), 7, 45, 11, 20);
+            eng->load_state(state_ref.data(), 64);
+            std::vector<uint8_t> restored(full_b, 0xEEu);
+            eng->save_rows(0, 64, restored.data());
+            const bool sub_bytes_exact = clobber_diff && std::memcmp(restored.data(), rows_full.data(), full_b) == 0;
+            for (int32_t tok : dec3) eng->eval(&tok, 1, true);
+            const bool sub_exact = bits_equal(eng->logits(), ref_logits);
+
+            ok = fmt_ok && ref_fin && full_exact && sub_bytes_exact && sub_exact;
+            if (!ok) {
+                std::fprintf(stderr,
+                             "  Qwen4 k8v4 whole/checkpoint failed: fmt=%d(rb=%zu want=%zu) fin=%d full=%d sub_b=%d sub=%d\n",
+                             (int) fmt_ok, eng->row_bytes(), want_rb, (int) ref_fin, (int) full_exact,
+                             (int) sub_bytes_exact, (int) sub_exact);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 whole/checkpoint threw: %s\n", e.what());
+        }
+        expect(ok, "Qwen4 --kv k8v4: whole-cache 832 B/cell + full & sub-slice save_rows/load_rows bit-exact");
+    }
+
+    // 2. Whole-cache multi-seq --batch 2: default multi-seg AND per-slot fallback (q4_multi_seg_attn_override(0)).
+    {
+        std::vector<int32_t> p_s0(48), p_s1(36);
+        for (size_t i = 0; i < p_s0.size(); ++i) p_s0[i] = (int32_t) ((i * 5 + 3) % 64);
+        for (size_t i = 0; i < p_s1.size(); ++i) p_s1[i] = (int32_t) ((i * 9 + 11) % 64);
+        const int32_t d0[4] = {7, 23, 31, 13};
+        const int32_t d1[4] = {19, 43, 5, 57};
+
+        std::vector<float> ref_s0, ref_s1;
+        bool ref_ok = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.graphs = false;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            auto eng = Engine::open(o);
+            eng->eval(p_s0.data(), (int) p_s0.size(), false);
+            for (int32_t t : d0) eng->eval(&t, 1, true);
+            ref_s0.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            eng->reset();
+            eng->eval(p_s1.data(), (int) p_s1.size(), false);
+            for (int32_t t : d1) eng->eval(&t, 1, true);
+            ref_s1.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            ref_ok = all_finite(ref_s0.data(), eng->n_vocab()) && all_finite(ref_s1.data(), eng->n_vocab());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 batch single-seq ref threw: %s\n", e.what());
+        }
+
+        auto run_batch2 = [&](bool& ok_out, double& md0_out, double& md1_out) {
+            ok_out = false;
+            md0_out = md1_out = -1.0;
+            if (!ref_ok) return;
+            try {
+                Options o;
+                o.model = k8v4_path.string();
+                o.max_context = 256;
+                o.prompt_batch = 64;
+                o.batch = 2;
+                o.graphs = true;
+                o.kv_grow = true;
+                o.kv_format = KvFmt::kK8V4;
+                auto eng = Engine::open(o);
+                eng->bind(0);
+                eng->eval(p_s0.data(), (int) p_s0.size(), false);
+                eng->bind(1);
+                eng->eval(p_s1.data(), (int) p_s1.size(), false);
+                const int seqs[2] = {0, 1};
+                for (int r = 0; r < 4; ++r) {
+                    const int32_t toks[2] = {d0[r], d1[r]};
+                    eng->step(seqs, toks, 2);
+                }
+                const float* l0 = eng->logits_of(0);
+                const float* l1 = eng->logits_of(1);
+                const int nv = eng->n_vocab();
+                md0_out = max_diff(l0, ref_s0);
+                md1_out = max_diff(l1, ref_s1);
+                ok_out = all_finite(l0, nv) && all_finite(l1, nv) &&
+                         most_likely(l0, nv) == most_likely(ref_s0.data(), nv) &&
+                         most_likely(l1, nv) == most_likely(ref_s1.data(), nv) &&
+                         md0_out <= 5e-3 && md1_out <= 5e-3;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Qwen4 k8v4 --batch 2 threw: %s\n", e.what());
+            }
+        };
+
+        bool b_def_ok = false;
+        double md0 = -1.0, md1 = -1.0;
+        run_batch2(b_def_ok, md0, md1);
+        if (!b_def_ok) std::fprintf(stderr, "  Qwen4 k8v4 --batch 2 default failed: md0=%g md1=%g\n", md0, md1);
+        expect(b_def_ok, "Qwen4 --kv k8v4: whole-cache --batch 2 concurrent step() matches single-seq reference");
+
+#if !defined(STRATA_GPU_METAL)
+        struct ScopedMultiSegOff {
+            ScopedMultiSegOff() { q4_multi_seg_attn_override(0); }
+            ~ScopedMultiSegOff() { q4_multi_seg_attn_override(-1); }
+        };
+        bool b_fb_ok = false;
+        double fmd0 = -1.0, fmd1 = -1.0;
+        {
+            ScopedMultiSegOff ms_off;
+            run_batch2(b_fb_ok, fmd0, fmd1);
+        }
+        if (!b_fb_ok) std::fprintf(stderr, "  Qwen4 k8v4 --batch 2 fallback failed: md0=%g md1=%g\n", fmd0, fmd1);
+        expect(b_fb_ok, "Qwen4 --kv k8v4: whole-cache --batch 2 with STRATA_POLY_MULTI_SEG_ATTN=0 fallback matches reference");
+#endif
+    }
+
+#if defined(STRATA_GPU_METAL)
+    // 3. Metal fail-closed checks: --kv k8v4 with --kv-block-cache (solo & --batch) or --kv-resident must be rejected cleanly.
+    {
+        bool rejected = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            o.kv_block_cache = 32;
+            o.kv_block_bypass = 16;
+            o.kv_resident = 128 + 4 * (32 + 16);
+            (void) Engine::open(o);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 Metal --kv-block-cache threw unexpected exception: %s\n", e.what());
+        }
+        expect(rejected, "Qwen4 --kv k8v4: Metal rejects --kv-block-cache fail-closed");
+    }
+    {
+        bool rejected = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.batch = 2;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            o.kv_block_cache = 32;
+            o.kv_block_bypass = 16;
+            o.kv_resident = Engine::kBatchBlockRing;
+            (void) Engine::open(o);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 Metal --batch 2 --kv-block-cache threw unexpected exception: %s\n", e.what());
+        }
+        expect(rejected, "Qwen4 --kv k8v4: Metal rejects --batch 2 --kv-block-cache fail-closed");
+    }
+    {
+        bool rejected = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            o.kv_resident = 256;
+            (void) Engine::open(o);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 Metal --kv-resident threw unexpected exception: %s\n", e.what());
+        }
+        expect(rejected, "Qwen4 --kv k8v4: Metal rejects --kv-resident without --kv-block-cache fail-closed");
+    }
+    // 3b. Metal precedence checks: default KvFmt::kAuto + --batch 2 --kv-block-cache and
+    //     --kv-whole (kv_grow=false) + --kv k8v4 --kv-block-cache must still open cleanly.
+    {
+        bool auto_batch_ok = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.batch = 2;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kAuto;
+            o.kv_block_cache = 1024;
+            o.kv_resident = Engine::kBatchBlockRing;
+            auto eng = Engine::open(o);
+            auto_batch_ok = (eng != nullptr);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 Metal kAuto --batch 2 --kv-block-cache threw: %s\n", e.what());
+        }
+        expect(auto_batch_ok, "Qwen4 Metal: default KvFmt::kAuto with --batch 2 --kv-block-cache opens cleanly");
+    }
+    {
+        bool whole_prec_ok = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.kv_grow = false;
+            o.kv_format = KvFmt::kK8V4;
+            o.kv_block_cache = 1024;
+            auto eng = Engine::open(o);
+            whole_prec_ok = (eng != nullptr);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 Metal --kv k8v4 --kv-whole --kv-block-cache threw: %s\n", e.what());
+        }
+        expect(whole_prec_ok, "Qwen4 Metal: --kv-whole takes precedence over --kv-block-cache with --kv k8v4");
+    }
+#else
+    const auto feed = [](Engine& e, const std::vector<int32_t>& ids) {
+        const int n = (int) ids.size();
+        for (int off = 0; off < n; off += 64)
+            e.eval(ids.data() + off, std::min(64, n - off), off + 64 >= n);
+    };
+    // 3. CUDA/HIP single-seq --kv-block-cache + --kv-block-stage-above demote/promote + checkpoint under block-cache.
+    {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        struct ScopedQsaV3Off {
+            ScopedQsaV3Off() { q4_qsa_v3_override(0); }
+            ~ScopedQsaV3Off() { q4_qsa_v3_override(-1); }
+        } v3_off;
+#endif
+        constexpr int kRing = 128, kCache = 32, kBypass = 16;
+        auto make_hk_opts = [&](bool cache, int stage_above) {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.graphs = true;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            if (cache) {
+                o.kv_resident = kRing + 4 * (kCache + kBypass);
+                o.kv_block_cache = kCache;
+                o.kv_block_bypass = kBypass;
+                o.kv_stage_above = stage_above;
+            }
+            return o;
+        };
+
+        std::vector<int32_t> long_prompt(300), alt_prompt(300);
+        for (int i = 0; i < 300; ++i) {
+            long_prompt[(size_t) i] = (i * 7 + 3) % 64;
+            alt_prompt[(size_t) i] = (i * 11 + 19) % 64;
+        }
+        std::vector<int32_t> dec12(12);
+        for (int i = 0; i < 12; ++i) dec12[(size_t) i] = (i * 13 + 5) % 64;
+
+        std::vector<float> ref_prompt, ref_5, ref_12;
+        bool ref_ok = false;
+        try {
+            auto eng = Engine::open(make_hk_opts(false, 0));
+            feed(*eng, long_prompt);
+            ref_prompt.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            for (int i = 0; i < 12; ++i) {
+                eng->eval(&dec12[(size_t) i], 1, true);
+                if (i == 4) ref_5.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            }
+            ref_12.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            ref_ok = all_finite(ref_prompt.data(), eng->n_vocab()) && all_finite(ref_5.data(), eng->n_vocab()) &&
+                     all_finite(ref_12.data(), eng->n_vocab());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 single-seq HK ref threw: %s\n", e.what());
+        }
+
+        // 3a. Staged --kv-block-stage-above: demote_kv() (kv_to_host), ring+cache decode, promote_kv()
+        //     (restore_whole_from_host), and demoted save_rows -> promoted load_rows: all 0-bit exact vs whole-cache.
+        bool staged_ok = false;
+        try {
+            if (ref_ok) {
+                auto eng = Engine::open(make_hk_opts(true, 100));
+                feed(*eng, long_prompt);
+                const bool p_exact = !eng->kv_demoted() && bits_equal(eng->logits(), ref_prompt);
+                eng->demote_kv();
+                const bool cut_ok = eng->kv_demoted();
+                for (int i = 0; i < 5; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const bool ring_exact = bits_equal(eng->logits(), ref_5);
+
+                // Save checkpoint while demoted (exercises ring > 0 k8v4 host-plane save_card_rows).
+                std::vector<uint8_t> ckpt_rows((size_t) 305 * eng->row_bytes());
+                std::vector<uint8_t> ckpt_state(eng->state_bytes());
+                eng->save_rows(0, 305, ckpt_rows.data());
+                eng->save_state(ckpt_state.data());
+
+                // Promote back to whole VRAM (restore_whole_from_host) and finish decoding.
+                eng->promote_kv();
+                const bool prom_flag = !eng->kv_demoted();
+                for (int i = 5; i < 12; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const bool prom_exact = prom_flag && bits_equal(eng->logits(), ref_12);
+
+                // Reset, load demoted checkpoint into whole-cache, demote again, finish decoding -> 0-bit exact.
+                eng->reset();
+                eng->load_rows(ckpt_rows.data(), 0, 305, 0, 305);
+                eng->load_state(ckpt_state.data(), 305);
+                eng->demote_kv();
+                const bool recut_flag = eng->kv_demoted();
+                for (int i = 5; i < 12; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const bool recut_exact = recut_flag && bits_equal(eng->logits(), ref_12);
+
+                staged_ok = p_exact && cut_ok && ring_exact && prom_exact && recut_exact;
+                if (!staged_ok) {
+                    std::fprintf(stderr,
+                                 "  Qwen4 k8v4 staged HK failed: p=%d cut=%d ring=%d prom=%d recut=%d\n",
+                                 (int) p_exact, (int) cut_ok, (int) ring_exact, (int) prom_exact, (int) recut_exact);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 staged HK threw: %s\n", e.what());
+        }
+        expect(staged_ok, "Qwen4 --kv k8v4: --kv-block-stage-above demote/promote/checkpoint 0-bit exact vs whole-cache");
+
+        // 3b. Unstaged --kv-block-cache (kv_stage_above=0): streaming gather prefill + block-cache decode +
+        //     ring > 0 full & sub-slice save_rows/load_rows + sync_hot_ring round-trip.
+        bool unstaged_ok = false;
+        try {
+            if (ref_ok) {
+                auto eng = Engine::open(make_hk_opts(true, 0));
+                feed(*eng, long_prompt);
+                for (int i = 0; i < 5; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const size_t rb = eng->row_bytes();
+                std::vector<uint8_t> ckpt_full((size_t) 305 * rb);
+                std::vector<uint8_t> ckpt_part((size_t) 45 * rb);
+                std::vector<uint8_t> ckpt_state(eng->state_bytes());
+                eng->save_rows(0, 305, ckpt_full.data());
+                eng->save_rows(7, 45, ckpt_part.data());
+                eng->save_state(ckpt_state.data());
+                for (int i = 5; i < 12; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const std::vector<float> cold_ref(eng->logits(), eng->logits() + eng->n_vocab());
+                const double d_vs_whole = max_diff(cold_ref.data(), ref_12);
+                const bool cold_match = all_finite(cold_ref.data(), eng->n_vocab()) && d_vs_whole < 1e-3;
+
+                // Clobber with alt_prompt, restore full + sub-slice under ring > 0, verify 0-bit exact vs cold_ref.
+                eng->reset();
+                feed(*eng, alt_prompt);
+                std::vector<uint8_t> alt_rows((size_t) 300 * rb);
+                eng->save_rows(0, 300, alt_rows.data());
+                eng->reset();
+                eng->load_rows(ckpt_full.data(), 0, 305, 0, 305);
+                eng->load_rows(alt_rows.data(), 0, 300, 11, 20);
+                eng->load_rows(ckpt_part.data(), 7, 45, 11, 20);
+                eng->load_state(ckpt_state.data(), 305);
+                for (int i = 5; i < 12; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const bool ckpt_exact = bits_equal(eng->logits(), cold_ref);
+
+                unstaged_ok = cold_match && ckpt_exact;
+                if (!unstaged_ok) {
+                    std::fprintf(stderr, "  Qwen4 k8v4 unstaged HK failed: d_whole=%g ckpt_exact=%d\n",
+                                 d_vs_whole, (int) ckpt_exact);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 unstaged HK threw: %s\n", e.what());
+        }
+        expect(unstaged_ok, "Qwen4 --kv k8v4: unstaged --kv-block-cache parity + ring>0 sub-slice checkpoint bit-exact");
+    }
+
+    // 4. CUDA/HIP multi-seq --batch 2 --kv-block-cache 1024 --batch-mtp (3-plane chunked mirror + park/restore).
+    {
+        const fs::path k8v4_bhk_path = tmp_dir / "qwen4_k8v4_bhk.gguf";
+        write_synthetic_qwen4_nvfp4(k8v4_bhk_path, /*idx_top_k=*/64, /*with_draft=*/true, /*idx_dim=*/64);
+
+        std::vector<int32_t> prompt_a(1152), prompt_b(1100), prompt_c(1088);
+        for (size_t i = 0; i < prompt_a.size(); ++i) prompt_a[i] = (int32_t) ((i * 7 + 3) % 64);
+        for (size_t i = 0; i < prompt_b.size(); ++i) prompt_b[i] = (int32_t) ((i * 11 + 5) % 64);
+        for (size_t i = 0; i < prompt_c.size(); ++i) prompt_c[i] = (int32_t) ((i * 13 + 17) % 64);
+
+        struct BhkTrace {
+            std::vector<int32_t> toks0, toks1;
+            std::vector<float> logits0, logits1;
+            int64_t pos0 = 0, pos1 = 0;
+            size_t rb = 0, want_rb = 0;
+            bool mtp_active = false;
+        };
+        auto run_bhk = [&](bool hostkv, bool do_park_restore) -> BhkTrace {
+            Options o;
+            o.model = k8v4_bhk_path.string();
+            o.max_context = 2048;
+            o.prompt_batch = 64;
+            o.batch = 2;
+            o.batch_mtp = true;
+            o.graphs = true;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            if (hostkv) {
+                o.kv_block_cache = 1024;
+                o.kv_resident = Engine::kBatchBlockRing;
+                o.kv_block_bypass = 64;
+                o.kv_stage_above = 0;
+            }
+            BhkTrace tr;
+            auto eng = Engine::open(o);
+            tr.rb = eng->row_bytes();
+            tr.want_rb = expected_k8v4_row_bytes(*eng, 2u, 1u, 64u, 4u);
+            tr.mtp_active = eng->steps_guesses();
+
+            eng->bind(0);
+            feed(*eng, prompt_a);
+            const int32_t t0 = most_likely(eng->logits(), eng->n_vocab());
+            eng->bind(1);
+            feed(*eng, prompt_b);
+            const int32_t t1 = most_likely(eng->logits(), eng->n_vocab());
+
+            if (do_park_restore) {
+                const int64_t n1 = eng->pos();
+                std::vector<uint8_t> rows_buf((size_t) n1 * eng->row_bytes());
+                std::vector<uint8_t> state_buf(eng->state_bytes());
+                eng->save_rows(0, n1, rows_buf.data());
+                eng->save_state(state_buf.data());
+                eng->reset();
+                feed(*eng, prompt_c);
+                for (int r = 0; r < 4; ++r) {
+                    const int32_t ct = (int32_t) ((r * 7 + 2) % 64);
+                    eng->eval(&ct, 1, true);
+                }
+                eng->reset();
+                eng->load_rows(rows_buf.data(), 0, n1, 0, n1);
+                eng->load_state(state_buf.data(), n1);
+            }
+
+            eng->bind(0);
+            tr.toks0.push_back(t0);
+            tr.toks1.push_back(t1);
+            const int seqs[2] = {0, 1};
+            int32_t cur[2] = {t0, t1};
+            constexpr int kRounds = 10;
+            for (int r = 0; r < kRounds; ++r) {
+                int32_t guesses[2] = {-1, -1};
+                if (tr.mtp_active) eng->draft_many(seqs, cur, 2, guesses);
+                eng->step(seqs, cur, 2, tr.mtp_active ? guesses : nullptr);
+                const int row0_idx = 0;
+                const int row1_idx = (tr.mtp_active && guesses[0] >= 0) ? 2 : 1;
+                const int32_t p0 = most_likely(eng->logits_of(row0_idx), eng->n_vocab());
+                const int32_t p1 = most_likely(eng->logits_of(row1_idx), eng->n_vocab());
+                int kept[2] = {1, 1};
+                int32_t nxt[2] = {p0, p1};
+                tr.toks0.push_back(p0);
+                tr.toks1.push_back(p1);
+                if (tr.mtp_active && guesses[0] >= 0 && p0 == guesses[0]) {
+                    kept[0] = 2;
+                    nxt[0] = most_likely(eng->logits_of(row0_idx + 1), eng->n_vocab());
+                    tr.toks0.push_back(nxt[0]);
+                }
+                if (tr.mtp_active && guesses[1] >= 0 && p1 == guesses[1]) {
+                    kept[1] = 2;
+                    nxt[1] = most_likely(eng->logits_of(row1_idx + 1), eng->n_vocab());
+                    tr.toks1.push_back(nxt[1]);
+                }
+                if (r + 1 == kRounds) {
+                    const int last0 = row0_idx + (kept[0] - 1);
+                    const int last1 = row1_idx + (kept[1] - 1);
+                    tr.logits0.assign(eng->logits_of(last0), eng->logits_of(last0) + eng->n_vocab());
+                    tr.logits1.assign(eng->logits_of(last1), eng->logits_of(last1) + eng->n_vocab());
+                }
+                if (tr.mtp_active) eng->keep_step(kept);
+                cur[0] = nxt[0];
+                cur[1] = nxt[1];
+            }
+            eng->bind(0);
+            tr.pos0 = eng->pos();
+            eng->bind(1);
+            tr.pos1 = eng->pos();
+            eng->bind(0);
+            return tr;
+        };
+
+        bool bhk_ok = false, bhk_park_ok = false;
+        try {
+            const BhkTrace ref = run_bhk(false, false);
+            const BhkTrace got = run_bhk(true, false);
+            const BhkTrace parked = run_bhk(true, true);
+            const double d0 = max_diff(got.logits0.data(), ref.logits0);
+            const double d1 = max_diff(got.logits1.data(), ref.logits1);
+            bhk_ok = ref.rb == ref.want_rb && got.rb == got.want_rb && got.mtp_active && ref.mtp_active &&
+                     got.pos0 == ref.pos0 && got.pos1 == ref.pos1 && got.pos0 > 1152 && got.pos1 > 1100 &&
+                     got.toks0 == ref.toks0 && got.toks1 == ref.toks1 &&
+                     all_finite(got.logits0.data(), (int) got.logits0.size()) &&
+                     all_finite(got.logits1.data(), (int) got.logits1.size()) && d0 <= 5e-3 && d1 <= 5e-3;
+            const bool park_exact = bits_equal(parked.logits0.data(), got.logits0) &&
+                                    bits_equal(parked.logits1.data(), got.logits1);
+            bhk_park_ok = parked.pos0 == got.pos0 && parked.pos1 == got.pos1 &&
+                          parked.toks0 == got.toks0 && parked.toks1 == got.toks1 && park_exact;
+            if (!bhk_ok) {
+                std::fprintf(stderr,
+                             "  Qwen4 k8v4 batch HK failed: rb=%zu/%zu mtp=%d/%d pos=%lld/%lld,%lld/%lld d0=%g d1=%g\n",
+                             got.rb, got.want_rb, (int) got.mtp_active, (int) ref.mtp_active,
+                             (long long) got.pos0, (long long) ref.pos0, (long long) got.pos1, (long long) ref.pos1,
+                             d0, d1);
+            }
+            if (!bhk_park_ok) {
+                std::fprintf(stderr,
+                             "  Qwen4 k8v4 batch HK park/restore failed: d0=%g d1=%g\n",
+                             max_diff(parked.logits0.data(), got.logits0),
+                             max_diff(parked.logits1.data(), got.logits1));
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 batch HK threw: %s\n", e.what());
+        }
+        expect(bhk_ok, "Qwen4 --kv k8v4: --batch 2 --kv-block-cache 1024 --batch-mtp (3-plane chunked mirror) matches whole-cache");
+        expect(bhk_park_ok, "Qwen4 --kv k8v4: --batch 2 --kv-block-cache save_rows/load_rows park/restore 0-bit exact");
+    }
+#endif
+}
+
+}  // namespace
+#endif
+
 int main(int argc, char** argv) {
     bool only_26 = false;
     for (int i = 1; i < argc; ++i)
@@ -2367,8 +4492,22 @@ int main(int argc, char** argv) {
                    std::fabs(resolve_df2_conf_cut_auto(20, true) - 0.50f) < 1e-6f &&
                    std::fabs(resolve_df2_conf_cut_auto(32, true) - 0.35f) < 1e-6f &&
                    resolve_df2_conf_cut_auto(64, true) == 0.f &&
-                   resolve_df2_conf_cut_auto(0, true) == 0.f,
-                   "resolve_df2_conf_cut_auto maps partial-cache and GPU core tiers cleanly");
+                   resolve_df2_conf_cut_auto(0, true) == 0.f &&
+                   std::fabs(resolve_df2_conf_cut_auto(16, true, true) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, true, true) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(40, true, true) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(10, true, true) - 0.50f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(8, true, true) - 0.50f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, true, false) - 0.50f) < 1e-6f &&
+                   resolve_df2_conf_cut_auto(64, true, true) == 0.f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, false, true) - 0.55f) < 1e-6f,
+                   "resolve_df2_conf_cut_auto maps partial-cache, Apple10 16..40c, and GPU core tiers cleanly");
+            expect(resolve_step_windows_df2_conf_cut(false, false, false, 0.35f, 0.50f) == 0.f &&
+                   std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 0.35f, 0.50f) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 0.f, 0.35f) - 0.35f) < 1e-6f &&
+                   resolve_step_windows_df2_conf_cut(true, true, false, 0.35f, 0.50f) == 0.f &&
+                   resolve_step_windows_df2_conf_cut(true, false, true, 0.35f, 0.50f) == 0.f,
+                   "resolve_step_windows_df2_conf_cut enforces opt-in, force_max, and use_trees gating");
             Qwen4 eng;
             {
                 ScopedEnv sc("STRATA_POLY_DF2_CONF_CUT", nullptr);
@@ -3773,7 +5912,8 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         // 8e. Opt-in CUDA/HIP native FP16 QSA indexer idx_pool (STRATA_POLY_IDX_POOL_FP16=1, idx_dim=128):
         //     solo --kv nvfp4 (SM80+) / q8_0 --kv-block-cache (prefill + decode + park/restore card-row round-trip +
-        //     FP32->FP16 cross-restore) and --batch 2 concurrent step (exercising d_seg_slots_ guard + seqs_f16).
+        //     FP32->FP16 cross-restore) and --batch 2 concurrent step (both multi-seg QsaSegSlot and MULTI_SEG_ATTN=0
+        //     exercising q4_idx_store_pool_seqs_f16).
         {
             const fs::path qwen4_idx128_path = tmp.path / "qwen4_idx128.gguf";
             write_synthetic_qwen4_nvfp4(qwen4_idx128_path, 16, /*with_draft=*/false, /*idx_dim=*/128);
@@ -3885,9 +6025,13 @@ int main(int argc, char** argv) {
                               std::isfinite(d_vs_f32) && d_vs_f32 < 0.5;
                 }
 
-                // FP16 candidate: --batch 2 concurrent step (ring == 0, exercises d_seg_slots_ guard + seqs_f16)
+                // FP16 candidate: --batch 2 concurrent step (multi-seg QsaSegSlot + MULTI_SEG_ATTN=0 seqs_f16 path)
                 {
                     CudaIdxF16Guard g(1);
+                    struct MultiSegGuard {
+                        explicit MultiSegGuard(int mode) { q4_multi_seg_attn_override(mode); }
+                        ~MultiSegGuard() { q4_multi_seg_attn_override(-1); }
+                    };
                     std::vector<int32_t> p48(48);
                     for (int i = 0; i < 48; ++i) p48[(size_t) i] = (i * 11 + 5) % 64;
                     std::vector<float> solo_r0;
@@ -3897,23 +6041,32 @@ int main(int argc, char** argv) {
                         for (int32_t tok : dec_toks) solo->eval(&tok, 1, true);
                         solo_r0.assign(solo->logits(), solo->logits() + solo->n_vocab());
                     }
-                    auto eng = Engine::open(make_idx16_opts(/*block_cache=*/false, /*batch=*/2, /*graphs=*/false));
-                    eng->bind(0);
-                    eng->eval(p48.data(), (int) p48.size(), true);
-                    eng->bind(1);
-                    eng->eval(p48.data(), (int) p48.size(), true);
-                    for (int32_t tok : dec_toks) {
-                        const int seqs[2] = {0, 1};
-                        const int32_t toks[2] = {tok, tok};
-                        eng->step(seqs, toks, 2);
+                    batch_ok = all_finite(solo_r0);
+                    d_batch_solo = 0.0;
+                    d_batch_pair = 0.0;
+                    for (int multi_seg : {1, 0}) {
+                        ScopedEnv seg_env("STRATA_POLY_MULTI_SEG_ATTN", multi_seg ? nullptr : "0");
+                        MultiSegGuard seg_g(multi_seg ? -1 : 0);
+                        auto eng = Engine::open(make_idx16_opts(/*block_cache=*/false, /*batch=*/2, /*graphs=*/false));
+                        eng->bind(0);
+                        eng->eval(p48.data(), (int) p48.size(), true);
+                        eng->bind(1);
+                        eng->eval(p48.data(), (int) p48.size(), true);
+                        for (int32_t tok : dec_toks) {
+                            const int seqs[2] = {0, 1};
+                            const int32_t toks[2] = {tok, tok};
+                            eng->step(seqs, toks, 2);
+                        }
+                        std::vector<float> l0(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
+                        std::vector<float> l1(eng->logits_of(1), eng->logits_of(1) + eng->n_vocab());
+                        const double cur_solo = std::max(maxdiff(l0.data(), solo_r0), maxdiff(l1.data(), solo_r0));
+                        const double cur_pair = maxdiff(l0.data(), l1);
+                        d_batch_solo = std::max(d_batch_solo, cur_solo);
+                        d_batch_pair = std::max(d_batch_pair, cur_pair);
+                        batch_ok = batch_ok && all_finite(l0) && all_finite(l1) &&
+                                   std::isfinite(cur_pair) && cur_pair < 1e-4 &&
+                                   std::isfinite(cur_solo) && cur_solo < 1e-3;
                     }
-                    std::vector<float> l0(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
-                    std::vector<float> l1(eng->logits_of(1), eng->logits_of(1) + eng->n_vocab());
-                    d_batch_solo = std::max(maxdiff(l0.data(), solo_r0), maxdiff(l1.data(), solo_r0));
-                    d_batch_pair = maxdiff(l0.data(), l1);
-                    batch_ok = all_finite(solo_r0) && all_finite(l0) && all_finite(l1) &&
-                               std::isfinite(d_batch_pair) && d_batch_pair < 1e-4 &&
-                               std::isfinite(d_batch_solo) && d_batch_solo < 1e-3;
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "  8e QSA idx_pool FP16 E2E failed: %s\n", e.what());
@@ -5718,6 +7871,8 @@ int main(int argc, char** argv) {
             return any_nz;
         };
 
+        // Isolate #538 --stage-next 0 vs 1 bit-exact comparison from auto-promoted token-aggregated MoE prefill.
+        ScopedEnv no_agg("STRATA_POLY_CUDA_MOE_AGG", "0");
         std::vector<float> base_logits;
         {
             ScopedEnv no_mirror("STRATA_POLY_MIRROR", "0");
@@ -9952,6 +12107,226 @@ int main(int argc, char** argv) {
         test_cuda_pinned_row_ring_parity(q4_ring_path);
     }
 #endif
+#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+    // 27. CUDA VMM zero-copy 2-segment KV CoW prefix sharing (STRATA_POLY_CUDA_KV_COW=1, Q8_0 & NVFP4).
+    test_cuda_kv_cow_prefix_sharing(tmp.path);
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // 27b. Opt-in CUDA CoW pinned row ring (STRATA_POLY_CUDA_COW_PINNED_RING=1) & flat pinned park (STRATA_POLY_CUDA_PINNED_PARK=1).
+    if (!only_26) {
+        test_cuda_cow_pinned_ring_and_pinned_park(tmp.path);
+    }
+#endif
+#endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // 28. CUDA/HIP moe_gather_add kernel parity: float4 fast path (n_embd=2048), scalar fallback (n_embd=259),
+    //     unaligned pointer fallback, empty range (p0 == p1), single/multi-row, non-contiguous tok_ids, zero-work.
+    if (!only_26) {
+        auto run_gather_case = [&](int n_embd, bool unaligned_dx, const char* label) -> bool {
+            const int acc_rows = 64;
+            // Unique non-contiguous token indices covering multi-row, single-row, and empty range (p0 == p1).
+            const std::vector<int32_t> h_tok_ids = {37, 2, 61, 0, 19, 44, 11, 53};
+            const std::vector<int> counts = {5, 1, 0, 8, 3, 0, 2, 4};
+            const int n_tok = static_cast<int>(h_tok_ids.size());
+            std::vector<int32_t> h_tok_off(static_cast<size_t>(n_tok + 1), 0);
+            int n_rows = 0;
+            for (int i = 0; i < n_tok; ++i) {
+                h_tok_off[static_cast<size_t>(i)] = n_rows;
+                n_rows += counts[static_cast<size_t>(i)];
+            }
+            h_tok_off[static_cast<size_t>(n_tok)] = n_rows;
+
+            std::mt19937 rng(20261224u + static_cast<uint32_t>(n_embd) + (unaligned_dx ? 7u : 0u));
+            std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+            std::vector<int32_t> h_row_idx(static_cast<size_t>(n_rows));
+            for (int r = 0; r < n_rows; ++r) h_row_idx[static_cast<size_t>(r)] = r;
+            std::shuffle(h_row_idx.begin(), h_row_idx.end(), rng);
+
+            std::vector<float> h_row_w(static_cast<size_t>(n_rows));
+            for (float& w : h_row_w) w = dist(rng);
+
+            const int dx_pad = unaligned_dx ? 1 : 0;
+            std::vector<float> h_dx(static_cast<size_t>(n_rows) * static_cast<size_t>(n_embd) +
+                                    static_cast<size_t>(dx_pad));
+            for (float& v : h_dx) v = dist(rng);
+
+            std::vector<float> h_acc_init(static_cast<size_t>(acc_rows) * static_cast<size_t>(n_embd));
+            for (float& v : h_acc_init) v = dist(rng);
+
+            // Scalar CPU reference
+            std::vector<float> h_ref = h_acc_init;
+            for (int i = 0; i < n_tok; ++i) {
+                const int p0 = h_tok_off[static_cast<size_t>(i)];
+                const int p1 = h_tok_off[static_cast<size_t>(i + 1)];
+                if (p0 >= p1) continue;
+                const size_t tok = static_cast<size_t>(h_tok_ids[static_cast<size_t>(i)]);
+                for (int c = 0; c < n_embd; ++c) {
+                    float sum = 0.0f;
+                    for (int p = p0; p < p1; ++p) {
+                        const size_t r = static_cast<size_t>(h_row_idx[static_cast<size_t>(p)]);
+                        sum = std::fmaf(h_dx[static_cast<size_t>(dx_pad) + r * static_cast<size_t>(n_embd) +
+                                             static_cast<size_t>(c)],
+                                        h_row_w[static_cast<size_t>(p)], sum);
+                    }
+                    h_ref[tok * static_cast<size_t>(n_embd) + static_cast<size_t>(c)] += sum;
+                }
+            }
+
+            float *d_dx = nullptr, *d_row_w = nullptr, *d_acc = nullptr;
+            int32_t *d_tok_ids = nullptr, *d_tok_off = nullptr, *d_row_idx = nullptr;
+            bool ok = true;
+            if (cudaMalloc(&d_dx, h_dx.size() * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_tok_ids, h_tok_ids.size() * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_tok_off, h_tok_off.size() * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_row_idx, h_row_idx.size() * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_row_w, h_row_w.size() * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_acc, h_acc_init.size() * sizeof(float)) != cudaSuccess) {
+                ok = false;
+            }
+            if (ok) {
+                cudaMemcpy(d_dx, h_dx.data(), h_dx.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_tok_ids, h_tok_ids.data(), h_tok_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_tok_off, h_tok_off.data(), h_tok_off.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_row_idx, h_row_idx.data(), h_row_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_row_w, h_row_w.data(), h_row_w.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_acc, h_acc_init.data(), h_acc_init.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+                moe_gather_add(d_dx + dx_pad, d_tok_ids, d_tok_off, d_row_idx, d_row_w, d_acc,
+                               n_embd, n_tok, n_rows, acc_rows, nullptr);
+                // Zero-work calls must be no-ops leaving acc untouched.
+                moe_gather_add(d_dx + dx_pad, d_tok_ids, d_tok_off, d_row_idx, d_row_w, d_acc,
+                               n_embd, 0, n_rows, acc_rows, nullptr);
+                moe_gather_add(d_dx + dx_pad, d_tok_ids, d_tok_off, d_row_idx, d_row_w, d_acc,
+                               n_embd, n_tok, 0, acc_rows, nullptr);
+
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    ok = false;
+                } else {
+                    std::vector<float> h_got(h_acc_init.size(), 0.0f);
+                    cudaMemcpy(h_got.data(), d_acc, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    float max_err = 0.0f;
+                    for (size_t idx = 0; idx < h_got.size(); ++idx) {
+                        max_err = std::max(max_err, std::fabs(h_got[idx] - h_ref[idx]));
+                    }
+                    if (!(max_err < 1e-5f)) {
+                        std::fprintf(stderr, "  moe_gather_add %s max_err=%.6g\n", label, max_err);
+                        ok = false;
+                    }
+                }
+            }
+            cudaFree(d_dx);
+            cudaFree(d_tok_ids);
+            cudaFree(d_tok_off);
+            cudaFree(d_row_idx);
+            cudaFree(d_row_w);
+            cudaFree(d_acc);
+            return ok;
+        };
+
+        expect(run_gather_case(2048, false, "vec4-2048"),
+               "moe_gather_add: float4 fast path (n_embd=2048) matches CPU reference");
+        expect(run_gather_case(259, false, "scalar-259"),
+               "moe_gather_add: scalar fallback (n_embd=259) matches CPU reference");
+        expect(run_gather_case(64, true, "unaligned-64"),
+               "moe_gather_add: unaligned pointer fallback matches CPU reference");
+    }
+#endif
+
+#if !defined(STRATA_GPU_SYCL)
+    // 29. Opt-in Qwen4 asymmetric KV cache (--kv k8v4): whole-cache, --batch 2 (multi-seg + fallback),
+    //     full/sub-slice checkpoints, CUDA/HIP single & batch --kv-block-cache + --kv-block-stage-above, Metal fail-closed.
+    if (!only_26) {
+        test_qwen4_k8v4(tmp.path);
+    }
+#endif
+
+    // 30. Review-audit regressions: wide_mmvq::type_supported() guard & Qwen4 gr_up_scratch_latched_ early=false->final=true.
+    if (!only_26) {
+        expect(wide_mmvq::type_supported(8) && wide_mmvq::type_supported(12) &&
+                   wide_mmvq::type_supported(13) && wide_mmvq::type_supported(14),
+               "wide_mmvq::type_supported accepts Q8_0(8), Q4_K(12), Q5_K(13), Q6_K(14)");
+        expect(!wide_mmvq::type_supported(30) && !wide_mmvq::type_supported(0) &&
+                   !wide_mmvq::type_supported(1) && !wide_mmvq::type_supported(11) &&
+                   !wide_mmvq::type_supported(23),
+               "wide_mmvq::type_supported rejects BF16(30), F32(0), F16(1), Q3_K(11), IQ4_XS(23)");
+
+        // Early partial-cache estimator honors expert_cap < total_moe_experts even when VRAM fits all weights.
+        {
+            cuda_detail::CudaHwTopo w8{};
+            w8.sm_major = 12;
+            w8.sm_minor = 0;
+            w8.total_vram_bytes = uint64_t(8) << 30;
+            w8.host_ram_bytes = uint64_t(32) << 30;
+            w8.is_windows = true;
+            w8.is_wddm = true;
+            expect(!cuda_detail::estimate_partial_cache_expected(w8, uint64_t(1) << 30, uint64_t(7) << 30, 0, -1, 16),
+                   "early partial-cache: small model with no expert_cap predicts all_cached");
+            expect(cuda_detail::estimate_partial_cache_expected(w8, uint64_t(1) << 30, uint64_t(7) << 30, 0, 2, 16),
+                   "early partial-cache: STRATA_GPU_EXPERTS=2 < 16 predicts partial cache");
+            expect(!cuda_detail::estimate_partial_cache_expected(w8, uint64_t(1) << 30, uint64_t(7) << 30, 0, 16, 16),
+                   "early partial-cache: STRATA_GPU_EXPERTS=16 == 16 predicts all_cached");
+        }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        // Verify Qwen4::assign_scratch() latches gr_up_scratch_latched_ at Engine::alloc() so an
+        // early=false -> final=true transition never grows prompt scratch past prompt_map_.reserved.
+        {
+            const fs::path q4_path = tmp.path / "qwen4_gr_latch.gguf";
+            write_synthetic_qwen4_nvfp4(q4_path, /*idx_top_k=*/16, /*with_draft=*/false);
+            ScopedEnv no_fp8("STRATA_POLY_HC_FP8", nullptr);
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            struct AutotuneOffGuard {
+                AutotuneOffGuard() {
+                    cuda_detail::set_cuda_autotune_override_for_test(0);
+                    set_gr_norm_q8_fused_override_for_test(2);
+                }
+                ~AutotuneOffGuard() {
+                    set_gr_norm_q8_fused_override_for_test(-1);
+                    cuda_detail::set_cuda_autotune_override_for_test(-1);
+                    cuda_detail::reset_active_cuda_tier_defaults();
+                }
+            } at_guard;
+            Options o;
+            o.model = q4_path.string();
+            o.max_context = 64;
+            o.prompt_batch = 64;
+            o.window = 1;
+            auto eng = Engine::open(o);
+            auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+            expect(q4 != nullptr, "gr_up_scratch_latched: synthetic Qwen4 loaded");
+            if (q4) {
+                const size_t initial_floats = Qwen4RoVerifyTestAccess::recheck_prompt_scratch_floats(*q4);
+                expect(Qwen4RoVerifyTestAccess::gr_up_scratch_latched(*q4) == 0,
+                       "gr_up_scratch_latched: latched 0 when disabled during alloc()");
+                expect(!Qwen4RoVerifyTestAccess::has_gr_up_scratch(*q4),
+                       "gr_up_scratch_latched: gr_inv_/gr_lob_/gr_wup_ stay null when latched 0");
+
+                // Flip active_cuda_tier_defaults().gr_norm_q8_fused ON post-alloc (simulating early=false -> final=true).
+                cuda_detail::CudaTierDefaults d{};
+                d.gr_norm_q8_fused = true;
+                cuda_detail::set_active_cuda_tier_defaults(d);
+                expect(gr_norm_q8_fused_enabled(),
+                       "gr_up_scratch_latched: flipped tier default enables gr_norm_q8_fused_enabled()");
+                const size_t after_floats = Qwen4RoVerifyTestAccess::recheck_prompt_scratch_floats(*q4);
+                expect(after_floats == initial_floats,
+                       "gr_up_scratch_latched: prompt scratch size unchanged after early=false -> final=true flip");
+                expect(!Qwen4RoVerifyTestAccess::has_gr_up_scratch(*q4),
+                       "gr_up_scratch_latched: gr_inv_/gr_lob_/gr_wup_ remain null after flip");
+                std::vector<DispatchPathState> dpaths;
+                Qwen4RoVerifyTestAccess::collect_dispatch_paths(*q4, dpaths);
+                bool saw_gr_inactive = false;
+                for (const DispatchPathState& st : dpaths) {
+                    if (st.name == "gr_norm_q8_fused") {
+                        saw_gr_inactive = !st.active;
+                    }
+                }
+                expect(saw_gr_inactive,
+                       "gr_up_scratch_latched: collect_arch_dispatch_paths reports gr_norm_q8_fused inactive");
+                cuda_detail::reset_active_cuda_tier_defaults();
+            }
+        }
+#endif
+    }
 
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;

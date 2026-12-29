@@ -414,15 +414,421 @@ void test_align_cache_every_for_max_rows() {
     unsetenv("STRATA_POLY_ALIGN_CACHE_EVERY");
     require(!PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false),
             "unset STRATA_POLY_ALIGN_CACHE_EVERY defaults to false");
+    require(PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", true),
+            "unset STRATA_POLY_ALIGN_CACHE_EVERY follows true tier default");
+    require(align_cache_every_for_max_rows(
+                2048, 4096, false, PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", true)) == 4096,
+            "unset STRATA_POLY_ALIGN_CACHE_EVERY with true tier default aligns 2048 -> 4096");
     setenv("STRATA_POLY_ALIGN_CACHE_EVERY", "1", 1);
     require(PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false),
             "STRATA_POLY_ALIGN_CACHE_EVERY=1 parses true");
     setenv("STRATA_POLY_ALIGN_CACHE_EVERY", "0", 1);
     require(!PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false),
             "STRATA_POLY_ALIGN_CACHE_EVERY=0 parses false");
+    require(!PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", true),
+            "STRATA_POLY_ALIGN_CACHE_EVERY=0 overrides true tier default");
+    require(align_cache_every_for_max_rows(
+                2048, 4096, false, PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", true)) == 2048,
+            "STRATA_POLY_ALIGN_CACHE_EVERY=0 keeps 2048 even when tier default is true");
     unsetenv("STRATA_POLY_ALIGN_CACHE_EVERY");
 #endif
     std::printf("PASS prefill_slice_test (align_cache_every_for_max_rows)\n");
+}
+
+void test_partial_writing_chunk() {
+    // 1) Default OFF (0): byte-identical legacy writing_chunk=512 and piece_calls=1 when !all_cached.
+    {
+        PrefillSliceConfig cfg;
+        require(cfg.partial_writing_chunk == 0, "partial_writing_chunk must default to 0 (off)");
+        PrefillSliceController ctl(cfg);
+        require(!ctl.partial_writing_active(/*all_cached=*/false, /*is_dense=*/false),
+                "default partial_writing_chunk=0 must be inactive");
+        require(!ctl.partial_writing_active(/*all_cached=*/true, /*is_dense=*/false),
+                "default partial_writing_chunk=0 inactive when all_cached");
+        require(!ctl.partial_writing_active(/*all_cached=*/false, /*is_dense=*/true),
+                "default partial_writing_chunk=0 inactive when dense");
+        require(ctl.partial_piece_calls(1024, 8) == 1, "default partial_piece_calls -> 1");
+        require(ctl.partial_writing_tokens(1024, 8192, 8) == 512, "default partial_writing_tokens -> 512");
+        require(ctl.next_chunk(1024, true, false) == 512, "default next_chunk(!all_cached) -> exact 512");
+    }
+
+    // 2) Opt-in 2048 and 4096 with max_rows=1024, max_read=8192, kPiece=8:
+    //    active ONLY for !all_cached && !is_dense; enters layer-major (n_calls>=2, tokens>=1024).
+    for (const int64_t target : {int64_t(2048), int64_t(4096)}) {
+        PrefillSliceConfig cfg;
+        cfg.partial_writing_chunk = target;
+        PrefillSliceController ctl(cfg);
+        require(ctl.partial_writing_active(/*all_cached=*/false, /*is_dense=*/false),
+                "opt-in partial_writing_chunk active for !all_cached && !is_dense");
+        require(!ctl.partial_writing_active(/*all_cached=*/true, /*is_dense=*/false),
+                "opt-in partial_writing_chunk must leave all_cached untouched");
+        require(!ctl.partial_writing_active(/*all_cached=*/false, /*is_dense=*/true),
+                "opt-in partial_writing_chunk must leave dense (total_experts==0) untouched");
+        require(!ctl.partial_writing_active(/*all_cached=*/true, /*is_dense=*/true),
+                "opt-in partial_writing_chunk must leave all_cached dense untouched");
+        const int64_t expected_calls = target / 1024;
+        const int64_t calls = ctl.partial_piece_calls(1024, 8, 8192);
+        const int64_t toks = ctl.partial_writing_tokens(1024, 8192, 8);
+        require(ctl.partial_piece_calls(1024, 8) == expected_calls, "2-arg partial_piece_calls matches target/max_rows");
+        require(calls == expected_calls, "3-arg partial_piece_calls matches target/max_rows");
+        require(toks == target, "partial_writing_tokens matches requested 2048/4096 chunk");
+        require(calls >= 2 && toks >= 1024 && toks <= 8192 && toks <= calls * 1024,
+                "partial writing piece satisfies layer-major and max_read bounds");
+        // Between pieces, active decode slots keep legacy 0.5 * piece_ms burst budget so they never starve.
+        require(std::fabs(ctl.decode_budget_ms(2000.0, false, toks) - 1000.0) < 1e-9,
+                "!all_cached keeps 0.5 * piece_ms decode burst between partial writing pieces");
+        require(ctl.decode_burst_continue(0, 0.0, 2000.0, false, toks),
+                "!all_cached runs decode burst after layer-major piece");
+    }
+
+    // 3) Clamping, 64-rounding, max_read bound, and kPiece * max_rows bound.
+    {
+        PrefillSliceConfig cfg_neg;
+        cfg_neg.partial_writing_chunk = -128;
+        require(PrefillSliceController(cfg_neg).config().partial_writing_chunk == 0, "negative clamps to 0 (off)");
+
+        PrefillSliceConfig cfg_lo;
+        cfg_lo.partial_writing_chunk = 512;
+        PrefillSliceController ctl_lo(cfg_lo);
+        require(ctl_lo.config().partial_writing_chunk == 1024, "positive < 1024 clamps up to 1024");
+        require(ctl_lo.partial_piece_calls(512, 8, 8192) == 2, "1024 with max_rows=512 -> 2 calls");
+        require(ctl_lo.partial_writing_tokens(512, 8192, 8) == 1024, "1024 with max_rows=512 -> 1024 tokens");
+        require(ctl_lo.partial_piece_calls(1024, 8, 8192) == 1,
+                "1024 with max_rows=1024 -> 1 call (consistent single eval slice)");
+        require(ctl_lo.partial_writing_tokens(1024, 8192, 8) == 1024, "1024 honors requested token cap");
+
+        PrefillSliceConfig cfg_round;
+        cfg_round.partial_writing_chunk = 2500;
+        PrefillSliceController ctl_round(cfg_round);
+        require(ctl_round.config().partial_writing_chunk == 2496, "2500 rounds down to 2496 (mult of 64)");
+        require(ctl_round.partial_piece_calls(1024, 8, 8192) == 3, "2496 with max_rows=1024 -> 3 calls");
+        require(ctl_round.partial_writing_tokens(1024, 8192, 8) == 2496, "2496 tokens within 3*1024 and max_read");
+
+        PrefillSliceConfig cfg_hi;
+        cfg_hi.partial_writing_chunk = 16384;
+        PrefillSliceController ctl_hi(cfg_hi);
+        require(ctl_hi.config().partial_writing_chunk == 8192, "16384 clamps down to 8192");
+        require(ctl_hi.partial_piece_calls(1024, 8, 4096) == 4, "max_read=4096 caps partial_piece_calls to 4");
+        require(ctl_hi.partial_writing_tokens(1024, 4096, 8) == 4096, "max_read=4096 caps partial_writing_tokens");
+        require(ctl_hi.partial_piece_calls(512, 8, 16384) == 8, "kPiece=8 caps partial_piece_calls to 8");
+        require(ctl_hi.partial_writing_tokens(512, 16384, 8) == 4096,
+                "partial_writing_tokens never exceeds piece_calls * max_rows");
+        require(ctl_hi.partial_piece_calls(1024, 8, 1024) == 1, "single-buffer max_read==max_rows caps calls to 1");
+        require(ctl_hi.partial_writing_tokens(1024, 1024, 8) == 1024,
+                "single-buffer max_read==max_rows caps tokens to max_read");
+    }
+
+    // 4) Environment parsing round-trip via PrefillSliceConfig::from_env()
+    {
+#if !defined(_WIN32)
+        unsetenv("STRATA_POLY_PARTIAL_WRITING_CHUNK");
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 0,
+                "unset STRATA_POLY_PARTIAL_WRITING_CHUNK defaults to 0");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "0", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 0,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=0 disables");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "-1", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 0,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=-1 disables");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "512", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 1024,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=512 clamps to 1024");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "2048", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 2048,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=2048");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "2500", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 2496,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=2500 rounds down to 2496");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "4096", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 4096,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=4096");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "16384", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 8192,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=16384 clamps to 8192");
+        unsetenv("STRATA_POLY_PARTIAL_WRITING_CHUNK");
+#endif
+    }
+    std::printf("PASS prefill_slice_test (partial_writing_chunk)\n");
+}
+
+void test_batch_interleave_fair() {
+    const double kNan = std::nan("");
+    const double kInf = HUGE_VAL;
+
+    // 1) Default OFF (interleave_fair = false): exact legacy byte-identical behavior.
+    {
+        PrefillSliceConfig cfg;
+        require(!cfg.interleave_fair, "interleave_fair must default to false (opt-in)");
+        PrefillSliceController ctl(cfg);
+        require(!ctl.interleave_fair_enabled(), "default interleave_fair_enabled() must be false");
+
+        // Legacy allow_no_preempt_piece ignores wall-clock elapsed_no_preempt_ms (token cap 4096 only).
+        require(!ctl.allow_no_preempt_piece(false, 0, 0.0), "legacy req_no_preempt=false -> false");
+        require(ctl.allow_no_preempt_piece(true, 0, 0.0), "legacy no_preempt 0 toks -> true");
+        require(ctl.allow_no_preempt_piece(true, 4095, 9999.0), "legacy no_preempt ignores 9999ms below 4096 toks");
+        require(ctl.allow_no_preempt_piece(true, 4095, kNan), "legacy no_preempt ignores NaN below 4096 toks");
+        require(!ctl.allow_no_preempt_piece(true, 4096, 0.0), "legacy no_preempt stops at 4096 toks");
+
+        // Legacy should_run_between_decode is exact !allow_no_preempt_piece.
+        require(ctl.should_run_between_decode(false, 0, 0.0), "legacy non-no_preempt runs decode");
+        require(!ctl.should_run_between_decode(true, 512, 500.0), "legacy no_preempt suppresses decode <4096 toks");
+        require(ctl.should_run_between_decode(true, 4096, 10.0), "legacy no_preempt runs decode at >=4096 toks");
+
+        // Legacy no_preempt_piece_tokens returns exact 4096 - done_unread regardless of max_rows.
+        require(ctl.no_preempt_piece_tokens(0, 1024) == 4096, "legacy no_preempt_piece_tokens(0, 1024) == 4096");
+        require(ctl.no_preempt_piece_tokens(512, 256) == 3584, "legacy no_preempt_piece_tokens(512, 256) == 3584");
+        require(ctl.no_preempt_piece_tokens(4096, 1024) == 0, "legacy no_preempt_piece_tokens(4096, 1024) == 0");
+        require(ctl.no_preempt_piece_tokens(5000, 1024) == 0, "legacy no_preempt_piece_tokens clamps >4096 to 0");
+
+        // Legacy BYIELD / post-BGEN fairness hooks are strict no-ops.
+        require(!ctl.need_step_before_byield(true, 100.0), "legacy need_step_before_byield always false");
+        require(!ctl.need_step_before_byield(false, 100.0), "legacy need_step_before_byield !writing false");
+        require(!ctl.need_step_before_next_cmd(true, true), "legacy need_step_before_next_cmd always false");
+        require(!ctl.is_heavy_bgen_work(false, 100.0), "legacy is_heavy_bgen_work always false");
+        require(!ctl.is_heavy_bgen_work(true, 100.0), "legacy is_heavy_bgen_work ahead always false");
+    }
+
+    // 2) Opt-in ON (interleave_fair = true): 150ms no_preempt cap + 4096 tok cap, BYIELD step, heavy BGEN step, BCOK exemption.
+    {
+        PrefillSliceConfig cfg;
+        cfg.interleave_fair = true;
+        PrefillSliceController ctl(cfg);
+        require(ctl.interleave_fair_enabled(), "opt-in interleave_fair_enabled() must be true");
+
+        // no_preempt: both 4096-tok cap and 150ms wall-clock cap enforced (whichever hits first), fail-closed on NaN/Inf.
+        require(!ctl.allow_no_preempt_piece(false, 0, 0.0), "fair req_no_preempt=false -> false");
+        require(ctl.allow_no_preempt_piece(true, 0, 0.0), "fair no_preempt 0 toks 0ms -> true");
+        require(ctl.allow_no_preempt_piece(true, 4095, 149.99), "fair no_preempt below both caps -> true");
+        require(!ctl.allow_no_preempt_piece(true, 4096, 10.0), "fair no_preempt stops at 4096-tok cap first");
+        require(!ctl.allow_no_preempt_piece(true, 512, 150.0), "fair no_preempt stops at 150ms wall-clock cap first");
+        require(!ctl.allow_no_preempt_piece(true, 512, 250.0), "fair no_preempt stops above 150ms");
+        require(!ctl.allow_no_preempt_piece(true, 512, kNan), "fair no_preempt fail-closed on NaN");
+        require(!ctl.allow_no_preempt_piece(true, 512, kInf), "fair no_preempt fail-closed on +Inf");
+        require(!ctl.allow_no_preempt_piece(true, 512, -kInf), "fair no_preempt fail-closed on -Inf");
+
+        require(ctl.should_run_between_decode(false, 0, 0.0), "fair non-no_preempt runs decode");
+        require(!ctl.should_run_between_decode(true, 512, 149.9), "fair no_preempt suppresses decode under caps");
+        require(ctl.should_run_between_decode(true, 512, 150.0), "fair no_preempt unblocks decode at 150ms");
+        require(ctl.should_run_between_decode(true, 4096, 10.0), "fair no_preempt unblocks decode at 4096 toks");
+        require(ctl.should_run_between_decode(true, 512, kNan), "fair no_preempt unblocks decode on NaN");
+
+        // Opt-in no_preempt_piece_tokens caps each piece at min(4096 - done_unread, min(max_rows, 512)).
+        require(ctl.no_preempt_piece_tokens(0, 1024) == 512, "fair no_preempt_piece_tokens(0, 1024) == 512");
+        require(ctl.no_preempt_piece_tokens(0, 2048) == 512, "fair no_preempt_piece_tokens(0, 2048) == 512");
+        require(ctl.no_preempt_piece_tokens(0, 256) == 256, "fair no_preempt_piece_tokens(0, 256) == 256");
+        require(ctl.no_preempt_piece_tokens(0, 0) == 1, "fair no_preempt_piece_tokens(0, 0) floors max_rows at 1");
+        require(ctl.no_preempt_piece_tokens(3800, 1024) == 296, "fair no_preempt_piece_tokens(3800, 1024) == 296");
+        require(ctl.no_preempt_piece_tokens(4095, 1024) == 1, "fair no_preempt_piece_tokens(4095, 1024) == 1");
+        require(ctl.no_preempt_piece_tokens(4096, 1024) == 0, "fair no_preempt_piece_tokens(4096, 1024) == 0");
+
+        // Pre-BYIELD guaranteed decode step: >=15ms while writing, false when !writing or <15ms or non-finite.
+        require(!ctl.need_step_before_byield(false, 100.0), "fair BYIELD !writing -> false");
+        require(!ctl.need_step_before_byield(true, 0.0), "fair BYIELD 0ms -> false");
+        require(!ctl.need_step_before_byield(true, 14.99), "fair BYIELD 14.99ms < 15ms -> false");
+        require(ctl.need_step_before_byield(true, 15.0), "fair BYIELD 15.0ms >= 15ms -> true");
+        require(ctl.need_step_before_byield(true, 45.0), "fair BYIELD 45.0ms -> true");
+        require(!ctl.need_step_before_byield(true, -5.0), "fair BYIELD negative ms -> false");
+        require(!ctl.need_step_before_byield(true, kNan), "fair BYIELD NaN -> false");
+        require(!ctl.need_step_before_byield(true, kInf), "fair BYIELD +Inf -> false");
+        require(!ctl.need_step_before_byield(true, -kInf), "fair BYIELD -Inf -> false");
+
+        // Post-heavy-BGEN guaranteed decode step before next command.
+        require(!ctl.need_step_before_next_cmd(false, true), "fair next_cmd !writing -> false");
+        require(!ctl.need_step_before_next_cmd(true, false), "fair next_cmd !heavy -> false");
+        require(!ctl.need_step_before_next_cmd(false, false), "fair next_cmd neither -> false");
+        require(ctl.need_step_before_next_cmd(true, true), "fair next_cmd writing && heavy -> true");
+
+        // is_heavy_bgen_work: >=15ms non-ahead; BCOK follower (ahead=true) ALWAYS exempt!
+        require(!ctl.is_heavy_bgen_work(true, 0.0), "fair ahead=true 0ms -> false");
+        require(!ctl.is_heavy_bgen_work(true, 15.0), "fair ahead=true 15ms -> exempt (false)");
+        require(!ctl.is_heavy_bgen_work(true, 100.0), "fair ahead=true 100ms -> exempt (false)");
+        require(!ctl.is_heavy_bgen_work(true, 5000.0), "fair ahead=true 5000ms -> exempt (false)");
+        require(!ctl.is_heavy_bgen_work(false, 0.0), "fair ahead=false 0ms -> false");
+        require(!ctl.is_heavy_bgen_work(false, 14.99), "fair ahead=false 14.99ms -> false");
+        require(ctl.is_heavy_bgen_work(false, 15.0), "fair ahead=false 15.0ms -> true");
+        require(ctl.is_heavy_bgen_work(false, 120.0), "fair ahead=false 120.0ms -> true");
+        require(!ctl.is_heavy_bgen_work(false, -10.0), "fair ahead=false negative -> false");
+        require(!ctl.is_heavy_bgen_work(false, kNan), "fair ahead=false NaN -> false");
+        require(!ctl.is_heavy_bgen_work(false, kInf), "fair ahead=false +Inf -> false");
+        require(!ctl.is_heavy_bgen_work(false, -kInf), "fair ahead=false -Inf -> false");
+    }
+
+    // 3) Environment parsing round-trip via PrefillSliceConfig::from_env().
+    {
+#if !defined(_WIN32)
+        unsetenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR");
+        require(!PrefillSliceConfig::from_env().interleave_fair,
+                "unset STRATA_POLY_BATCH_INTERLEAVE_FAIR defaults to false");
+        setenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR", "0", 1);
+        require(!PrefillSliceConfig::from_env().interleave_fair,
+                "STRATA_POLY_BATCH_INTERLEAVE_FAIR=0 parses false");
+        setenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR", "false", 1);
+        require(!PrefillSliceConfig::from_env().interleave_fair,
+                "STRATA_POLY_BATCH_INTERLEAVE_FAIR=false parses false");
+        setenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR", "1", 1);
+        require(PrefillSliceConfig::from_env().interleave_fair,
+                "STRATA_POLY_BATCH_INTERLEAVE_FAIR=1 parses true");
+        setenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR", "true", 1);
+        require(PrefillSliceConfig::from_env().interleave_fair,
+                "STRATA_POLY_BATCH_INTERLEAVE_FAIR=true parses true");
+        setenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR", "off", 1);
+        require(!PrefillSliceConfig::from_env().interleave_fair,
+                "STRATA_POLY_BATCH_INTERLEAVE_FAIR=off parses false");
+        unsetenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR");
+#endif
+    }
+    std::printf("PASS prefill_slice_test (batch_interleave_fair)\n");
+}
+
+void test_auto_burst_writing_chunk() {
+    // 1) Default config keeps auto_burst_writing_chunk == 0 (no behavior change when prefill_burst=true).
+    {
+        PrefillSliceConfig def_cfg;
+        require(def_cfg.auto_burst_writing_chunk == 0, "auto_burst_writing_chunk must default to 0");
+        PrefillSliceController ctl(def_cfg);
+        require(ctl.writing_chunk(4096, true, true) == 512, "default burst=true stays 512");
+        require(ctl.next_chunk(4096, true, true, true) == 512, "default next_chunk burst=true stays 512");
+    }
+
+    // 2) Apple10 64 GiB tier: auto_large_writing_chunk=true + auto_burst_writing_chunk=4096.
+    //    - 1D+1P (prefill_burst=false) stays 2048
+    //    - C>=3 / co_wait (prefill_burst=true) promotes to 4096
+    //    - !all_cached stays strictly 512 even when prefill_burst=true
+    {
+        PrefillSliceConfig cfg;
+        cfg.auto_large_writing_chunk = true;
+        cfg.auto_burst_writing_chunk = 4096;
+        PrefillSliceController ctl(cfg);
+        require(ctl.config().auto_burst_writing_chunk == 4096, "4096 preserved");
+        require(ctl.next_chunk(4096, false, true, true) == 0, "!writing returns 0 even with prefill_burst=true");
+        require(ctl.writing_chunk(4096, true) == 2048, "default prefill_burst=false -> 2048");
+        require(ctl.writing_chunk(4096, true, false) == 2048, "1D+1P prefill_burst=false -> 2048");
+        require(ctl.next_chunk(4096, true, true) == 2048, "next_chunk default prefill_burst=false -> 2048");
+        require(ctl.next_chunk(4096, true, true, false) == 2048, "next_chunk prefill_burst=false -> 2048");
+        require(ctl.writing_chunk(4096, true, true) == 4096, "C>=3 / co_wait prefill_burst=true -> 4096");
+        require(ctl.next_chunk(4096, true, true, true) == 4096, "next_chunk prefill_burst=true -> 4096");
+        // Streaming (!all_cached) guard: strictly 512 even under burst.
+        require(ctl.writing_chunk(4096, false, true) == 512, "!all_cached burst=true stays 512");
+        require(ctl.next_chunk(4096, true, false, true) == 512, "next_chunk !all_cached burst=true stays 512");
+        // Clamping by max_rows (2048, 1024, non-64-multiple >=64, and <64).
+        require(ctl.writing_chunk(2048, true, true) == 2048, "burst clamps to max_rows=2048");
+        require(ctl.next_chunk(2048, true, true, true) == 2048, "next_chunk burst clamps to max_rows=2048");
+        require(ctl.writing_chunk(1024, true, true) == 1024, "burst clamps to max_rows=1024");
+        require(ctl.next_chunk(1024, true, true, true) == 1024, "next_chunk burst clamps to max_rows=1024");
+        require(ctl.writing_chunk(100, true, true) == 64, "burst clamps non-64-multiple max_rows=100 to 64");
+        require(ctl.writing_chunk(32, true, true) == 32, "max_rows < 64 returns legacy max_rows");
+        require(ctl.next_chunk(32, true, true, true) == 32, "next_chunk max_rows < 64 returns legacy max_rows");
+    }
+
+    // 3) Explicit batch_prefill_chunk overrides auto_burst_writing_chunk (0 -> 512, 2048 -> 2048, 1024 -> 1024).
+    {
+        PrefillSliceConfig cfg;
+        cfg.auto_large_writing_chunk = true;
+        cfg.auto_burst_writing_chunk = 4096;
+
+        cfg.batch_prefill_chunk = 0;
+        PrefillSliceController ctl0(cfg);
+        require(ctl0.writing_chunk(4096, true, true) == 512, "explicit batch_prefill_chunk=0 -> 512 under burst");
+        require(ctl0.next_chunk(4096, true, true, true) == 512, "next_chunk explicit 0 -> 512 under burst");
+
+        cfg.batch_prefill_chunk = 2048;
+        PrefillSliceController ctl2k(cfg);
+        require(ctl2k.writing_chunk(4096, true, true) == 2048, "explicit batch_prefill_chunk=2048 overrides burst");
+        require(ctl2k.next_chunk(4096, true, true, true) == 2048, "next_chunk explicit 2048 overrides burst");
+
+        cfg.batch_prefill_chunk = 1024;
+        PrefillSliceController ctl1k(cfg);
+        require(ctl1k.writing_chunk(4096, true, true) == 1024, "explicit batch_prefill_chunk=1024 overrides burst");
+        require(ctl1k.next_chunk(4096, true, true, true) == 1024, "next_chunk explicit 1024 overrides burst");
+    }
+
+    // 4) MIXED_BATCH=1 (enabled=true) and decode_gap_ms > 0 take precedence over auto_burst_writing_chunk.
+    {
+        PrefillSliceConfig cfg_mb;
+        cfg_mb.enabled = true;
+        cfg_mb.auto_large_writing_chunk = true;
+        cfg_mb.auto_burst_writing_chunk = 4096;
+        PrefillSliceController ctl_mb(cfg_mb);
+        require(ctl_mb.next_chunk(4096, true, true, true) == 128,
+                "MIXED_BATCH=1 takes precedence over auto_burst_writing_chunk");
+
+        PrefillSliceConfig cfg_gap;
+        cfg_gap.decode_gap_ms = 400.0;
+        cfg_gap.auto_large_writing_chunk = true;
+        cfg_gap.auto_burst_writing_chunk = 4096;
+        PrefillSliceController ctl_gap(cfg_gap);
+        require(ctl_gap.next_chunk(4096, true, true, true) == 512,
+                "decode_gap_ms > 0 takes precedence over auto_burst_writing_chunk");
+    }
+
+    // 5) Constructor normalization: non-64-multiple rounds down (4100 -> 4096), small positive floors at 64, <=0 -> 0.
+    {
+        PrefillSliceConfig cfg_round;
+        cfg_round.auto_burst_writing_chunk = 4100;
+        PrefillSliceController ctl_round(cfg_round);
+        require(ctl_round.config().auto_burst_writing_chunk == 4096, "4100 normalizes down to 4096");
+        require(ctl_round.writing_chunk(8192, true, true) == 4096, "normalized 4100 -> 4096");
+
+        PrefillSliceConfig cfg_small;
+        cfg_small.auto_burst_writing_chunk = 32;
+        PrefillSliceController ctl_small(cfg_small);
+        require(ctl_small.config().auto_burst_writing_chunk == 64, "positive <64 floors at 64");
+        require(ctl_small.writing_chunk(4096, true, true) == 64, "normalized 32 -> 64");
+
+        PrefillSliceConfig cfg_neg;
+        cfg_neg.auto_large_writing_chunk = true;
+        cfg_neg.auto_burst_writing_chunk = -100;
+        PrefillSliceController ctl_neg(cfg_neg);
+        require(ctl_neg.config().auto_burst_writing_chunk == 0, "negative normalizes to 0");
+        require(ctl_neg.writing_chunk(4096, true, true) == 2048, "negative burst falls back to auto_large 2048");
+    }
+
+    std::printf("PASS prefill_slice_test (auto_burst_writing_chunk)\n");
+}
+
+void test_bg_prefill_chunk() {
+    {
+        PrefillSliceController off;
+        require(!off.bg_slice_active(false), "default bg_slice_active(false) == false");
+        require(!off.bg_slice_active(true), "default bg_slice_active(true) == false");
+        require(off.bg_chunk_tokens(1024) == 0, "default bg_chunk_tokens == 0");
+    }
+    {
+        PrefillSliceConfig cfg;
+        cfg.bg_prefill_chunk = 500;  // rounds down to 448
+        PrefillSliceController ctl(cfg);
+        require(!ctl.bg_slice_active(false), "fg not sliced by bg_prefill_chunk");
+        require(ctl.bg_slice_active(true), "bg sliced by bg_prefill_chunk");
+        require(ctl.bg_chunk_tokens(1024) == 448, "bg_prefill_chunk rounds down to mult of 64");
+        require(ctl.bg_chunk_tokens(256) == 256, "bg_chunk_tokens clamps to max_rows");
+    }
+    {
+        PrefillSliceConfig lo;
+        lo.bg_prefill_chunk = 16;  // clamps up to 128
+        PrefillSliceController clo(lo);
+        require(clo.bg_chunk_tokens(1024) == 128, "bg_prefill_chunk clamps low to 128");
+
+        PrefillSliceConfig hi;
+        hi.bg_prefill_chunk = 16384;  // clamps down to 4096
+        PrefillSliceController chi(hi);
+        require(chi.bg_chunk_tokens(8192) == 4096, "bg_prefill_chunk clamps high to 4096");
+    }
+#if !defined(_WIN32)
+    {
+        unsetenv("STRATA_POLY_BG_PREFILL_CHUNK");
+        require(PrefillSliceConfig::from_env().bg_prefill_chunk == 0, "unset BG chunk == 0");
+        setenv("STRATA_POLY_BG_PREFILL_CHUNK", "512", 1);
+        require(PrefillSliceConfig::from_env().bg_prefill_chunk == 512, "BG chunk 512");
+        setenv("STRATA_POLY_BG_PREFILL_CHUNK", "0", 1);
+        require(PrefillSliceConfig::from_env().bg_prefill_chunk == 0, "BG chunk 0 off");
+        setenv("STRATA_POLY_BG_PREFILL_CHUNK", "bad", 1);
+        require(PrefillSliceConfig::from_env().bg_prefill_chunk == 0, "BG chunk bad off");
+        setenv("STRATA_POLY_BG_PREFILL_CHUNK", "512abc", 1);
+        require(PrefillSliceConfig::from_env().bg_prefill_chunk == 0, "BG chunk trailing junk off");
+        unsetenv("STRATA_POLY_BG_PREFILL_CHUNK");
+    }
+#endif
+    std::printf("PASS prefill_slice_test (bg_prefill_chunk)\n");
 }
 
 }  // namespace
@@ -437,5 +843,9 @@ int main() {
     test_batch_prefill_chunk_and_decode_cap();
     test_decode_gap_ms_mode();
     test_align_cache_every_for_max_rows();
+    test_partial_writing_chunk();
+    test_batch_interleave_fair();
+    test_auto_burst_writing_chunk();
+    test_bg_prefill_chunk();
     return 0;
 }

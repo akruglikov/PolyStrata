@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,7 @@
 #include <vector>
 
 #include "conv_disk_writer.hpp"
+#include "kv_cold_layout.hpp"
 #include "prefix_disk_index.hpp"
 #include "spill.hpp"
 
@@ -199,6 +201,24 @@ struct HasKvCowCaptureBytesApi<T, std::void_t<
     decltype(std::declval<const T&>().kv_cow_capture_bytes())
 >> : std::true_type {};
 
+/// Engines reporting whether hierarchical KV CoW prefix promotion (`at > bound_len`) is supported.
+template<class T, class = void>
+struct HasKvCowPromoteApi : std::false_type {};
+
+template<class T>
+struct HasKvCowPromoteApi<T, std::void_t<
+    decltype(std::declval<const T&>().supports_kv_cow_promote())
+>> : std::true_type {};
+
+/// Engines reporting target-length KV CoW capture bytes (`kv_cow_capture_bytes(at)`).
+template<class T, class = void>
+struct HasKvCowCaptureBytesAtApi : std::false_type {};
+
+template<class T>
+struct HasKvCowCaptureBytesAtApi<T, std::void_t<
+    decltype(std::declval<const T&>().kv_cow_capture_bytes(int64_t{}))
+>> : std::true_type {};
+
 /// Engines exposing aggregate Metal KV CoW prefix slab bytes across live slabs.
 template<class T, class = void>
 struct HasKvCowTotalBytesApi : std::false_type {};
@@ -219,12 +239,74 @@ struct HasMultiSeqApi<T, std::void_t<
     decltype(std::declval<T&>().bind(int{}))
 >> : std::true_type {};
 
+/// Engines supporting GPU-to-GPU sequence cloning (copy_seq(from, to)).
+template<class T, class = void>
+struct HasCopySeqApi : std::false_type {};
+
+template<class T>
+struct HasCopySeqApi<T, std::void_t<
+    decltype(std::declval<T&>().copy_seq(int{}, int{}))
+>> : std::true_type {};
+
+/// Engines supporting prefix-capped GPU-to-GPU sequence cloning (copy_seq(from, to, max_rows)).
+template<class T, class = void>
+struct HasCopySeqPrefixApi : std::false_type {};
+
+template<class T>
+struct HasCopySeqPrefixApi<T, std::void_t<
+    decltype(std::declval<T&>().copy_seq(int{}, int{}, int64_t{}))
+>> : std::true_type {};
+
 /// Engines supporting releasing KV VRAM/buffers of a reset sequence.
 template<class T, class = void>
 struct HasReleaseKv : std::false_type {};
 
 template<class T>
 struct HasReleaseKv<T, std::void_t<decltype(std::declval<T&>().release_kv())>> : std::true_type {};
+
+/// Engines supporting opt-in CUDA flat pinned park/restore buffers (STRATA_POLY_CUDA_PINNED_PARK=1).
+template<class T, class = void>
+struct HasPinnedParkApi : std::false_type {};
+
+template<class T>
+struct HasPinnedParkApi<T, std::void_t<
+    decltype(std::declval<const T&>().pinned_park_flat_bytes(int64_t{}, int64_t{})),
+    decltype(std::declval<T&>().alloc_pinned_park_buffer(size_t{})),
+    decltype(std::declval<T&>().save_rows_flat_pinned(int64_t{}, int64_t{}, static_cast<uint8_t*>(nullptr))),
+    decltype(std::declval<T&>().load_rows_flat_pinned(static_cast<const uint8_t*>(nullptr),
+                                                      int64_t{}, int64_t{}, int64_t{}, int64_t{})),
+    decltype(std::declval<T&>().set_pinned_park_budget_mib(int64_t{}))
+>> : std::true_type {};
+
+/// Engines supporting batched load_rows() brackets that defer per-block sync / hot-ring rebuilds.
+template<class T, class = void>
+struct HasLoadRowsBatchApi : std::false_type {};
+
+template<class T>
+struct HasLoadRowsBatchApi<T, std::void_t<
+    decltype(std::declval<T&>().begin_load_rows()),
+    decltype(std::declval<T&>().end_load_rows(bool{}))
+>> : std::true_type {};
+
+/// Engines supporting direct-mount read-only `.bcs` cold KV + compact FP16 idx_pool + zero-copy detach on park.
+template<class T, class = void>
+struct HasDiskKvDirectMountApi : std::false_type {};
+
+template<class T>
+struct HasDiskKvDirectMountApi<T, std::void_t<
+    decltype(std::declval<const T&>().supports_disk_kv_direct_mount()),
+    decltype(std::declval<const T&>().disk_kv_block_bytes()),
+    decltype(std::declval<const T&>().disk_idx_block_bytes()),
+    decltype(std::declval<const T&>().disk_kv_cold_layers()),
+    decltype(std::declval<const T&>().disk_kv_cold_row_stride()),
+    decltype(std::declval<T&>().save_disk_idx_block(int64_t{}, static_cast<uint8_t*>(nullptr))),
+    decltype(std::declval<T&>().load_disk_idx_block(int64_t{}, static_cast<const uint8_t*>(nullptr))),
+    decltype(std::declval<const T&>().read_disk_kv_block(int64_t{}, uint64_t{}, static_cast<uint8_t*>(nullptr), uint64_t{})),
+    decltype(std::declval<T&>().sync_disk_kv_cold()),
+    decltype(std::declval<T&>().detach_kv_cold_for_disk_park(int64_t{})),
+    decltype(std::declval<T&>().mount_kv_cold_blocks(std::vector<MountedKvBlock>{})),
+    decltype(std::declval<T&>().unmount_kv_cold_blocks())
+>> : std::true_type {};
 }  // namespace detail
 
 enum class Restored {
@@ -300,7 +382,46 @@ struct CacheOptions {
     uint64_t disk_identity = 0;                        ///< optional explicit model/KV fingerprint (0: auto-derived)
     uint64_t disk_space_floor_bytes = 4ull << 30;      ///< free space floor kept on disk volume (default 4 GiB)
     bool read_disk_env = true;                         ///< read STRATA_POLY_CONV_DISK_* env vars when disk_dir empty
+    int64_t park_vram_mib = -1;                        ///< -1 = auto/env STRATA_PARK_VRAM_MIB; 0 = off; >0 = VRAM CoW/park cap MiB
+    int64_t kv_cow_max_tail = -1;                      ///< -1 = auto/env STRATA_POLY_KV_COW_MAX_TAIL (default 4096)
 };
+
+inline int64_t parse_kv_cow_max_tail_env(const char* raw) noexcept {
+    if (!raw || !*raw) return 4096;
+    char* end = nullptr;
+    errno = 0;
+    const long long val = std::strtoll(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0' || val < 4096) return 4096;
+    return std::min<int64_t>(static_cast<int64_t>(val), 131072);
+}
+
+inline int64_t parse_park_vram_mib_env(const char* raw) noexcept {
+    if (!raw || !*raw) return -1;
+    char* end = nullptr;
+    const long long val = std::strtoll(raw, &end, 10);
+    if (end == raw || *end != '\0' || val < 0) return -1;
+    return static_cast<int64_t>(val);
+}
+
+/// Opt-in BCO pack-merge policy: suppress mid-read split marks (tail_mark_, periodic every, and mid-suffix
+/// turn_) during a coalesced BCO co-read when the lead sequence's own unread suffix fits within one max_rows()
+/// prefill pack, regardless of total follower token count.
+inline bool bco_should_suppress_split_marks(bool opt_in, bool has_co_read, int64_t lead_unread,
+                                            int64_t max_rows) noexcept {
+    return opt_in && has_co_read && max_rows > 0 && lead_unread >= 0 && lead_unread <= max_rows;
+}
+
+/// Raise default prompt-cache checkpoint count for Radix tail-mark retention when `--prompt-cache`
+/// was not passed explicitly, `--radix-prefix` is enabled, checkpoints > 0, and the tier specifies
+/// a higher minimum (e.g. 8 on Apple10 64 GiB so radix_tail_mark + tight_tail_pair do not evict
+/// the penultimate periodic checkpoint before the tail).
+inline int align_radix_checkpoints(int checkpoints, bool explicit_checkpoints, bool radix_prefix,
+                                   int min_checkpoints) noexcept {
+    if (!explicit_checkpoints && radix_prefix && checkpoints > 0 && min_checkpoints > checkpoints) {
+        return min_checkpoints;
+    }
+    return checkpoints;
+}
 
 template<class E>
 class Conversations {
@@ -311,10 +432,15 @@ public:
     struct ResumeTrace {
         double branch_ms = 0.0;
         double cut_ms = 0.0;
+        double gdn_restore_ms = 0.0;
+        double park_ms = 0.0;
         bool kv_cow_hit = false;
     };
 
     Conversations(E& engine, CacheOptions o) : e_(engine), o_(std::move(o)) {
+        if constexpr (detail::HasPinnedParkApi<E>::value) {
+            e_.set_pinned_park_budget_mib(o_.park_mib);
+        }
         if constexpr (detail::HasMultiSeqApi<E>::value) {
             const int nseq = e_.sequences();
             max_gpu_seqs_ = nseq > 1 ? nseq : 1;
@@ -331,9 +457,16 @@ public:
         active_seq_ = 0;
         slots_[0].gpu_seq = 0;
         seq_owner_[0] = 0;
+        effective_park_vram_mib_ =
+            o_.park_vram_mib >= 0 ? o_.park_vram_mib : parse_park_vram_mib_env(std::getenv("STRATA_PARK_VRAM_MIB"));
+        effective_kv_cow_max_tail_ =
+            o_.kv_cow_max_tail >= 0 ? std::clamp<int64_t>(o_.kv_cow_max_tail, 4096, 131072)
+                                    : parse_kv_cow_max_tail_env(std::getenv("STRATA_POLY_KV_COW_MAX_TAIL"));
         init_poly_env();
         init_disk_tier();
     }
+
+    int64_t park_vram_mib() const noexcept { return effective_park_vram_mib_; }
     /// CoW prefix snapshots hold blocks/slabs inside the engine: they go back before the engine does.
     ~Conversations() {
         shutdown_disk_tier();
@@ -364,8 +497,12 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         const int64_t n = (int64_t) ids.size();
         int64_t best = 0;
-        for (size_t i = 0; i < slots_.size(); ++i)
-            best = std::max(best, reach(i, common(slots_[i].seq, ids), n, allow_exact));
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const int64_t c = common(slots_[i].seq, ids);
+            const int64_t r = slots_[i].batch_locked ? reach_locked_gpu(i, c, n, allow_exact)
+                                                     : reach(i, c, n, allow_exact);
+            best = std::max(best, r);
+        }
         for (const PinnedEntry& p : pinned_) {
             if (p.disk_lazy && (p.disk_path.empty() || !has_disk_pin_loader())) continue;
             const int64_t c = common(p.slot.seq, ids);
@@ -374,6 +511,7 @@ public:
             best = std::max(best, f);
         }
         for (const PinnedEntry& p : auto_prefixes_) {
+            if (p.stable_decision) continue;
             const int64_t c = common(p.slot.seq, ids);
             if (p.disk_lazy || (p.cow_id != 0 && !cow_has(p.cow_id))) {
                 // A lazy or evicted CoW prefix can only use positions in its disk file.
@@ -381,8 +519,10 @@ public:
                 best = std::max(best, disk_auto_reach(p, c, n, allow_exact));
                 continue;
             }
-            const int64_t f = p.cow_id != 0 ? marked(p.slot, c, n, allow_exact)
-                                            : pinned_reach(p.slot, c, n, allow_exact);
+            const int64_t f = p.cow_id != 0
+                                  ? (o_.radix_prefix ? marked_outside_image(p.slot, c, n, allow_exact)
+                                                     : marked(p.slot, c, n, allow_exact))
+                                  : pinned_reach(p.slot, c, n, allow_exact);
             best = std::max(best, f);
         }
         for (const DiskConvEntry& d : disk_convs_)
@@ -404,7 +544,7 @@ public:
     /// protected long conversation (>= kProtectedLongTokens) or spilling to disk; if it cannot, `resume()` leaves
     /// all state untouched and returns `-1`.
     int64_t resume(const std::vector<int32_t>& ids, bool allow_exact = false, bool ephemeral = false,
-                   bool allow_exact_logits = false) {
+                   bool allow_exact_logits = false, int64_t stable_base = -1) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         struct EphemeralScope {
             bool& guard;
@@ -424,8 +564,10 @@ public:
         const uint64_t prev_clock = clock_;
         const bool prev_cur_fresh = cur_fresh_;
         const int64_t prev_turn = turn_;
+        const bool prev_suppress_turn = suppress_turn_;
         const int64_t prev_prefix = prefix_;
         const int64_t prev_fork = fork_;
+        const int64_t prev_split_mark = split_mark_;
         const int64_t prev_reused_branch = reused_branch_;
         const int64_t prev_resumed_yielded_unread = last_resumed_yielded_unread_;
         const size_t orig_cur = cur_;
@@ -438,8 +580,10 @@ public:
             clock_ = prev_clock;
             cur_fresh_ = prev_cur_fresh;
             turn_ = prev_turn;
+            suppress_turn_ = prev_suppress_turn;
             prefix_ = prev_prefix;
             fork_ = prev_fork;
+            split_mark_ = prev_split_mark;
             reused_branch_ = prev_reused_branch;
             last_resumed_yielded_unread_ = prev_resumed_yielded_unread;
             resumed_logits_ = prev_resumed_logits;
@@ -452,26 +596,70 @@ public:
         };
         const int64_t n = (int64_t) ids.size();
         last_trace_ = ResumeTrace{};
+        ScopedValueGuard resume_timer_guard(in_resume_, true);
         resumed_logits_.reset();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
         cur_fresh_ = false;
         last_resumed_yielded_unread_ = 0;
         ++clock_;
         drain_disk_convs_locked();
         prune_dead_cow_locked();
+        // An ordinary miss and a forced cold decision have the same GPU slot ownership rules.
+        const auto start_fresh = [&]() -> bool {
+            if (multi_gpu_enabled()) {
+                const auto [idx, phys] = acquire_gpu_slot_for_new_conv(slots_.size());
+                if (phys < 0) return false;
+                cur_ = idx;
+                bind_seq(phys);
+            } else if (!cur().seq.empty()) {
+                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
+                    const size_t old = cur_;
+                    detach_gpu_from_slot(old);
+                    cur_ = take(old);
+                    attach_gpu_to_slot(cur_, active_seq_);
+                } else if (ephemeral_refused_) {
+                    return false;
+                }
+            }
+            clear_slot_keep_gpu(cur_);
+            cur_fresh_ = true;
+            e_.reset();
+            return true;
+        };
+        // Stable decisions may resume only at the exact static cut. In particular,
+        // a longer prompt or another request's last-turn checkpoint changes the
+        // quantized prefill shape. Zero requests the same shape with no reuse.
+        if (stable_base >= 0) {
+            if (stable_base > 0 && stable_base < n) {
+                AutoPrefixPruneGuard auto_prune_guard(*this);
+                for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
+                    auto& p = auto_prefixes_[i];
+                    if (p.stable_decision && len(p.slot) == stable_base && has_mark(p.slot, stable_base) &&
+                        std::equal(p.slot.seq.begin(), p.slot.seq.end(), ids.begin())) {
+                        ScopedValueGuard auto_load_guard(loading_auto_prefix_, i);
+                        const int64_t got = from_pinned(p.slot, stable_base, " (decision)");
+                        if (got > 0) p.stamp = clock_;
+                        return got;
+                    }
+                }
+            }
+            return start_fresh() ? 0 : abort_ephemeral();
+        }
         const int64_t best_lcp = o_.radix_prefix ? best_lcp_locked(ids) : 0;
         const auto resumed = [&](int64_t pos) {
             if (allow_exact_logits && !allow_exact && pos == n) {
                 resumed_logits_ = slot_logits_at(cur(), n);
             }
-            arm_radix_fork(best_lcp, pos, n);
+            arm_radix_fork(ids, best_lcp, pos, n);
             return pos;
         };
         std::vector<uint64_t> skip_disk_keys;
         std::vector<bool> skip_pin(pinned_.size(), false);
         std::vector<bool> skip_auto(auto_prefixes_.size(), false);
+        std::vector<bool> skip_locked(slots_.size(), false);
         bool skip_live_trim = false;
 #if STRATA_POLY_HAVE_DISK_STORE
         std::vector<uint64_t> skip_bcs_ids;
@@ -496,7 +684,16 @@ public:
             size_t best = cur_;
             int64_t at = 0, same = 0;
             for (size_t i = 0; i < slots_.size(); ++i) {
-                if (slots_[i].batch_locked) continue;
+                if (slots_[i].batch_locked) {
+                    if (skip_locked[i]) continue;
+                    const int64_t c = common(slots_[i].seq, ids),
+                                  r = reach_locked_gpu(i, c, n, allow_exact, allow_exact_logits);
+                    if (r > at ||
+                        (r == at && r > 0 && slots_[best].batch_locked && slots_[i].stamp > slots_[best].stamp)) {
+                        best = i, at = r, same = c;
+                    }
+                    continue;
+                }
                 const int64_t c = common(slots_[i].seq, ids),
                               r = reach(i, c, n, allow_exact, !skip_live_trim, allow_exact_logits);
                 if (!multi_gpu_enabled()) {
@@ -507,7 +704,7 @@ public:
                     } else if (r == at && r > 0) {
                         const bool i_gpu = slots_[i].gpu_seq >= 0;
                         const bool b_gpu = slots_[best].gpu_seq >= 0;
-                        if ((i_gpu && !b_gpu) ||
+                        if (slots_[best].batch_locked || (i_gpu && !b_gpu) ||
                             (i_gpu == b_gpu &&
                              (i == cur_ || (best != cur_ && slots_[i].stamp > slots_[best].stamp)))) {
                             best = i, at = r, same = c;
@@ -515,6 +712,7 @@ public:
                     }
                 }
             }
+            const bool best_is_locked = (at > 0 && slots_[best].batch_locked);
             // Pinned prefixes get the prompt further than any kept one (longest matching prefix wins; ties prefer
             // RAM-resident entries over lazy disk entries, then longer token match, then newer stamp).
             size_t best_pin = pinned_.size();
@@ -550,16 +748,26 @@ public:
             for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
                 if (i < skip_auto.size() && skip_auto[i]) continue;
                 const PinnedEntry& p = auto_prefixes_[i];
+                if (p.stable_decision) continue;
                 const bool disk_only = p.disk_lazy || (p.cow_id != 0 && !cow_has(p.cow_id));
                 if (ephemeral_guard_ && disk_only) continue;
                 const int64_t c = common(p.slot.seq, ids);
-                const int64_t f = disk_only ? disk_auto_reach(p, c, n, allow_exact)
-                                            : (p.cow_id != 0 ? marked(p.slot, c, n, allow_exact, allow_exact_logits)
-                                                             : pinned_reach(p.slot, c, n, allow_exact, allow_exact_logits));
+                const int64_t f =
+                    disk_only ? disk_auto_reach(p, c, n, allow_exact)
+                              : (p.cow_id != 0
+                                     ? (o_.radix_prefix ? marked_outside_image(p.slot, c, n, allow_exact, allow_exact_logits)
+                                                        : marked(p.slot, c, n, allow_exact, allow_exact_logits))
+                                     : pinned_reach(p.slot, c, n, allow_exact, allow_exact_logits));
+                const bool cur_ram = !disk_only;
+                const bool best_ram = best_auto < auto_prefixes_.size() && !auto_prefixes_[best_auto].disk_lazy &&
+                                      (auto_prefixes_[best_auto].cow_id == 0 ||
+                                       cow_has(auto_prefixes_[best_auto].cow_id));
                 if (f > best_auto_far ||
                     (f == best_auto_far && best_auto < auto_prefixes_.size() &&
-                     (c > best_auto_same ||
-                      (c == best_auto_same && auto_prefixes_[i].stamp > auto_prefixes_[best_auto].stamp)))) {
+                     ((best_is_locked && cur_ram && !best_ram) ||
+                      ((!best_is_locked || cur_ram == best_ram) &&
+                       (c > best_auto_same ||
+                        (c == best_auto_same && auto_prefixes_[i].stamp > auto_prefixes_[best_auto].stamp)))))) {
                     best_auto = i;
                     best_auto_far = f;
                     best_auto_same = c;
@@ -568,6 +776,12 @@ public:
                     best_auto_same = c;
                 }
             }
+            const bool best_pin_is_ram = best_pin < pinned_.size() && !pinned_[best_pin].disk_lazy;
+            const bool best_pin_ram_tie = best_is_locked && best_pin_is_ram && best_far == at;
+            const bool best_auto_ram_tie =
+                best_is_locked && !best_pin_is_ram && best_auto < auto_prefixes_.size() &&
+                best_auto_far == at && !auto_prefixes_[best_auto].disk_lazy &&
+                (auto_prefixes_[best_auto].cow_id == 0 || cow_has(auto_prefixes_[best_auto].cow_id));
             // Dehydrated disk-backed conversations: longest match wins across all tiers; ties strictly prefer RAM.
             size_t best_disk = disk_convs_.size();
             const int64_t best_ram_or_auto = std::max(best_far, best_auto_far);
@@ -620,7 +834,7 @@ public:
                 skip_disk_keys.push_back(disk_key);
                 continue;
             }
-            if (best_auto < auto_prefixes_.size() && best_auto_far > best_far) {
+            if (best_auto < auto_prefixes_.size() && (best_auto_far > best_far || best_auto_ram_tie)) {
                 ScopedValueGuard auto_load_guard(loading_auto_prefix_, best_auto);
 #if STRATA_POLY_HAVE_DISK_STORE
                 if (const int64_t got = try_bcs_disk(best_auto_far); got < 0) return abort_ephemeral();
@@ -677,7 +891,7 @@ public:
                 }
                 continue;
             }
-            if (best_pin < pinned_.size() && best_far > at) {
+            if (best_pin < pinned_.size() && (best_far > at || best_pin_ram_tie)) {
 #if STRATA_POLY_HAVE_DISK_STORE
                 if (const int64_t got = try_bcs_disk(best_far); got < 0) return abort_ephemeral();
                 else if (got > 0) return resumed(got);
@@ -731,32 +945,21 @@ public:
                 }
             }
 #endif
+            if (at > 0 && slots_[best].batch_locked) {
+                const LockedForkResult fr = fork_batch_locked_gpu(best, at);
+                if (fr == LockedForkResult::ephemeral_refused) return abort_ephemeral();
+                if (fr == LockedForkResult::retry) {
+                    skip_locked[best] = true;
+                    continue;
+                }
+                if (best_pin < pinned_.size() && best_far == at && at > 0) pinned_[best_pin].stamp = clock_;
+                if (best_auto < auto_prefixes_.size() && best_auto_far == at && at > 0)
+                    auto_prefixes_[best_auto].stamp = clock_;
+                return resumed(at);
+            }
             const bool best_on_gpu = (best == cur_) || (multi_gpu_enabled() && slots_[best].gpu_seq >= 0);
             if (at == 0) {
-                // nothing kept starts like this
-                if (multi_gpu_enabled()) {
-                    const auto [idx, phys] = acquire_gpu_slot_for_new_conv(slots_.size());
-                    if (phys < 0) return abort_ephemeral();
-                    cur_ = idx;
-                    bind_seq(phys);
-                    clear_slot_keep_gpu(cur_);
-                    cur_fresh_ = true;
-                    e_.reset();
-                } else {
-                    if (!cur().seq.empty()) {
-                        if (park(slots_.size(), nullptr, true)) {
-                            const size_t old = cur_;
-                            detach_gpu_from_slot(old);
-                            cur_ = take(old);
-                            attach_gpu_to_slot(cur_, active_seq_);
-                        } else if (ephemeral_refused_) {
-                            return abort_ephemeral();
-                        }
-                    }
-                    clear_slot_keep_gpu(cur_);
-                    cur_fresh_ = true;
-                    e_.reset();
-                }
+                if (!start_fresh()) return abort_ephemeral();
             } else if (!best_on_gpu || at < len(slots_[best])) {
                 if (!best_on_gpu && ephemeral_guard_ && !slots_[best].ephemeral) {
                     Slot src = slots_[best];
@@ -781,33 +984,7 @@ public:
                     cur_ = best;
                     bind_seq(slots_[best].gpu_seq);
                 }
-                constexpr int64_t kLinearTurnTailMax = 128;
-                const Slot& target = slots_[best];
-                const int64_t turn_pos = target.last_turn;
-                const bool at_turn_tail =
-                    (at == turn_pos) || (stateless_kv() && at > turn_pos && at <= target.prompt);
-                const bool turn_tail_geom = turn_pos > 0 && at_turn_tail &&
-                                            same >= turn_pos && target.prompt >= turn_pos &&
-                                            target.prompt - turn_pos <= kLinearTurnTailMax;
-                const bool base_turn_tail = o_.radix_prefix && turn_tail_geom;
-                const bool multi_turn_tail = multi_gpu_enabled() && full_live && !ephemeral_guard_ && turn_tail_geom;
-                const bool hdr_match =
-                    (base_turn_tail || multi_turn_tail) &&
-                    turn_header_matches(target, ids, turn_pos, std::min(len(target), target.prompt), n);
-                // With `o_.radix_prefix`, preserve PR #788's `same_turn_tail` (preventing false `reused_branch_`
-                // churn on linear turns) while rejecting shared-opener role conflicts (e.g. `<|im_start|> assistant`
-                // vs `<|im_start|> user` where `same == turn_pos + 1` and `!hdr_match`). In default single-seq mode
-                // (`!o_.radix_prefix && !multi_gpu_enabled()`), keep `branch()` before prefill so cancelled prefills
-                // (`eager-evict-4g`) and divergent siblings keep their fallback intact, while `park()` eagerly drops
-                // obsolete same-session snapshots once committed. Under multi-resident GPU mode, a confirmed
-                // `hdr_match` rolls back in-place on the live GPU sequence while divergent siblings (`!hdr_match`)
-                // still branch.
-                const bool shared_opener_role_conflict =
-                    base_turn_tail && same == turn_pos + 1 && turn_pos + 1 < len(target) && turn_pos + 1 < n && !hdr_match;
-                const bool same_turn_tail =
-                    (base_turn_tail && !shared_opener_role_conflict) || (multi_turn_tail && hdr_match);
-                const bool linear_continue =
-                    (ephemeral_guard_ && !target.ephemeral) ? false : (same >= target.prompt || same_turn_tail);
+                const bool linear_continue = is_linear_continue_locked(slots_[best], ids, same, at, full_live);
                 if (o_.radix_prefix && !linear_continue) reused_branch_ = at;
                 if (!full_live && !enter(best, at)) {
                     if (ephemeral_refused_) return abort_ephemeral();
@@ -820,7 +997,7 @@ public:
                     const Clock::time_point ct0 = Clock::now();
                     cut(cur(), at);
                     last_trace_.cut_ms += std::chrono::duration<double, std::milli>(Clock::now() - ct0).count();
-                } else if (!branch(at, full_live)) {
+                } else if (!branch(at, full_live, live_trim)) {
                     if (ephemeral_refused_) return abort_ephemeral();
                     const Clock::time_point ct0 = Clock::now();
                     cut(cur(), at);
@@ -834,10 +1011,10 @@ public:
                 cur().turn_prompt_end = -1;
                 cur().yielded_unread = 0;
                 if (live_trim) {
-                    e_.load_state(nullptr, at);
+                    timed_load_state(nullptr, at);
                     materialize_live_mark(cur(), at, std::move(live_mark_buf));
                 } else {
-                    e_.load_state(state_ptr_for_load(cur(), at), at);
+                    timed_load_state(state_ptr_for_load(cur(), at), at);
                 }
                 if (cur().kv_cow_id != 0) {
                     if (cow2_bound_id() != cur().kv_cow_id) {
@@ -855,8 +1032,10 @@ public:
                     clock_ = prev_clock;
                     cur_fresh_ = false;
                     turn_ = prev_turn;
+                    suppress_turn_ = prev_suppress_turn;
                     prefix_ = prev_prefix;
                     fork_ = prev_fork;
+                    split_mark_ = prev_split_mark;
                     reused_branch_ = prev_reused_branch;
                     last_resumed_yielded_unread_ = prev_resumed_yielded_unread;
                     extra_marks_ = std::move(prev_extra_marks);
@@ -881,11 +1060,11 @@ public:
                     }
                     if (pos_ok && at >= live_trim_floor()) {
                         if (BlobPtr live_mark_buf = blob(e_.state_bytes())) {
-                            if (branch(at, /*full_live=*/true)) {
+                            if (branch(at, /*full_live=*/true, /*require_full_pos=*/true)) {
                                 cur_fresh_ = true;
                                 cur().adopted_tail = false;
                                 cur().turn_prompt_end = -1;
-                                e_.load_state(nullptr, at);
+                                timed_load_state(nullptr, at);
                                 materialize_live_mark(cur(), at, std::move(live_mark_buf));
                                 if (cur().kv_cow_id != 0) {
                                     if (cow2_bound_id() != cur().kv_cow_id) {
@@ -918,7 +1097,7 @@ public:
                             at = 0;
                         } else {
                             if (!tried_park_failed && !cur().seq.empty()) {
-                                if (park(slots_.size(), nullptr, true)) {
+                                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                                     const size_t old = cur_;
                                     detach_gpu_from_slot(old);
                                     cur_ = take(old);
@@ -933,7 +1112,8 @@ public:
                             at = 0;
                         }
                     } else {
-                        if (!tried_park_failed && !branch(branch_at, /*full_live=*/true)) {
+                        const bool branch_needs_full_pos = (e_.state_bytes() > 0 && !state_at(cur(), branch_at));
+                        if (!tried_park_failed && !branch(branch_at, /*full_live=*/true, branch_needs_full_pos)) {
                             if (ephemeral_refused_) return abort_ephemeral();
                             cut(cur(), branch_at);
                         } else if (tried_park_failed) {
@@ -943,7 +1123,7 @@ public:
                         cur_fresh_ = true;
                         cur().adopted_tail = false;
                         cur().turn_prompt_end = -1;
-                        e_.load_state(state_ptr_for_load(cur(), branch_at), branch_at);
+                        timed_load_state(state_ptr_for_load(cur(), branch_at), branch_at);
                         if (cur().kv_cow_id != 0) {
                             if (cow2_bound_id() != cur().kv_cow_id) {
                                 release_slot_kv_cow(cur());
@@ -982,6 +1162,7 @@ public:
     void turn_at(int64_t at) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         turn_ = at;
+        suppress_turn_ = false;
         cur().expected_turn = at > 0 ? at : -1;
         if (at > len(cur())) {
             cur().adopted_tail = false;
@@ -1003,6 +1184,75 @@ public:
         if (o_.auto_prefix_mib < 1) return;
         prefix_ = at;
         if (at > 0 && has_mark(cur(), at)) cur().last_prefix = at;
+    }
+
+    /// One-shot checkpoint position for a mid-prompt BCO cold-prefix split (STRATA_POLY_BCO_COLD_PREFIX_SPLIT=1).
+    /// Strict no-op when `at <= 0` so the default path stays byte-identical.
+    void split_mark_at(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        split_mark_ = (at > 0) ? at : -1;
+    }
+
+    /// True iff capturing/promoting a KV CoW prefix at `at` fits `o_.auto_prefix_mib` and the host admission gate.
+    /// Always true when `o_.auto_prefix_mib <= 0`.
+    bool can_admit_kv_cow_capture(int64_t at) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (effective_park_vram_mib_ == 0) return false;
+        const size_t est_cow = cow2_capture_bytes(at);
+        if (effective_park_vram_mib_ > 0 && est_cow > (static_cast<size_t>(effective_park_vram_mib_) << 20))
+            return false;
+        if (o_.auto_prefix_mib <= 0) return true;
+        const size_t budget = (size_t) o_.auto_prefix_mib << 20;
+        if (est_cow > budget) return false;
+        const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
+        return !auto_admit || auto_admit(est_cow);
+    }
+
+    /// Non-destructively capture `[0, at)` of `cur()` into an immutable Metal 2-segment KV CoW prefix slab while
+    /// keeping `cur()` live at its current position, binding `cur().kv_cow_id` / `cur().kv_cow_len = at` so
+    /// `Conversations` owns ref #1 and releases it automatically on drop/reset/eviction/destruction.
+    /// Supports both fresh capture (even with redundant host-RAM `cur().rows` covered by `[0, at)`) and
+    /// hierarchical promotion (`at > cur().kv_cow_len`), releasing any replaced prefix slab cleanly.
+    uint64_t capture_cur_kv_cow_keep_live(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        drain_pending_kv_cow_releases_locked();
+        if (!cow2_keep_live_supported()) return 0;
+        Slot& s = cur();
+        if (s.kv_cow_id != 0 && s.kv_cow_len == at) {
+            return (cow2_bound_id() == s.kv_cow_id && cow2_bound_len_matches(at) && cow2_has(s.kv_cow_id))
+                       ? s.kv_cow_id
+                       : 0;
+        }
+        const bool promote_deeper =
+            (s.kv_cow_id != 0 && at > s.kv_cow_len && cow2_has(s.kv_cow_id) &&
+             cow2_bound_id() == s.kv_cow_id && cow2_bound_len_matches(s.kv_cow_len) &&
+             cow2_promote_supported() && rows_covered_by(s, at));
+        const bool fresh_capture =
+            (s.kv_cow_id == 0 && cow2_bound_id() == 0 && rows_covered_by(s, at));
+        if (!promote_deeper && !fresh_capture) return 0;
+        const int64_t blk = cow2_idx_block();
+        if (blk <= 0 || at <= 0 || (at % blk) != 0 || at <= cow2_min_len() || len(s) < at) return 0;
+        if (effective_park_vram_mib_ == 0) return 0;
+        if (effective_park_vram_mib_ > 0 && cow2_has_capture_bytes()) {
+            const size_t vram_budget = static_cast<size_t>(effective_park_vram_mib_) << 20;
+            const size_t est = cow2_capture_bytes(at);
+            const size_t cur_vram = cow2_total_prefix_bytes();
+            if (est > vram_budget || cur_vram > vram_budget - est) return 0;
+        }
+        if (!o_.radix_prefix) {
+            for (int64_t i = 0; i < at; ++i)
+                if (s.seq[(size_t) i] < 0) return 0;
+        } else if (in_negative_image_span(s.seq, at)) {
+            return 0;
+        }
+        const uint64_t id = cow2_capture_keep_live(at);
+        if (id == 0) return 0;
+        const uint64_t old_id = promote_deeper ? s.kv_cow_id : 0;
+        s.kv_cow_id = id;
+        s.kv_cow_len = at;
+        s.rows.clear();
+        if (old_id != 0) cow2_release(old_id);
+        return id;
     }
 
     /// Explicit client cache breakpoints (up to 4) for the prompt resume() took up.
@@ -1046,6 +1296,48 @@ public:
         return tail_mark_;
     }
 
+    /// Diagnostic/test helper: the currently armed turn checkpoint position (-1 when none).
+    int64_t armed_turn_pos() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return suppress_turn_ ? -1 : turn_;
+    }
+
+    /// Diagnostic/test helper: the current slot's caller-announced expected_turn (-1 when none).
+    int64_t cur_expected_turn() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return cur().expected_turn;
+    }
+
+    /// Diagnostic/test helper: the current slot's known_turn (-1 when none).
+    int64_t cur_known_turn() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return cur().known_turn;
+    }
+
+    /// Diagnostic/test helper: the current slot's last_turn (-1 when none).
+    int64_t cur_last_turn() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return cur().last_turn;
+    }
+
+    /// Diagnostic/test helper: true when the current slot holds a checkpoint at `pos`.
+    bool cur_has_mark(int64_t pos) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return has_mark(cur(), pos);
+    }
+
+    /// Diagnostic/test helper: true when the current slot is incomplete/cancelled.
+    bool cur_is_incomplete() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return slot_is_incomplete(cur());
+    }
+
+    /// Diagnostic/test helper: true when the current slot inherited a near-tip adopted_tail flag.
+    bool cur_adopted_tail() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return cur().adopted_tail;
+    }
+
     /// Suppress mid-read tail & periodic checkpoints for the current request (e.g. a single-pack BCO co-read
     /// where splitting at `tail_mark_` or `every` would force 2 passes over MoE weights). Normal end-of-prompt
     /// checkpointing and explicit turn/prefix/fork/extra marks remain intact, and the next resume() re-enables them.
@@ -1056,14 +1348,31 @@ public:
         suppress_every_ = true;
     }
 
+    /// Suppress mid-read split marks for a coalesced BCO lead sequence whose unread suffix fits within one
+    /// prefill pack: clears `tail_mark_`, `tail_every_`, periodic `every`, and suppresses mid-suffix `turn_`
+    /// (`> len(cur())`) via `suppress_turn_` so `inside()`/`until_checkpoint()`/`before()` do not split the lead
+    /// read into a solo pack before merging with BCO followers. Keeps `turn_` intact so `read()`, `before()`,
+    /// and `after_prompt()` continue to maintain `cur().known_turn` and `cur().last_turn` when `turn_` is passed
+    /// or coincides with a preserved (`prefix_`/`fork_`/`extra_marks_`) or end-of-prompt mark. Also preserves
+    /// `cur().expected_turn`, `prefix_`, `fork_`, `extra_marks_`, and end-of-prompt checkpointing; the next
+    /// `resume()`, `rewind()`, or `turn_at()` clears `suppress_turn_` and re-enables all marks.
+    void suppress_bco_split_marks() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        tail_mark_ = -1;
+        tail_every_ = -1;
+        suppress_every_ = true;
+        if (turn_ > len(cur())) suppress_turn_ = true;
+    }
+
     /// Of `want` tokens from position `at`, how many to read before the next checkpoint is due.
     int64_t until_checkpoint(int64_t at, int64_t want) const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.checkpoints < 1) return want;
         if (o_.every > 0 && !suppress_every_) want = std::min(want, (at / o_.every + 1) * o_.every - at);
-        if (turn_ > at) want = std::min(want, turn_ - at);
+        if (turn_ > at && !suppress_turn_) want = std::min(want, turn_ - at);
         if (prefix_ > at) want = std::min(want, prefix_ - at);
         if (fork_ > at) want = std::min(want, fork_ - at);
+        if (split_mark_ > at) want = std::min(want, split_mark_ - at);
         if (tail_mark_ > at) want = std::min(want, tail_mark_ - at);
         for (int64_t p : extra_marks_)
             if (p > at) want = std::min(want, p - at);
@@ -1124,8 +1433,9 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.checkpoints < 1 || at < 1) return;
         const bool is_extra = is_extra_mark(at);
-        if (!last && at != turn_ && at != prefix_ && at != fork_ && at != tail_mark_ && !is_extra &&
-            (o_.every < 1 || suppress_every_ || at % o_.every != 0))
+        const bool turn_due = (at == turn_ && !suppress_turn_);
+        if (!last && !turn_due && at != prefix_ && at != fork_ && at != split_mark_ && at != tail_mark_ &&
+            !is_extra && (o_.every < 1 || suppress_every_ || at % o_.every != 0))
             return;
         if (const BlobPtr b = mark(at, is_extra)) e_.save_state(b->data());
         if (at == turn_ && has_mark(cur(), at)) cur().last_turn = at;
@@ -1154,9 +1464,10 @@ public:
             if (pos > at && pos < at + n && !std::binary_search(due.begin(), due.end(), pos))
                 due.insert(std::upper_bound(due.begin(), due.end(), pos), pos);
         };
-        add_due(turn_);
+        if (!suppress_turn_) add_due(turn_);
         add_due(prefix_);
         add_due(fork_);
+        add_due(split_mark_);
         add_due(tail_mark_);
         for (int64_t p : extra_marks_) add_due(p);
         if (due.empty()) return;
@@ -1243,6 +1554,24 @@ public:
         cut(s, at);
         s.incomplete = true;
         e_.load_state(state_ptr_for_load(s, at), at);
+        if (s.kv_cow_id != 0) {
+            if (cow2_bound_id() != s.kv_cow_id) {
+                release_slot_kv_cow(s);
+                s.rows.clear();
+            } else if constexpr (detail::HasKvCowBoundLenApi<E>::value) {
+                const int64_t blen = e_.kv_cow_bound_len();
+                if (blen <= 0) {
+                    release_slot_kv_cow(s);
+                    s.rows.clear();
+                } else if (blen < s.kv_cow_len || at < s.kv_cow_len) {
+                    s.kv_cow_len = std::min(at, blen);
+                    s.rows.clear();
+                }
+            } else if (at < s.kv_cow_len) {
+                s.kv_cow_len = at;
+                s.rows.clear();
+            }
+        }
         return at;
     }
     /// The first n tokens of the conversation are the prompt the client sent.
@@ -1273,6 +1602,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
 
@@ -1295,6 +1625,7 @@ public:
         after_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
 
@@ -1304,7 +1635,7 @@ public:
     void leave() {
         std::lock_guard<std::recursive_mutex> lk(m_);
         drain_pending_kv_cow_releases_locked();
-        if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) {
+        if (!cur().seq.empty() && park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
             const size_t old = cur_;
             const int phys = active_seq_;
             detach_gpu_from_slot(old);
@@ -1316,6 +1647,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
     /// Monotonic lineage token for the conversation currently in the engine (0 when empty).
@@ -1417,7 +1749,8 @@ public:
                     if (p.kv_cow_id == 0 || next.kv_cow_id != 0) {
                         for (const Rows& r : p.rows) {
                             if (r.first >= best_end) break;
-                            next.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, best_end - r.first)});
+                            next.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, best_end - r.first),
+                                                 r.flat_pinned});
                         }
                     }
                 }
@@ -1443,6 +1776,12 @@ public:
                 const size_t full_blocks = (size_t) (best_end / 4096);
                 const size_t copy_blocks = std::min(full_blocks, p.disk_blocks.size());
                 next.disk_blocks.assign(p.disk_blocks.begin(), p.disk_blocks.begin() + (std::ptrdiff_t) copy_blocks);
+                for (const DiskStateRef& ds : p.disk_states) {
+                    if (ds.pos <= best_end) next.disk_states.push_back(ds);
+                }
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (p.disk_root_ref && p.disk_root_ref->pos <= best_end) next.disk_root_ref = p.disk_root_ref;
+#endif
             }
         }
         // A promoted follower slot keeps origin_lineage == 0 so it never inherits parked marks/rows,
@@ -1461,6 +1800,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
 
@@ -1657,7 +1997,7 @@ public:
             while (r_idx < s.rows.size() && s.rows[r_idx].first < first) ++r_idx;
             if (r_idx < s.rows.size()) {
                 const Rows& r = s.rows[r_idx];
-                if (r.blob && r.first == first && r.count == piece_m && r.keep == piece_m &&
+                if (r.blob && !r.flat_pinned && r.first == first && r.count == piece_m && r.keep == piece_m &&
                     r.blob->bytes() == bytes) {
                     matched[pi] = r.blob;
                     ++matched_count;
@@ -1775,13 +2115,18 @@ public:
             leave();
         }
         e_.reset();
-        for (int64_t first = 0; first < n; first += per) {
-            const int64_t m = std::min(per, n - first);
-            if (!get(buf.get(), (size_t) m * row)) {
-                e_.reset();
-                return Restored::cut;
+        {
+            LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
+            for (int64_t first = 0; first < n; first += per) {
+                const int64_t m = std::min(per, n - first);
+                if (!get(buf.get(), (size_t) m * row)) {
+                    load_batch.finish(false);
+                    e_.reset();
+                    return Restored::cut;
+                }
+                e_.load_rows(buf.get(), first, m, first, m);
             }
-            e_.load_rows(buf.get(), first, m, first, m);
+            load_batch.finish(false);
         }
         e_.load_state(in.marks.back().state->data(), n);
         while (!in.marks.empty() && in.marks.size() > (size_t) std::max(o_.checkpoints, 0)) {
@@ -2115,18 +2460,25 @@ public:
     /// When `captured_new` is non-null, it is set to true ONLY when a brand-new auto-prefix entry (or an unpersisted
     /// lazy entry) is captured.  When `existing_disk_path` is non-null, it receives any already-attached disk path.
     Restored pin_auto_prefix(int64_t at, bool* captured_new = nullptr, std::string* existing_disk_path = nullptr,
-                             bool* matched_explicit_pin = nullptr) {
+                             bool* matched_explicit_pin = nullptr, bool short_decision = false, bool stable = false) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (captured_new) *captured_new = false;
         if (existing_disk_path) existing_disk_path->clear();
         if (matched_explicit_pin) *matched_explicit_pin = false;
-        if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1 || at < o_.auto_prefix_min) return Restored::other;
+        // Explicit short decision requests share the same bounded, token-matched LRU.
+        const int64_t minimum = short_decision ? 16 : o_.auto_prefix_min;
+        if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1 || at < minimum) return Restored::other;
         Slot& s = cur();
         if (len(s) < at) return Restored::other;
-        for (int64_t i = 0; i < at; ++i)
-            if (s.seq[(size_t) i] < 0) return Restored::other;
+        if (!o_.radix_prefix) {
+            for (int64_t i = 0; i < at; ++i)
+                if (s.seq[(size_t) i] < 0) return Restored::other;
+        } else if (in_negative_image_span(s.seq, at)) {
+            return Restored::other;
+        }
         prune_dead_cow_locked();
         for (PinnedEntry& p : pinned_) {
+            if (stable) break;
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin()) &&
                 (has_mark(p.slot, at) || (p.disk_lazy && !p.disk_path.empty()))) {
                 p.stamp = ++clock_;
@@ -2137,6 +2489,7 @@ public:
         size_t lazy_idx = auto_prefixes_.size();
         for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
             PinnedEntry& p = auto_prefixes_[i];
+            if (p.stable_decision != stable) continue;
             if (len(p.slot) != at || !std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin())) continue;
             if (!p.disk_lazy && has_mark(p.slot, at)) {
                 // A later request can mark an existing periodic checkpoint explicitly. Upgrade
@@ -2161,12 +2514,12 @@ public:
 
         // BasinKV paged pool: a copy-on-write snapshot of the engine's rows instead of a host copy of them. The
         // entry keeps its checkpoints and no rows; a shared-prefix file is still written from the engine's rows.
-        if (cow_supported()) {
+        if (!stable && cow_supported()) {
             const Restored r = pin_auto_prefix_cow(s, at, lazy_idx, captured_new, existing_disk_path);
             if (r != Restored::other) return r;
         }
         // Metal 2-segment KV CoW: non-destructive prefix slab split preserving live suffix KV and pos_.
-        if (cow2_supported()) {
+        if (!stable && cow2_supported()) {
             const Restored r = pin_auto_prefix_cow2(s, at, lazy_idx, captured_new, existing_disk_path);
             if (r != Restored::other) return r;
         }
@@ -2225,7 +2578,8 @@ public:
         in.prompt = at;
         for (const Checkpoint* m : marks) in.marks.push_back(*m);
         for (const Rows& r : s.rows)
-            if (r.first < at && r.blob) in.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, at - r.first)});
+            if (r.first < at && r.blob)
+                in.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, at - r.first), r.flat_pinned});
         if (s.kv_cow_id != 0 && cow2_has(s.kv_cow_id)) {
             if (!cow2_retain(s.kv_cow_id)) return Restored::memory;
             in.kv_cow_id = s.kv_cow_id;
@@ -2244,6 +2598,7 @@ public:
             if (captured_new) *captured_new = entry.disk_path.empty();
         } else {
             PinnedEntry entry;
+            entry.stable_decision = stable;
             entry.resident = false;
             entry.stamp = ++clock_;
             entry.slot = std::move(in);
@@ -2275,6 +2630,7 @@ public:
                 (has_mark(p.slot, at) || (p.disk_lazy && !p.disk_path.empty())))
                 return false;
         for (PinnedEntry& p : auto_prefixes_) {
+            if (p.stable_decision) continue;
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), tokens.begin())) {
                 if (p.disk_path.empty()) {
                     p.disk_path = std::move(disk_path);
@@ -2305,6 +2661,7 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (at < 1 || (int64_t) prefix_tokens.size() < at || disk_path.empty()) return false;
         for (PinnedEntry& p : auto_prefixes_) {
+            if (p.stable_decision) continue;
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), prefix_tokens.begin())) {
                 if (p.disk_path != disk_path) p.disk_mark_positions.clear();
                 p.disk_path = std::move(disk_path);
@@ -2322,7 +2679,8 @@ public:
         if (at < 1 || (int64_t) tokens.size() < at) return false;
         bool removed = false;
         for (auto it = auto_prefixes_.begin(); it != auto_prefixes_.end();) {
-            if (len(it->slot) == at && std::equal(it->slot.seq.begin(), it->slot.seq.end(), tokens.begin())) {
+            if (!it->stable_decision && len(it->slot) == at &&
+                std::equal(it->slot.seq.begin(), it->slot.seq.end(), tokens.begin())) {
                 if (!it->disk_path.empty()) {
                     std::u8string u8(it->disk_path.size(), u8'\0');
                     std::memcpy(u8.data(), it->disk_path.data(), it->disk_path.size());
@@ -2900,7 +3258,7 @@ public:
                         ++out.skipped;
                         continue;
                     }
-                    const Slot& s = slots_[idx];
+                    Slot& s = slots_[idx];
                     const int64_t n = len(s);
                     bind_seq(s.gpu_seq);
                     bool ok = false;
@@ -2916,7 +3274,7 @@ public:
                     else ++out.skipped;
                 }
             } else if (!skip_current) {
-                const Slot& s = cur();
+                Slot& s = cur();
                 const int64_t n = len(s);
                 if (eligible(n)) {
                     if (expired()) {
@@ -3114,6 +3472,67 @@ public:
     PrefaultPool* prefault_pool() { return prefault_.get(); }
 #endif
 
+    class ScopedDiskWritePause {
+    public:
+        ScopedDiskWritePause() noexcept = default;
+#if STRATA_POLY_HAVE_DISK_STORE
+        explicit ScopedDiskWritePause(DiskConversationStore* store) noexcept : store_(store) {
+            if (store_) store_->pause_writes();
+        }
+#endif
+        ScopedDiskWritePause(ScopedDiskWritePause&& other) noexcept
+#if STRATA_POLY_HAVE_DISK_STORE
+            : store_(other.store_) {
+            other.store_ = nullptr;
+        }
+#else
+        { (void) other; }
+#endif
+        ScopedDiskWritePause& operator=(ScopedDiskWritePause&& other) noexcept {
+            if (this != &other) {
+                release();
+#if STRATA_POLY_HAVE_DISK_STORE
+                store_ = other.store_;
+                other.store_ = nullptr;
+#endif
+            }
+            return *this;
+        }
+        ~ScopedDiskWritePause() noexcept { release(); }
+        void release() noexcept {
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (store_) {
+                store_->resume_writes();
+                store_ = nullptr;
+            }
+#endif
+        }
+        bool active() const noexcept {
+#if STRATA_POLY_HAVE_DISK_STORE
+            return store_ != nullptr;
+#else
+            return false;
+#endif
+        }
+        ScopedDiskWritePause(const ScopedDiskWritePause&) = delete;
+        ScopedDiskWritePause& operator=(const ScopedDiskWritePause&) = delete;
+
+    private:
+#if STRATA_POLY_HAVE_DISK_STORE
+        DiskConversationStore* store_ = nullptr;
+#endif
+    };
+
+    /// Pause background `.bcs` disk writes for the lifetime of the returned guard (no-op when disk store disabled).
+    ScopedDiskWritePause pause_disk_writes_guard() {
+#if STRATA_POLY_HAVE_DISK_STORE
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return (disk_ && disk_->enabled()) ? ScopedDiskWritePause(disk_.get()) : ScopedDiskWritePause{};
+#else
+        return ScopedDiskWritePause{};
+#endif
+    }
+
     /// Multi-resident GPU sequence pool APIs (active when `gpu_resident_max > 1`).
     int cur_gpu_seq() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -3193,6 +3612,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
 
         // 1. Prefer an already-attached empty non-locked physical seq.
@@ -3290,6 +3710,414 @@ public:
             bind_seq(gpu_seq);
         }
     }
+    struct BcoWarmMatch {
+        int gpu_seq = -1;
+        int64_t reused = 0;       // exact prefix length intact in `gpu_seq` (0 < reused <= n - 1)
+        bool need_rewind = false; // true iff `reused < len(slot)` (in-slot rewind required)
+    };
+    /// Pure read-only query: find the best non-locked, text-only, GPU-resident slot for warm-resuming a `BCO`
+    /// follower `ids` in place without evicting or resetting it (excluding `exclude_seqs`). Active only when
+    /// `multi_gpu_enabled()`; returns `{-1, 0, false}` if no eligible warm slot exists.
+    BcoWarmMatch peek_warm_resident_for_bco(const std::vector<int32_t>& ids,
+                                            const std::vector<int>& exclude_seqs) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (!multi_gpu_enabled()) return {};
+        const auto [best_idx, best_r] = find_warm_resident_for_bco_locked(ids, exclude_seqs);
+        if (best_idx >= slots_.size() || best_r <= 0) return {};
+        return {slots_[best_idx].gpu_seq, best_r, best_r < len(slots_[best_idx])};
+    }
+    /// Acquire the best warm GPU-resident conversation for a `BCO` follower `ids` in place (excluding `exclude_seqs`),
+    /// preserving a divergent non-ephemeral tail into a parked RAM slot via `branch()` when `need_rewind`, rewinding
+    /// via an exact saved checkpoint if `reused < len(slot)`, marking it `batch_locked` without clearing or resetting
+    /// its KV/metadata, and restoring binding to `cur_`. Active only when `multi_gpu_enabled()`; returns
+    /// `{-1, 0, false}` if no eligible warm slot exists or fail-closed validation fails.
+    BcoWarmMatch acquire_warm_resident_for_bco(const std::vector<int32_t>& ids,
+                                               const std::vector<int>& exclude_seqs) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (!multi_gpu_enabled()) return {};
+        drain_pending_kv_cow_releases_locked();
+        const auto [best_idx, r] = find_warm_resident_for_bco_locked(ids, exclude_seqs);
+        if (best_idx >= slots_.size() || r <= 0) return {};
+        const int chosen = slots_[best_idx].gpu_seq;
+        if (chosen < 0 || !has_other_unlocked_seq_locked(chosen)) return {};
+
+        const size_t orig_cur = cur_;
+        const int orig_seq = active_seq_;
+        const bool orig_cur_fresh = cur_fresh_;
+        const ResumeTrace orig_trace = last_trace_;
+        struct RestoreCur {
+            Conversations& self;
+            int phys;
+            ~RestoreCur() {
+                try { self.bind_seq(phys); } catch (...) {}
+            }
+        } restore_cur{*this, orig_seq};
+
+        bind_seq(chosen);
+
+        // Uniform read-only fail-closed checks BEFORE mutating `cur_`, RAM-parked slots, or engine state.
+        if (cow2_supported()) {
+            const uint64_t bid = cow2_bound_id();
+            const int64_t blen = cow2_bound_len();
+            if (bid != 0 && blen > r) return {};
+            if (slots_[best_idx].kv_cow_id != 0 && (bid != slots_[best_idx].kv_cow_id || blen > r)) return {};
+        }
+        if constexpr (requires(const E& e) { e.pos(); }) {
+            if (e_.pos() != len(slots_[best_idx])) return {};
+        }
+
+        const bool need_rewind = (r < len(slots_[best_idx]));
+        BlobPtr state_keep;
+        const uint8_t* state_ptr = nullptr;
+        if (need_rewind) {
+            if (e_.state_bytes() > 0) {
+                const size_t sb = e_.state_bytes();
+                for (const Checkpoint& m : slots_[best_idx].marks) {
+                    if (m.pos == r && m.state && m.state->bytes() == sb) {
+                        state_keep = m.state;
+                        state_ptr = state_keep->data();
+                        break;
+                    }
+                }
+                if (!state_ptr) return {};
+            } else {
+                state_ptr = state_ptr_for_load(slots_[best_idx], r);
+                if (!state_ptr) return {};
+            }
+        }
+
+        // Preserve divergent non-ephemeral resident tails into a parked RAM slot via `branch()` BEFORE `load_state()`
+        // rewinds `chosen`. Exact-tip hits (`!need_rewind`) and linear / `same_turn_tail` continuations stay zero-copy.
+        size_t target_idx = best_idx;
+        bool branched = false;
+        if (need_rewind) {
+            const Slot& target = slots_[best_idx];
+            const int64_t same = common(target.seq, ids);
+            const bool linear_continue = is_linear_continue_locked(target, ids, same, r, /*full_live=*/true);
+            if (!linear_continue && !target.ephemeral && o_.park_mib > 0 && len(target) >= o_.park_min) {
+                struct BranchScope {
+                    Conversations& self;
+                    size_t orig_cur;
+                    bool orig_cur_fresh;
+                    ResumeTrace orig_trace;
+                    bool restore_cur_on_exit = true;
+                    ~BranchScope() noexcept {
+                        if (restore_cur_on_exit) {
+                            self.cur_ = orig_cur;
+                            self.cur_fresh_ = orig_cur_fresh;
+                        }
+                        self.last_trace_ = orig_trace;
+                    }
+                } branch_scope{*this, orig_cur, orig_cur_fresh, orig_trace};
+                cur_ = best_idx;
+                // State lookup above guarantees state_ptr != nullptr whenever need_rewind is true.
+                if (branch(r, /*full_live=*/true)) {
+                    target_idx = cur_;
+                    branched = true;
+                    if (best_idx == orig_cur) {
+                        // `orig_cur` is now parked in RAM (`gpu_seq = -1`); `cur_` is `target_idx` (owning `chosen`).
+                        branch_scope.restore_cur_on_exit = false;
+                        cur_fresh_ = orig_cur_fresh;
+                    }
+                }
+            }
+        }
+
+        // Rewind `chosen` BEFORE vacating `cur_` so a `load_state()` exception leaves `cur_` and RAM-parked slots
+        // untouched when `!branched`. If `branched` and `load_state()` fails, clear `target_idx`'s invalid GPU state
+        // while keeping the parked parent intact in RAM.
+        if (need_rewind) {
+            struct BranchedLoadRollback {
+                Conversations& self;
+                size_t target_idx;
+                bool active = false;
+                ~BranchedLoadRollback() noexcept {
+                    if (!active) return;
+                    try { self.e_.reset(); } catch (...) {}
+                    if (target_idx == self.cur_) {
+                        self.clear_slot_keep_gpu(target_idx);
+                    } else {
+                        self.detach_gpu_from_slot(target_idx);
+                        self.clear_slot(self.slots_[target_idx]);
+                    }
+                }
+            } load_rollback{*this, target_idx, branched};
+            e_.load_state(state_ptr, r);
+            if constexpr (requires(const E& e) { e.pos(); }) {
+                if (e_.pos() != r) return {};
+            }
+            load_rollback.active = false;
+            if (!branched) cut(slots_[target_idx], r);
+            ensure_stateless_mark(slots_[target_idx], r);
+        }
+
+        // Vacate `cur_` only AFTER `load_state()` and `e_.pos() == r` succeed.
+        if (!vacate_cur_if_needed_locked(chosen)) return {};
+        restore_cur.phys = slots_[cur_].gpu_seq;
+
+        Slot& sl = slots_[target_idx];
+        sl.ephemeral = false;
+        sl.incomplete = false;
+        sl.adopted_tail = false;
+        sl.turn_prompt_end = -1;
+        sl.tip_logits.reset();
+        sl.tip_logits_pos = -1;
+        sl.yielded_unread = 0;
+        sl.expected_turn = -1;
+        sl.explicit_prefix_reported = false;
+        sl.batch_locked = true;
+        sl.bco_pending = false;
+        sl.lock_gen = ++next_lock_gen_;
+        sl.stamp = ++clock_;
+        return {chosen, r, need_rewind};
+    }
+    struct BcoPrefixMatch {
+        int64_t reused = 0;   // reusable prefix length in resident cache (0 < reused <= n - 1)
+        bool kv_cow = false;  // true iff the matched entry starts with a live KV CoW slab
+    };
+    /// Pure read-only query: find the best already-resident prefix (`pinned_`, `auto_prefixes_`, or RAM-parked
+    /// `slots_`) for restoring onto a `BCO` follower sequence without disk I/O or state mutation.
+    BcoPrefixMatch peek_prefix_for_bco(const std::vector<int32_t>& ids) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        const BcoPrefixCandidate cand = find_prefix_for_bco_locked(ids);
+        if (cand.source == BcoPrefixSource::none || cand.reused <= 0) return {};
+        return {cand.reused, cand.p_cow};
+    }
+    /// Restore the best already-resident prefix (`pinned_`, `auto_prefixes_`, or RAM-parked `slots_`) onto `dst_seq`
+    /// for a `BCO` follower `ids` without disk I/O or touching `cur_`. Restores engine binding on all return and
+    /// exception paths and rolls back `dst_seq` cleanly on failure. Returns restored prefix length (`0` on miss/fail).
+    int64_t restore_prefix_for_bco(int dst_seq, const std::vector<int32_t>& ids) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        drain_pending_kv_cow_releases_locked();
+        prune_dead_cow_locked();
+
+        size_t bco_idx = slots_.size();
+        if (multi_gpu_enabled()) {
+            if (dst_seq < 0 || dst_seq >= max_gpu_seqs_) return 0;
+            bco_idx = seq_owner_[(size_t) dst_seq];
+            if (bco_idx >= slots_.size() || !slots_[bco_idx].batch_locked ||
+                slots_[bco_idx].gpu_seq != dst_seq || dst_seq == slots_[cur_].gpu_seq) {
+                return 0;
+            }
+        } else {
+            if (dst_seq < 0 || dst_seq == active_seq_) return 0;
+            if constexpr (detail::HasMultiSeqApi<E>::value) {
+                if (dst_seq >= max_gpu_seqs_) return 0;
+            }
+        }
+
+        const BcoPrefixCandidate cand = find_prefix_for_bco_locked(ids);
+        if (cand.source == BcoPrefixSource::none || cand.reused <= 0) return 0;
+
+        const Slot* src_slot = nullptr;
+        if (cand.source == BcoPrefixSource::pinned) {
+            src_slot = &pinned_[cand.index].slot;
+        } else if (cand.source == BcoPrefixSource::auto_prefix) {
+            src_slot = &auto_prefixes_[cand.index].slot;
+        } else {
+            src_slot = &slots_[cand.index];
+        }
+
+        const int64_t r = cand.reused;
+        const bool p_cow = cand.p_cow;
+        const uint64_t src_cow_id = p_cow ? src_slot->kv_cow_id : 0;
+        const int64_t src_cow_len = p_cow ? src_slot->kv_cow_len : 0;
+
+        // Copy handles and metadata locally before touching engine state so reentrant callbacks cannot dangle.
+        BlobPtr state_keep;
+        const uint8_t* st_ptr = nullptr;
+        if (e_.state_bytes() > 0) {
+            const size_t sb = e_.state_bytes();
+            for (const Checkpoint& m : src_slot->marks) {
+                if (m.pos == r && m.state && m.state->bytes() == sb) {
+                    state_keep = m.state;
+                    st_ptr = state_keep->data();
+                    break;
+                }
+            }
+            if (!st_ptr) return 0;
+        } else {
+            st_ptr = state_ptr_for_load(*src_slot, r);
+            if (!st_ptr) return 0;
+        }
+
+        std::vector<int32_t> src_seq(src_slot->seq.begin(), src_slot->seq.begin() + (std::ptrdiff_t) r);
+        std::vector<Checkpoint> src_marks;
+        src_marks.reserve(src_slot->marks.size());
+        for (const Checkpoint& m : src_slot->marks) {
+            if (m.pos <= r) src_marks.push_back(m);
+        }
+        std::vector<Rows> src_rows;
+        src_rows.reserve(src_slot->rows.size());
+        for (const Rows& rw : src_slot->rows) {
+            if (rw.first >= r) break;
+            src_rows.push_back(rw);
+        }
+
+        // Protect matched source entry from reentrant `evict_for_kv_growth()` and protect `cur_` from reentrant
+        // `evict_idle_gpu_for_vram()` during engine calls (even for direct callers without an outer guard).
+        AutoPrefixPruneGuard auto_prune_guard(*this);
+        ScopedValueGuard<size_t> auto_load_guard(
+            loading_auto_prefix_, cand.source == BcoPrefixSource::auto_prefix ? cand.index : SIZE_MAX);
+        ScopedValueGuard<size_t> slot_load_guard(
+            loading_slot_, cand.source == BcoPrefixSource::ram_slot ? cand.index : SIZE_MAX);
+        ScopedValueGuard<int> cur_protect_guard(
+            protected_gpu_seq_,
+            (multi_gpu_enabled() && protected_gpu_seq_ < 0) ? slots_[cur_].gpu_seq : protected_gpu_seq_);
+
+        const int orig_active = active_seq_;
+        int orig_bound = active_seq_;
+        if constexpr (detail::HasMultiSeqApi<E>::value) {
+            orig_bound = e_.bound();
+        }
+        struct RestoreBinding {
+            Conversations& self;
+            int orig_bound;
+            int orig_active;
+            ~RestoreBinding() noexcept {
+                try {
+                    if constexpr (detail::HasMultiSeqApi<E>::value) {
+                        if (self.e_.bound() != orig_bound) self.e_.bind(orig_bound);
+                    }
+                } catch (...) {}
+                self.active_seq_ = orig_active;
+            }
+        } restore_binding{*this, orig_bound, orig_active};
+
+        if constexpr (detail::HasMultiSeqApi<E>::value) {
+            if (e_.bound() != dst_seq) e_.bind(dst_seq);
+        }
+        active_seq_ = dst_seq;
+
+        struct RollbackGuard {
+            Conversations& self;
+            int dst_seq;
+            size_t bco_idx;
+            bool multi_gpu;
+            uint64_t retained_cow_id = 0;
+            bool active = true;
+            ~RollbackGuard() noexcept {
+                if (!active) return;
+                try {
+                    if constexpr (detail::HasMultiSeqApi<E>::value) {
+                        if (self.e_.bound() != dst_seq) self.e_.bind(dst_seq);
+                    }
+                    self.e_.reset();
+                } catch (...) {}
+                if (retained_cow_id != 0) {
+                    self.cow2_release(retained_cow_id);
+                    retained_cow_id = 0;
+                }
+                if (multi_gpu && bco_idx < self.slots_.size()) {
+                    Slot& sl = self.slots_[bco_idx];
+                    self.release_slot_kv_cow(sl);
+                    sl.seq.clear();
+                    sl.prompt = 0;
+                    sl.marks.clear();
+                    sl.rows.clear();
+                    sl.tip_logits.reset();
+                    sl.tip_logits_pos = -1;
+                }
+            }
+        } rollback_guard{*this, dst_seq, bco_idx, multi_gpu_enabled()};
+
+        int64_t have = 0;
+        uint64_t dst_cow_id = 0;
+        int64_t dst_cow_len = 0;
+        if (p_cow) {
+            const int64_t mount_len = std::min(src_cow_len, r);
+            if (mount_len <= 0 || !cow2_mount(src_cow_id, mount_len)) return 0;
+            have = mount_len;
+            if (multi_gpu_enabled() && cow2_bound_id() == src_cow_id) {
+                if (!cow2_retain(src_cow_id)) return 0;
+                dst_cow_id = src_cow_id;
+                dst_cow_len = mount_len;
+                rollback_guard.retained_cow_id = dst_cow_id;
+            }
+        } else if (cow2_bound_id() != 0) {
+            e_.reset();
+        }
+
+        bool has_slices = false;
+        {
+            int64_t probe = have;
+            for (const Rows& rw : src_rows) {
+                if (rw.first >= r) break;
+                if (!rw.blob || rw.keep <= 0) continue;
+                const int64_t a = std::max(rw.first, probe);
+                const int64_t b = std::min(rw.first + rw.keep, r);
+                if (a < b) {
+                    has_slices = true;
+                    break;
+                }
+            }
+        }
+        if (has_slices) {
+            LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
+            for (const Rows& rw : src_rows) {
+                if (rw.first >= r) break;
+                if (!rw.blob || rw.keep <= 0) continue;
+                const int64_t a = std::max(rw.first, have);
+                const int64_t b = std::min(rw.first + rw.keep, r);
+                if (a < b) {
+                    load_row_slice(rw, a, b - a);
+                    have = b;
+                }
+            }
+            load_batch.finish(false);
+        }
+        e_.load_state(st_ptr, r);
+        if constexpr (requires(const E& e) { e.pos(); }) {
+            if (e_.pos() != r) return 0;
+        }
+
+        if (multi_gpu_enabled()) {
+            Slot c;
+            c.seq = std::move(src_seq);
+            c.prompt = r;
+            c.marks = std::move(src_marks);
+            while (c.marks.size() > (size_t) std::max(o_.checkpoints, 0)) c.marks.erase(c.marks.begin());
+            bool inherit_rows = true;
+            for (const Rows& rw : src_rows) {
+                if (rw.first >= r) break;
+                if (dst_cow_id != 0 && rw.first < dst_cow_len) continue;
+                const int64_t want = std::min(rw.keep, r - rw.first);
+                if (inherit_rows && (dst_cow_id != 0 || !p_cow)) {
+                    if (stateless_kv() && want < rw.count) {
+                        inherit_rows = false;
+                    } else {
+                        c.rows.push_back({rw.blob, rw.first, rw.count, want, rw.flat_pinned});
+                    }
+                }
+            }
+            ensure_stateless_mark(c, r);
+            c.stamp = ++clock_;
+
+            const int saved_gpu_seq = slots_[bco_idx].gpu_seq;
+            const bool saved_locked = slots_[bco_idx].batch_locked;
+            const uint64_t saved_lock_gen = slots_[bco_idx].lock_gen;
+            c.kv_cow_id = dst_cow_id;
+            c.kv_cow_len = dst_cow_len;
+            rollback_guard.retained_cow_id = 0;
+            move_slot_into(slots_[bco_idx], std::move(c));
+            slots_[bco_idx].gpu_seq = saved_gpu_seq;
+            slots_[bco_idx].batch_locked = saved_locked;
+            slots_[bco_idx].bco_pending = false;
+            slots_[bco_idx].lock_gen = saved_lock_gen;
+            seq_owner_[(size_t) dst_seq] = bco_idx;
+        }
+
+        if (cand.source == BcoPrefixSource::pinned) {
+            pinned_[cand.index].stamp = ++clock_;
+        } else if (cand.source == BcoPrefixSource::auto_prefix) {
+            auto_prefixes_[cand.index].stamp = ++clock_;
+        } else {
+            slots_[cand.index].stamp = ++clock_;
+        }
+
+        rollback_guard.active = false;
+        return r;
+    }
     /// Reserve a physical sequence for `BCO` coalesced prefill, avoiding `batch_locked` and `exclude_seqs`,
     /// preferring FREE/empty -> ephemeral -> short -> LRU idle GPU seq (parking Tier 3 to RAM if eligible).
     /// Resets the acquired sequence, marks it `batch_locked`, and restores binding to `cur_`. Returns `-1` if none.
@@ -3300,40 +4128,6 @@ public:
             return std::find(exclude_seqs.begin(), exclude_seqs.end(), s) != exclude_seqs.end();
         };
         const int orig_seq = active_seq_;
-
-        auto vacate_cur_if_needed = [&](int phys) -> bool {
-            if (slots_[cur_].gpu_seq != phys) return true;
-            for (int s = 0; s < max_gpu_seqs_; ++s) {
-                if (s == phys) continue;
-                const size_t owner = seq_owner_[(size_t) s];
-                if (owner < slots_.size() && !slots_[owner].batch_locked && slots_[owner].seq.empty()) {
-                    cur_ = owner;
-                    active_seq_ = s;
-                    return true;
-                }
-            }
-            for (int s = 0; s < max_gpu_seqs_; ++s) {
-                if (s == phys) continue;
-                if (seq_owner_[(size_t) s] == slots_.size()) {
-                    const size_t idx = take(cur_);
-                    clear_slot(slots_[idx]);
-                    attach_gpu_to_slot(idx, s);
-                    cur_ = idx;
-                    active_seq_ = s;
-                    return true;
-                }
-            }
-            size_t best = slots_.size();
-            for (size_t i = 0; i < slots_.size(); ++i) {
-                if (slots_[i].gpu_seq >= 0 && slots_[i].gpu_seq != phys && !slots_[i].batch_locked) {
-                    if (best == slots_.size() || slots_[i].stamp > slots_[best].stamp) best = i;
-                }
-            }
-            if (best == slots_.size()) return false;
-            cur_ = best;
-            active_seq_ = slots_[best].gpu_seq;
-            return true;
-        };
 
         int chosen = -1;
         for (int s = 0; s < max_gpu_seqs_; ++s) {
@@ -3364,16 +4158,7 @@ public:
         }
 
         // Must leave at least one other non-locked sequence so `cur_` remains valid.
-        bool other_unlocked = false;
-        for (int s = 0; s < max_gpu_seqs_; ++s) {
-            if (s == chosen) continue;
-            const size_t owner = seq_owner_[(size_t) s];
-            if (owner == slots_.size() || !slots_[owner].batch_locked) {
-                other_unlocked = true;
-                break;
-            }
-        }
-        if (!other_unlocked) return -1;
+        if (!has_other_unlocked_seq_locked(chosen)) return -1;
 
         if (victim_idx < slots_.size() && victim_tier == 2 && !slots_[victim_idx].seq.empty()) {
             const size_t saved_cur = cur_;
@@ -3404,7 +4189,7 @@ public:
             }
         }
 
-        if (!vacate_cur_if_needed(chosen)) {
+        if (!vacate_cur_if_needed_locked(chosen)) {
             bind_seq(orig_seq);
             return -1;
         }
@@ -3490,6 +4275,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
         return true;
     }
@@ -3785,9 +4571,17 @@ private:
         BlobPtr logits;               // optional saved next-token FP32 logits [n_vocab] at `pos` (Host RAM/Spill)
     };
     // The blob holds `count` rows from row `first`; the first `keep` of them are this conversation's.
+    // When `flat_pinned` is true, `blob` holds the CUDA flat pinned park layout (must restore via
+    // `load_rows_flat_pinned` and must never be raw-copied into `.bin` or compacted by `build_compacted_rows`).
     struct Rows {
         BlobPtr blob;
         int64_t first, count, keep;
+        bool flat_pinned = false;
+    };
+    struct DiskStateRef {
+        int64_t pos = 0;
+        uint64_t prefix_key = 0;
+        uint64_t content_key = 0;
     };
     struct Slot {
         std::vector<int32_t> seq;
@@ -3810,6 +4604,10 @@ private:
         uint64_t kv_cow_id = 0;         // Metal 2-segment CoW Q8_0 KV slab id (0: none)
         int64_t kv_cow_len = 0;         // immutable prefix rows held in kv_cow_id
         std::vector<std::pair<uint64_t, uint64_t>> disk_blocks;  // (prefix_key, content_key) of whole 4096-cell blocks on disk
+        std::vector<DiskStateRef> disk_states;                   // (pos, prefix_key, content_key) of checkpoint states on disk
+#if STRATA_POLY_HAVE_DISK_STORE
+        std::optional<DiskRootStateRef> disk_root_ref;           // skipped root checkpoint on disk preserved across DM re-park
+#endif
         uint64_t stamp = 0;
         bool ephemeral = false;         // true for prefill_only resident="cache" warmups: never parked on switch
         int gpu_seq = -1;               // -1: RAM-parked or empty; 0..max_gpu_seqs_-1: live in engine on gpu_seq
@@ -3849,6 +4647,8 @@ private:
         // Disk positions are independent of RAM marks, which can be added or dropped.
         // Empty means only the endpoint is known (e.g. a newly attached disk path).
         std::vector<int64_t> disk_mark_positions;
+        // Shared budget, private lookup: only stable reads can use this RAM checkpoint.
+        bool stable_decision = false;
     };
     struct Held {
         size_t count = 0, bytes = 0;
@@ -3892,6 +4692,7 @@ private:
         for (uint64_t id : ids) cow_release(id);
     }
     bool cow2_supported() const {
+        if (effective_park_vram_mib_ == 0) return false;
         if constexpr (detail::HasKvCowPrefixApi<E>::value) return e_.supports_kv_cow_prefix();
         return false;
     }
@@ -3938,14 +4739,28 @@ private:
         if constexpr (detail::HasKvCowBoundLenApi<E>::value) return e_.kv_cow_bound_len();
         return 0;
     }
+    bool cow2_bound_len_matches(int64_t want) const noexcept {
+        if constexpr (detail::HasKvCowBoundLenApi<E>::value) return e_.kv_cow_bound_len() == want;
+        (void) want;
+        return true;
+    }
     bool cow2_keep_live_supported() const noexcept {
         return detail::HasKvCowKeepLiveApi<E>::value && cow2_supported();
     }
-    bool cow2_has_capture_bytes() const noexcept {
-        return detail::HasKvCowCaptureBytesApi<E>::value;
+    bool cow2_promote_supported() const noexcept {
+        if constexpr (detail::HasKvCowPromoteApi<E>::value) return e_.supports_kv_cow_promote();
+        return false;
     }
-    size_t cow2_capture_bytes() const noexcept {
-        if constexpr (detail::HasKvCowCaptureBytesApi<E>::value) return e_.kv_cow_capture_bytes();
+    bool cow2_has_capture_bytes() const noexcept {
+        return detail::HasKvCowCaptureBytesAtApi<E>::value || detail::HasKvCowCaptureBytesApi<E>::value;
+    }
+    size_t cow2_capture_bytes(int64_t at = -1) const noexcept {
+        if constexpr (detail::HasKvCowCaptureBytesAtApi<E>::value) return e_.kv_cow_capture_bytes(at);
+        else if constexpr (detail::HasKvCowCaptureBytesApi<E>::value) {
+            (void) at;
+            return e_.kv_cow_capture_bytes();
+        }
+        (void) at;
         return 0;
     }
     uint64_t cow2_capture_keep_live(int64_t at) {
@@ -4067,17 +4882,67 @@ private:
         return Restored::ok;
     }
 
-    /// pin_auto_prefix() with a non-destructive Metal 2-segment KV CoW snapshot (STRATA_METAL_KV_COW=1).
+    static bool rows_covered_by(const Slot& s, int64_t at) noexcept {
+        for (const Rows& r : s.rows) {
+            if (r.first + r.keep > at) return false;
+        }
+        return true;
+    }
+
+    /// pin_auto_prefix() with a non-destructive 2-segment KV CoW snapshot (hybrid `[0, cow_len)` CoW slab
+    /// + `[cow_len, at)` host-RAM tail rows). Supports exact reuse, fresh capture (clearing redundant host-RAM
+    /// rows covered by `[0, cow_len)`), hybrid reuse/sub-prefix, and hierarchical promotion (`at > s.kv_cow_len`).
     /// Restored::other: no snapshot was taken (the host copy goes on).
     Restored pin_auto_prefix_cow2(Slot& s, int64_t at, size_t lazy_idx, bool* captured_new,
                                   std::string* existing_disk_path) {
         const int64_t blk = cow2_idx_block();
-        if (blk <= 0 || (at % blk) != 0 || at <= cow2_min_len()) return Restored::other;
+        if (blk <= 0) return Restored::other;
         const bool already_bound = (s.kv_cow_id != 0);
-        if (!already_bound && !s.rows.empty()) return Restored::other;
-        if (!already_bound && cow2_bound_id() != 0) return Restored::other;
-        if (already_bound && (at != s.kv_cow_len || !cow2_has(s.kv_cow_id))) return Restored::other;
-        if (!already_bound && !cow2_keep_live_supported()) return Restored::other;
+        int64_t cow_len = 0;
+        bool need_capture = false;
+        bool promote_deeper = false;
+        if (!already_bound) {
+            if (cow2_bound_id() != 0 || !cow2_keep_live_supported()) return Restored::other;
+            const int64_t aligned_at = align_down_outside_image_span(s.seq, at, blk);
+            if (aligned_at <= cow2_min_len() || !rows_covered_by(s, aligned_at)) return Restored::other;
+            cow_len = aligned_at;
+            need_capture = true;
+        } else {
+            if (!cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id ||
+                !cow2_bound_len_matches(s.kv_cow_len) ||
+                s.kv_cow_len <= cow2_min_len() || (s.kv_cow_len % blk) != 0)
+                return Restored::other;
+            if (at == s.kv_cow_len) {
+                cow_len = s.kv_cow_len;
+            } else if (at > s.kv_cow_len) {
+                const int64_t aligned_at = align_down_outside_image_span(s.seq, at, blk);
+                if (aligned_at > s.kv_cow_len && cow2_keep_live_supported() &&
+                    cow2_promote_supported() && rows_covered_by(s, aligned_at)) {
+                    cow_len = aligned_at;
+                    need_capture = true;
+                    promote_deeper = true;
+                } else {
+                    cow_len = s.kv_cow_len;
+                }
+            } else {
+                const int64_t aligned_at = align_down_outside_image_span(s.seq, at, blk);
+                if (aligned_at <= cow2_min_len()) return Restored::other;
+                cow_len = aligned_at;
+            }
+        }
+        std::vector<Rows> shared_rows;
+        int64_t save_from = cow_len;
+        if (!need_capture && at > cow_len) {
+            for (const Rows& r : s.rows) {
+                if (save_from >= at) break;
+                if (!r.blob || r.keep <= 0 || r.first != save_from) break;
+                const int64_t want = std::min(r.keep, at - r.first);
+                shared_rows.push_back({r.blob, r.first, r.count, want, r.flat_pinned});
+                save_from += want;
+            }
+        }
+        const int64_t tail_n = at - save_from;
+        const size_t tail_bytes = tail_n > 0 ? (size_t) tail_n * e_.row_bytes() : 0;
 
         const auto marks = prefix_marks(s, at);
         if (marks.empty()) return Restored::other;
@@ -4086,6 +4951,8 @@ private:
             if (m && m->state) cur_blobs.push_back(m->state.get());
             if (m && m->logits) cur_blobs.push_back(m->logits.get());
         }
+        for (const Rows& r : shared_rows)
+            if (r.blob) cur_blobs.push_back(r.blob.get());
         std::sort(cur_blobs.begin(), cur_blobs.end());
         cur_blobs.erase(std::unique(cur_blobs.begin(), cur_blobs.end()), cur_blobs.end());
 
@@ -4094,30 +4961,53 @@ private:
         const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
 
         uint64_t id = 0;
-        if (already_bound) {
+        if (!need_capture) {
             id = s.kv_cow_id;
         } else {
+            if (effective_park_vram_mib_ == 0) return Restored::other;
             if (cow2_has_capture_bytes()) {
-                const size_t est_cow = cow2_capture_bytes();
-                if (est_cow > budget || (auto_admit && !auto_admit(est_cow)) ||
-                    !fit_auto_pins(cur_blobs, est_cow, keep_ptr)) {
-                    // Do not split live buffers when the prospective slab cannot fit; let host-RAM pin_auto_prefix try `[0, at)`.
+                const size_t est_cow = cow2_capture_bytes(cow_len);
+                const size_t est_total = (est_cow > SIZE_MAX - tail_bytes) ? SIZE_MAX : (est_cow + tail_bytes);
+                if (effective_park_vram_mib_ > 0 &&
+                    est_cow > (static_cast<size_t>(effective_park_vram_mib_) << 20)) {
+                    // Prospective GPU KV-CoW slab exceeds STRATA_PARK_VRAM_MIB; fall back cleanly to host-RAM pin_auto_prefix.
                     return Restored::other;
                 }
-            } else if (!fit_auto_pins(cur_blobs, 0, keep_ptr)) {
+                if (est_total > budget || (auto_admit && !auto_admit(est_total)) ||
+                    !fit_auto_pins(cur_blobs, tail_bytes, keep_ptr, 0, est_cow)) {
+                    // Do not split live buffers when the prospective slab + tail cannot fit; let host-RAM pin_auto_prefix try `[0, at)`.
+                    return Restored::other;
+                }
+            } else if (tail_bytes > budget || (auto_admit && !auto_admit(tail_bytes)) ||
+                       !fit_auto_pins(cur_blobs, tail_bytes, keep_ptr)) {
                 return Restored::memory;
             }
-            id = cow2_capture_keep_live(at);
+            id = cow2_capture_keep_live(cow_len);
             if (id == 0) return Restored::other;
-            // `s` now owns ref #1 of the live slab bound to seq 0 (no host-RAM rows copied).
+            const uint64_t old_id = promote_deeper ? s.kv_cow_id : 0;
+            // `s` now owns ref #1 of the live slab bound to seq 0 (no host-RAM rows copied for `[0, cow_len)`).
             s.kv_cow_id = id;
-            s.kv_cow_len = at;
+            s.kv_cow_len = cow_len;
+            s.rows.clear();
+            if (old_id != 0) cow2_release(old_id);
         }
 
         const size_t cow = is_pinned_kv_cow(id) ? 0 : cow2_bytes(id);
-        if (cow > budget || (auto_admit && !auto_admit(cow)) || !fit_auto_pins(cur_blobs, 0, keep_ptr, id)) {
+        const size_t total_need = (cow > SIZE_MAX - tail_bytes) ? SIZE_MAX : (cow + tail_bytes);
+        if (total_need > budget || (auto_admit && !auto_admit(total_need)) ||
+            !fit_auto_pins(cur_blobs, tail_bytes, keep_ptr, id)) {
             // `s` keeps ref #1 cleanly so live Turn 1 and subsequent branch_kv_cow(at) reuse the slab.
             return Restored::memory;
+        }
+
+        BlobPtr tail_blob;
+        if (tail_bytes > 0) {
+            tail_blob = blob(tail_bytes);
+            if (!tail_blob) {
+                // `s` keeps ref #1 cleanly; no retain performed yet.
+                return Restored::memory;
+            }
+            e_.save_rows(save_from, tail_n, tail_blob->data());
         }
         if (!cow2_retain(id)) {
             // `s` keeps ref #1 cleanly; no leak or dangling handle.
@@ -4127,10 +5017,12 @@ private:
         Slot in;
         KvCowSlotGuard in_cow_guard{*this, in};
         in.kv_cow_id = id;
-        in.kv_cow_len = at;
+        in.kv_cow_len = cow_len;
         in.seq.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
         in.prompt = at;
         for (const Checkpoint* m : marks) in.marks.push_back(*m);
+        for (Rows& r : shared_rows) in.rows.push_back(std::move(r));
+        if (tail_blob) in.rows.push_back({std::move(tail_blob), save_from, tail_n, tail_n});
         const size_t entry_bytes = slot_bytes(in);
         if (keep_ptr) {
             PinnedEntry& entry = auto_prefixes_[lazy_idx];
@@ -4288,15 +5180,21 @@ private:
         return total;
     }
     bool fit_auto_pins(const std::vector<const Blob*>& cur_blobs, size_t tail_bytes, size_t* keep_idx = nullptr,
-                       uint64_t cur_kv_cow_id = 0) {
+                       uint64_t cur_kv_cow_id = 0, size_t extra_vram_cow_bytes = 0) {
         if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1) return false;
         const size_t budget = (size_t) o_.auto_prefix_mib << 20;
+        const size_t vram_cow_budget =
+            effective_park_vram_mib_ > 0 ? (static_cast<size_t>(effective_park_vram_mib_) << 20) : SIZE_MAX;
         size_t alone = tail_bytes;
-        if (cur_kv_cow_id != 0 && !is_pinned_kv_cow(cur_kv_cow_id))
-            alone += cow2_bytes(cur_kv_cow_id);
+        size_t alone_vram_cow = extra_vram_cow_bytes;
+        if (cur_kv_cow_id != 0 && !is_pinned_kv_cow(cur_kv_cow_id)) {
+            const size_t cow_sz = cow2_bytes(cur_kv_cow_id);
+            alone_vram_cow = (alone_vram_cow > SIZE_MAX - cow_sz) ? SIZE_MAX : (alone_vram_cow + cow_sz);
+        }
+        alone = (alone > SIZE_MAX - alone_vram_cow) ? SIZE_MAX : (alone + alone_vram_cow);
         for (const Blob* b : cur_blobs)
             if (b && !is_pinned_blob(b)) alone += b->bytes();
-        if (alone > budget) return false;
+        if (alone > budget || alone_vram_cow > vram_cow_budget) return false;
 
         const size_t slot_limit = (size_t) o_.auto_prefix_slots;
         const auto need_slot_evict = [&]() {
@@ -4320,7 +5218,7 @@ private:
             std::vector<const Blob*> seen;
             for (const Blob* b : cur_blobs)
                 if (b) seen.push_back(b);
-            size_t cow_total = 0;
+            size_t cow_total = extra_vram_cow_bytes;
             std::vector<uint64_t> seen_cow2;
             if (cur_kv_cow_id != 0 && !is_pinned_kv_cow(cur_kv_cow_id))
                 seen_cow2.push_back(cur_kv_cow_id);
@@ -4349,11 +5247,34 @@ private:
                 if (!is_pinned_blob(b)) total += b->bytes();
             return total;
         };
-        while (projected() > budget) {
+        const auto projected_vram_cow = [&]() {
+            if (effective_park_vram_mib_ <= 0) return size_t{0};
+            std::vector<uint64_t> seen_cow2;
+            if (cur_kv_cow_id != 0 && !is_pinned_kv_cow(cur_kv_cow_id)) seen_cow2.push_back(cur_kv_cow_id);
+            for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
+                if (keep_idx && i == *keep_idx) continue;
+                const PinnedEntry& p = auto_prefixes_[i];
+                if (p.disk_lazy || p.slot.kv_cow_id == 0 || is_pinned_kv_cow(p.slot.kv_cow_id)) continue;
+                seen_cow2.push_back(p.slot.kv_cow_id);
+            }
+            std::sort(seen_cow2.begin(), seen_cow2.end());
+            seen_cow2.erase(std::unique(seen_cow2.begin(), seen_cow2.end()), seen_cow2.end());
+            size_t total = extra_vram_cow_bytes;
+            for (uint64_t id : seen_cow2) total += cow2_bytes(id);
+            return total;
+        };
+        while (true) {
+            const bool over_total = projected() > budget;
+            const bool over_vram = projected_vram_cow() > vram_cow_budget;
+            if (!over_total && !over_vram) break;
+            const bool vram_only = !over_total && over_vram;
             size_t victim = auto_prefixes_.size();
             for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
                 if (keep_idx && i == *keep_idx) continue;
                 if (auto_prefixes_[i].disk_lazy) continue;
+                if (vram_only &&
+                    (auto_prefixes_[i].slot.kv_cow_id == 0 || is_pinned_kv_cow(auto_prefixes_[i].slot.kv_cow_id)))
+                    continue;
                 if (victim == auto_prefixes_.size() || auto_prefixes_[i].stamp < auto_prefixes_[victim].stamp)
                     victim = i;
             }
@@ -4569,7 +5490,7 @@ private:
                 cur_ = s_idx;
                 bind_seq(phys);
             } else if (!cur().seq.empty()) {
-                if (park(slots_.size(), nullptr, true)) {
+                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                     const size_t old = cur_;
                     detach_gpu_from_slot(old);
                     cur_ = take(old);
@@ -4590,19 +5511,24 @@ private:
                 }
             } rollback{this, cur_};
             try {
-                for (int64_t first = 0; first < n; first += per) {
-                    const int64_t m = std::min(per, n - first);
-                    if (!get(buf.get(), (size_t) m * row)) {
-                        e_.reset();
-                        return Restored::cut;
+                {
+                    LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
+                    for (int64_t first = 0; first < n; first += per) {
+                        const int64_t m = std::min(per, n - first);
+                        if (!get(buf.get(), (size_t) m * row)) {
+                            load_batch.finish(false);
+                            e_.reset();
+                            return Restored::cut;
+                        }
+                        if (first < need) {
+                            const int64_t take_n = std::min(m, need - first);
+                            e_.load_rows(buf.get(), first, m, first, take_n);
+                        }
                     }
-                    if (first < need) {
-                        const int64_t take_n = std::min(m, need - first);
-                        e_.load_rows(buf.get(), first, m, first, take_n);
-                    }
+                    load_batch.finish(false);
                 }
                 const uint8_t* st_ptr = keep_checkpoints == 0 ? target_state.get() : state_at(in, need);
-                e_.load_state(st_ptr, need);
+                timed_load_state(st_ptr, need);
             } catch (const std::bad_alloc&) {
                 clear_slot_keep_gpu(cur_);
                 e_.reset();
@@ -4767,22 +5693,40 @@ private:
 
     void reset_radix_request() {
         fork_ = -1;
+        split_mark_ = -1;
         reused_branch_ = -1;
         tail_mark_ = -1;
         tail_every_ = -1;
         suppress_every_ = false;
+        suppress_turn_ = false;
         extra_marks_.clear();
+    }
+
+    static bool in_negative_image_span(const std::vector<int32_t>& seq, int64_t pos) noexcept {
+        return pos > 0 && pos < (int64_t) seq.size() && seq[(size_t) (pos - 1)] < 0 && seq[(size_t) pos] < 0;
+    }
+
+    static int64_t align_down_outside_image_span(const std::vector<int32_t>& seq, int64_t pos, int64_t blk) noexcept {
+        if (blk <= 0 || pos <= 0) return 0;
+        int64_t a = (pos / blk) * blk;
+        while (a > 0 && in_negative_image_span(seq, a)) a -= blk;
+        return std::max<int64_t>(0, a);
     }
 
     int64_t best_lcp_locked(const std::vector<int32_t>& ids) const {
         const int64_t n = (int64_t) ids.size();
         if (n <= 1) return 0;
+        const bool include_locked_gpu = o_.radix_prefix && multi_gpu_enabled() && detail::HasCopySeqApi<E>::value;
         int64_t best = 0;
-        for (const Slot& s : slots_)
-            if (!s.batch_locked && !s.seq.empty()) best = std::max(best, common(s.seq, ids));
+        for (const Slot& s : slots_) {
+            if (s.seq.empty()) continue;
+            if (s.batch_locked && !(include_locked_gpu && !s.bco_pending && s.gpu_seq >= 0)) continue;
+            best = std::max(best, common(s.seq, ids));
+        }
         for (const PinnedEntry& p : pinned_)
             if (!p.slot.seq.empty()) best = std::max(best, common(p.slot.seq, ids));
         for (const PinnedEntry& p : auto_prefixes_) {
+            if (p.stable_decision) continue;
             if (p.cow_id != 0 && !cow_has(p.cow_id) && p.disk_path.empty()) continue;
             if (!p.slot.seq.empty()) best = std::max(best, common(p.slot.seq, ids));
         }
@@ -4791,18 +5735,32 @@ private:
         return std::min<int64_t>(best, n - 1);
     }
 
-    void arm_radix_fork(int64_t best_lcp, int64_t resumed_at, int64_t n) {
+    void arm_radix_fork(const std::vector<int32_t>& ids, int64_t best_lcp, int64_t resumed_at, int64_t n) {
         const int64_t min_delta = std::max<int64_t>(o_.radix_fork_min, 1);
-        if (o_.radix_prefix && o_.checkpoints > 0 && best_lcp > resumed_at &&
-            best_lcp - resumed_at >= min_delta && best_lcp < n - 1) {
-            fork_ = best_lcp;
+        if (o_.radix_prefix && o_.checkpoints > 0 && best_lcp > resumed_at && best_lcp < n - 1) {
+            int64_t lcp = best_lcp;
+            while (lcp > resumed_at && in_negative_image_span(ids, lcp)) --lcp;
+            if (lcp > resumed_at && lcp - resumed_at >= min_delta && !in_negative_image_span(ids, lcp)) {
+                int64_t target = lcp;
+                if (cow2_supported()) {
+                    const int64_t blk = cow2_idx_block();
+                    if (blk > 1) {
+                        const int64_t cand = align_down_outside_image_span(ids, lcp, blk);
+                        if (cand > resumed_at && cand - resumed_at >= min_delta && cand > cow2_min_len()) {
+                            target = cand;
+                        }
+                    }
+                }
+                fork_ = target;
+            }
         }
         if (radix_tail_mark_active() && n >= 4096) {
             int64_t tp = ((n - 1) / 256) * 256;
             if ((n - 1) - tp < 16) tp -= 256;
+            tp = align_down_outside_image_span(ids, tp, 256);
             if (tp >= 256 && tp < n - 1) tail_mark_ = tp;
             if (o_.every > 0) {
-                const int64_t te = ((n - 2) / o_.every) * o_.every;
+                const int64_t te = align_down_outside_image_span(ids, n - 2, o_.every);
                 if (te > 0 && te < n - 1) tail_every_ = te;
             }
         }
@@ -4843,6 +5801,10 @@ private:
         if (it != s.marks.end() && it->pos == at) {
             it->state = std::move(buf);
             it->explicit_mark = it->explicit_mark || is_extra;
+            s.disk_states.erase(
+                std::remove_if(s.disk_states.begin(), s.disk_states.end(),
+                               [at](const DiskStateRef& ds) { return ds.pos == at; }),
+                s.disk_states.end());
         } else {
             s.marks.insert(it, Checkpoint{at, std::move(buf), is_extra});
         }
@@ -4871,11 +5833,18 @@ private:
             if (n > same || (n == same && (allow_exact || (allow_exact_logits && slot_logits_at(s, n) != nullptr))))
                 return same;   // live on GPU right there
         }
-        const int64_t m = marked(s, same, n, allow_exact, allow_exact_logits);
+        const int64_t m = o_.radix_prefix ? marked_outside_image(s, same, n, allow_exact, allow_exact_logits)
+                                          : marked(s, same, n, allow_exact, allow_exact_logits);
         int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
-        if (stateless_kv() && lim >= kStatelessMinMatch) {
-            if (gpu_live) return std::max(m, std::min(len(s), lim));
-            return std::max(m, std::min(saved_rows(s), lim));
+        if (stateless_kv()) {
+            int64_t slim = lim;
+            if (o_.radix_prefix) {
+                while (slim > 0 && in_negative_image_span(s.seq, slim)) --slim;
+            }
+            if (slim >= kStatelessMinMatch) {
+                if (gpu_live) return std::max(m, std::min(len(s), slim));
+                return std::max(m, std::min(saved_rows(s), slim));
+            }
         }
         if (allow_live_trim && i == cur_ && o_.checkpoints > 0 && e_.state_bytes() > 0) {
             // Never live-rewind into the middle of a contiguous negative-token image span.
@@ -4893,14 +5862,46 @@ private:
         }
         return m;
     }
+    // Read-only reach for an active `batch_locked` GPU-resident slot under Radix prefix + multi-GPU + copy_seq.
+    // Never returns the live tip unless explicitly checkpointed (or stateless KV) and never live-trims the locked slot.
+    int64_t reach_locked_gpu(size_t i, int64_t same, int64_t n, bool allow_exact = false,
+                             bool allow_exact_logits = false) const {
+        if (!o_.radix_prefix || !multi_gpu_enabled() || !detail::HasCopySeqApi<E>::value) return 0;
+        const Slot& s = slots_[i];
+        if (!s.batch_locked || s.bco_pending || s.gpu_seq < 0 || s.seq.empty()) return 0;
+        const int64_t m = marked_outside_image(s, same, n, allow_exact, allow_exact_logits);
+        if (stateless_kv()) {
+            int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
+            while (lim > 0 && in_negative_image_span(s.seq, lim)) --lim;
+            if (lim >= kStatelessMinMatch) return std::max(m, std::min(len(s), lim));
+        }
+        return m;
+    }
     int64_t pinned_reach(const Slot& s, int64_t same, int64_t n, bool allow_exact = false,
                          bool allow_exact_logits = false) const {
-        int64_t f = marked(s, same, n, allow_exact, allow_exact_logits);
+        int64_t f = o_.radix_prefix ? marked_outside_image(s, same, n, allow_exact, allow_exact_logits)
+                                    : marked(s, same, n, allow_exact, allow_exact_logits);
         if (stateless_kv()) {
-            const int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
+            int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
+            if (o_.radix_prefix) {
+                while (lim > 0 && in_negative_image_span(s.seq, lim)) --lim;
+            }
             if (lim >= kStatelessMinMatch) f = std::max(f, std::min(saved_rows(s), lim));
         }
         return f;
+    }
+    // Like marked(), but skips any checkpoint positioned inside a contiguous negative-token image span.
+    static int64_t marked_outside_image(const Slot& s, int64_t same, int64_t n, bool allow_exact = false,
+                                        bool allow_exact_logits = false) {
+        int64_t at = 0;
+        const int64_t lim = (allow_exact || allow_exact_logits) ? std::min(same, n) : std::min(same, n - 1);
+        for (const Checkpoint& m : s.marks) {
+            if (m.pos > lim) continue;
+            if (m.pos == n && !allow_exact && (!allow_exact_logits || !m.logits)) continue;
+            if (in_negative_image_span(s.seq, m.pos)) continue;
+            at = m.pos;
+        }
+        return at;
     }
     // The last checkpoint of s a prompt of n tokens can be taken up from, when they start with `same` tokens alike.
     static int64_t marked(const Slot& s, int64_t same, int64_t n, bool allow_exact = false,
@@ -4979,7 +5980,7 @@ private:
                 cur_ = idx;
                 bind_seq(phys);
             } else if (!cur().seq.empty()) {
-                if (park(slots_.size(), nullptr, true)) {
+                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                     const size_t old = cur_;
                     detach_gpu_from_slot(old);
                     cur_ = take(old);
@@ -4994,7 +5995,7 @@ private:
                 e_.reset();
                 return 0;
             }
-            e_.load_state(state_at(p, at), at);
+            timed_load_state(state_at(p, at), at);
             Slot c;
             c.seq.assign(p.seq.begin(), p.seq.begin() + (std::ptrdiff_t) at);
             c.prompt = at;
@@ -5021,7 +6022,7 @@ private:
                 cur_ = idx;
                 bind_seq(phys);
             } else if (!cur().seq.empty()) {
-                if (park(slots_.size(), nullptr, true)) {
+                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                     const size_t old = cur_;
                     detach_gpu_from_slot(old);
                     cur_ = take(old);
@@ -5064,7 +6065,7 @@ private:
                 }
             }
             if (!cur().seq.empty()) {
-                if (park(slots_.size(), nullptr, true)) {
+                if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/have == 0)) {
                     const size_t old = cur_;
                     detach_gpu_from_slot(old);
                     cur_ = take(old);
@@ -5105,6 +6106,7 @@ private:
             have = 0;
         }
         bool inherit_rows = true;
+        bool has_slices = false;
         for (const Rows& r : p.rows) {
             if (r.first >= at) break;
             const int64_t want = std::min(r.keep, at - r.first);
@@ -5114,13 +6116,22 @@ private:
                 if (stateless_kv() && want < r.count) {
                     inherit_rows = false;
                 } else {
-                    c.rows.push_back({r.blob, r.first, r.count, want});
+                    c.rows.push_back({r.blob, r.first, r.count, want, r.flat_pinned});
                 }
             }
             const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, at);
-            if (a < b) e_.load_rows(r.blob->data(), r.first, r.count, a, b - a);
+            if (a < b) has_slices = true;
         }
-        e_.load_state(state_ptr_for_load(p, at), at);
+        if (has_slices) {
+            LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
+            for (const Rows& r : p.rows) {
+                if (r.first >= at) break;
+                const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, at);
+                if (a < b) load_row_slice(r, a, b - a);
+            }
+            load_batch.finish(false);
+        }
+        timed_load_state(state_ptr_for_load(p, at), at);
         while (c.marks.size() > (size_t) std::max(o_.checkpoints, 0)) c.marks.erase(c.marks.begin());
         ensure_stateless_mark(c, at);
         c.stamp = clock_;
@@ -5212,16 +6223,37 @@ private:
         return b;
     }
 
+    // True when the last two checkpoints form a tight tail pair (e.g. `turn_at` right before `prompt_end`,
+    // separated by <= 64 tokens and much closer to each other than to `pos[size - 3]`), and enough checkpoints
+    // remain (`pos.size() >= 5`, i.e. `checkpoints >= 4`) to spare `pos[size - 3]` as the previous turn's
+    // recovery mark without starving earlier history or misfiring on uniform small `every` intervals.
+    static bool has_tight_tail_pair(const std::vector<int64_t>& pos) noexcept {
+        const size_t n = pos.size();
+        if (n < 5) return false;
+        const int64_t tail_gap = pos[n - 1] - pos[n - 2];
+        const int64_t prev_gap = pos[n - 2] - pos[n - 3];
+        return tail_gap > 0 && tail_gap <= 64 && prev_gap >= tail_gap * 4;
+    }
+
     // Of more checkpoints than are kept, the one that goes: the one whose neighbours are closest together.  The
-    // last two stay, the end of this prompt and of the one before being where a client most often comes back to.
-    // An active `protect` position (prefix_at) is spared whenever another droppable intermediate checkpoint exists.
+    // last two stay, the end of this prompt and of the one before being where a client most often comes back to;
+    // when the last two form a tight tail pair (`turn_at` right before `prompt_end`), the third from the end is
+    // also spared as the previous turn's recovery mark whenever enough earlier checkpoints remain (`size >= 5`).
+    // Active `protect` / `protect2` positions are spared whenever another droppable checkpoint exists.
     static size_t drop_of(const std::vector<int64_t>& pos, int64_t protect = -1, int64_t protect2 = -1) {
+        const size_t tail_keep = has_tight_tail_pair(pos) ? 3 : 2;
         size_t drop = 0;
         int64_t gap = INT64_MAX;
-        for (size_t k = 0; k + 2 < pos.size(); ++k) {
+        for (size_t k = 0; k + tail_keep < pos.size(); ++k) {
             if ((protect > 0 && pos[k] == protect) || (protect2 > 0 && pos[k] == protect2)) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
+        }
+        if (gap == INT64_MAX && tail_keep == 3) {
+            const size_t third = pos.size() - 3;
+            const int64_t p3 = pos[third];
+            const bool p3_protected = (protect > 0 && p3 == protect) || (protect2 > 0 && p3 == protect2);
+            if (!p3_protected) return third;
         }
         if (gap == INT64_MAX && pos.size() >= 3) {
             const int64_t penult = pos[pos.size() - 2];
@@ -5245,13 +6277,20 @@ private:
                 if (q > 0 && p == q) return true;
             return false;
         };
+        const size_t tail_keep = has_tight_tail_pair(pos) ? 3 : 2;
         size_t drop = 0;
         int64_t gap = INT64_MAX;
         // Pass 1: drop unprotected intermediate checkpoint (neither Tier 1 nor Tier 2)
-        for (size_t k = 0; k + 2 < pos.size(); ++k) {
+        for (size_t k = 0; k + tail_keep < pos.size(); ++k) {
             if (in_vec(tier1, pos[k]) || in_vec(tier2, pos[k])) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
+        }
+        // Pass 1a: spare protected Tier-1/Tier-2 checkpoints over an unprotected 3rd-from-end mark
+        if (gap == INT64_MAX && tail_keep == 3) {
+            const size_t third = pos.size() - 3;
+            const int64_t p3 = pos[third];
+            if (!in_vec(tier1, p3) && !in_vec(tier2, p3)) return third;
         }
         // Pass 1b: spare protected Tier-1/Tier-2 checkpoints over an unprotected penultimate mark (e.g. `--prompt-cache 2`)
         if (gap == INT64_MAX && pos.size() >= 3) {
@@ -5260,11 +6299,14 @@ private:
         }
         // Pass 2: if all intermediates are protected, drop a Tier-2 (extra_marks_) checkpoint before Tier 1
         if (gap == INT64_MAX) {
-            for (size_t k = 0; k + 2 < pos.size(); ++k) {
+            for (size_t k = 0; k + tail_keep < pos.size(); ++k) {
                 if (in_vec(tier1, pos[k])) continue;
                 const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
                 if (g < gap) gap = g, drop = k;
             }
+        }
+        if (gap == INT64_MAX && tail_keep == 3 && !in_vec(tier1, pos[pos.size() - 3])) {
+            return pos.size() - 3;
         }
         if (gap == INT64_MAX && pos.size() >= 3 && !in_vec(tier1, pos[pos.size() - 2])) {
             return pos.size() - 2;
@@ -5280,18 +6322,24 @@ private:
     }
 
     size_t drop_for_current(const std::vector<int64_t>& pos) const {
-        if (!o_.radix_prefix) return drop_of(pos, prefix_, o_.park_checkpoints > 0 ? turn_ : -1);
+        const bool protect_turn =
+            turn_ > 0 && (o_.park_checkpoints > 0 || (pos.size() >= 5 && turn_ != pos[pos.size() - 2]));
+        if (!o_.radix_prefix && split_mark_ <= 0)
+            return drop_of(pos, prefix_, protect_turn ? turn_ : -1);
         std::vector<int64_t> tier1;
-        tier1.reserve(6);
+        tier1.reserve(7);
         if (prefix_ > 0) tier1.push_back(prefix_);
-        if (o_.park_checkpoints > 0 && turn_ > 0) tier1.push_back(turn_);
-        if (fork_ > 0) tier1.push_back(fork_);
-        if (reused_branch_ > 0) tier1.push_back(reused_branch_);
-        if (radix_tail_mark_active()) {
-            if (tail_mark_ > 0) tier1.push_back(tail_mark_);
-            if (tail_every_ > 0) tier1.push_back(tail_every_);
+        if (protect_turn) tier1.push_back(turn_);
+        if (split_mark_ > 0) tier1.push_back(split_mark_);
+        if (o_.radix_prefix) {
+            if (fork_ > 0) tier1.push_back(fork_);
+            if (reused_branch_ > 0) tier1.push_back(reused_branch_);
+            if (radix_tail_mark_active()) {
+                if (tail_mark_ > 0) tier1.push_back(tail_mark_);
+                if (tail_every_ > 0) tier1.push_back(tail_every_);
+            }
         }
-        return drop_of(pos, tier1, extra_marks_);
+        return drop_of(pos, tier1, o_.radix_prefix ? extra_marks_ : std::vector<int64_t>{});
     }
 
     static void cut(Slot& s, int64_t at) {
@@ -5314,6 +6362,13 @@ private:
         if (s.kv_cow_id != 0 && at < s.kv_cow_len) s.kv_cow_len = at;
         const size_t full_blocks = at > 0 ? (size_t) (at / 4096) : 0;
         if (s.disk_blocks.size() > full_blocks) s.disk_blocks.resize(full_blocks);
+        s.disk_states.erase(
+            std::remove_if(s.disk_states.begin(), s.disk_states.end(),
+                           [at](const DiskStateRef& ds) { return ds.pos > at; }),
+            s.disk_states.end());
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (s.disk_root_ref && s.disk_root_ref->pos > at) s.disk_root_ref.reset();
+#endif
     }
 
     bool is_shared_prefix_blob(const Blob* b) const {
@@ -5592,7 +6647,7 @@ private:
         int64_t covered = 0;
         uint64_t total_row_count = 0;
         for (const Rows& r : s.rows) {
-            if (!r.blob || r.first != covered || r.keep <= 0 || r.count < r.keep) return false;
+            if (!r.blob || r.flat_pinned || r.first != covered || r.keep <= 0 || r.count < r.keep) return false;
             if (r.blob->bytes() < (size_t) r.count * row) return false;
             covered += r.keep;
             total_row_count += (uint64_t) r.count;
@@ -5660,16 +6715,27 @@ private:
 
         std::vector<ConvRowSegDesc> segs;
         uint64_t total_row_count = 0;
+        const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
         if (row > 0) {
             int64_t covered = 0;
             for (const Rows& r : s.rows) {
                 if (!r.blob || r.first != covered || r.keep <= 0 || r.count < r.keep) return false;
-                segs.push_back({r.first, r.count, r.keep});
+                if (r.flat_pinned) {
+                    if constexpr (requires(const E& e) { e.pos(); }) {
+                        if (e_.pos() < r.first + r.keep) return false;
+                    }
+                    for (int64_t f = r.first; f < r.first + r.keep; f += per) {
+                        const int64_t m = std::min(per, r.first + r.keep - f);
+                        segs.push_back({f, m, m});
+                        total_row_count += (uint64_t) m;
+                    }
+                } else {
+                    segs.push_back({r.first, r.count, r.keep});
+                    total_row_count += (uint64_t) r.count;
+                }
                 covered += r.keep;
-                total_row_count += (uint64_t) r.count;
             }
             if (covered != from) return false;
-            const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
             for (int64_t f = from; f < end; f += per) {
                 const int64_t m = std::min(per, end - f);
                 segs.push_back({f, m, m});
@@ -5699,20 +6765,28 @@ private:
             for (const ConvRowSegDesc& d : segs)
                 if (!put(&d, sizeof(d))) return false;
             if (row > 0) {
-                for (const Rows& r : s.rows) {
-                    const uint8_t* ptr = r.blob->data();
-                    if (!ptr || !put(ptr, (size_t) r.count * row)) return false;
-                }
-                if (from < end) {
-                    const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
-                    const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t) per * row]);
-                    if (!buf) return false;
-                    for (int64_t f = from; f < end; f += per) {
-                        const int64_t m = std::min(per, end - f);
+                std::unique_ptr<uint8_t[]> buf;
+                const auto stream_live = [&](int64_t a, int64_t b) -> bool {
+                    if (!buf) {
+                        buf.reset(new (std::nothrow) uint8_t[(size_t) per * row]);
+                        if (!buf) return false;
+                    }
+                    for (int64_t f = a; f < b; f += per) {
+                        const int64_t m = std::min(per, b - f);
                         e_.save_rows(f, m, buf.get());
                         if (!put(buf.get(), (size_t) m * row)) return false;
                     }
+                    return true;
+                };
+                for (const Rows& r : s.rows) {
+                    if (r.flat_pinned) {
+                        if (!stream_live(r.first, r.first + r.keep)) return false;
+                    } else {
+                        const uint8_t* ptr = r.blob->data();
+                        if (!ptr || !put(ptr, (size_t) r.count * row)) return false;
+                    }
                 }
+                if (from < end && !stream_live(from, end)) return false;
             }
             return true;
         };
@@ -5778,16 +6852,27 @@ private:
 
         std::vector<ConvRowSegDesc> segs;
         uint64_t total_row_count = 0;
+        const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
         if (row > 0) {
             int64_t covered = 0;
             for (const Rows& r : s.rows) {
                 if (!r.blob || r.first != covered || r.keep <= 0 || r.count < r.keep) return false;
-                segs.push_back({r.first, r.count, r.keep});
+                if (r.flat_pinned) {
+                    if constexpr (requires(const E& e) { e.pos(); }) {
+                        if (e_.pos() < r.first + r.keep) return false;
+                    }
+                    for (int64_t f = r.first; f < r.first + r.keep; f += per) {
+                        const int64_t m = std::min(per, r.first + r.keep - f);
+                        segs.push_back({f, m, m});
+                        total_row_count += (uint64_t) m;
+                    }
+                } else {
+                    segs.push_back({r.first, r.count, r.keep});
+                    total_row_count += (uint64_t) r.count;
+                }
                 covered += r.keep;
-                total_row_count += (uint64_t) r.count;
             }
             if (covered != from) return false;
-            const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
             for (int64_t f = from; f < n; f += per) {
                 const int64_t m = std::min(per, n - f);
                 segs.push_back({f, m, m});
@@ -5819,20 +6904,28 @@ private:
             for (const ConvRowSegDesc& d : segs)
                 if (!put(&d, sizeof(d))) return false;
             if (row > 0) {
-                for (const Rows& r : s.rows) {
-                    const uint8_t* ptr = r.blob->data();
-                    if (!ptr || !put(ptr, (size_t) r.count * row)) return false;
-                }
-                if (from < n) {
-                    const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
-                    const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t) per * row]);
-                    if (!buf) return false;
-                    for (int64_t f = from; f < n; f += per) {
-                        const int64_t m = std::min(per, n - f);
+                std::unique_ptr<uint8_t[]> buf;
+                const auto stream_live = [&](int64_t a, int64_t b) -> bool {
+                    if (!buf) {
+                        buf.reset(new (std::nothrow) uint8_t[(size_t) per * row]);
+                        if (!buf) return false;
+                    }
+                    for (int64_t f = a; f < b; f += per) {
+                        const int64_t m = std::min(per, b - f);
                         e_.save_rows(f, m, buf.get());
                         if (!put(buf.get(), (size_t) m * row)) return false;
                     }
+                    return true;
+                };
+                for (const Rows& r : s.rows) {
+                    if (r.flat_pinned) {
+                        if (!stream_live(r.first, r.first + r.keep)) return false;
+                    } else {
+                        const uint8_t* ptr = r.blob->data();
+                        if (!ptr || !put(ptr, (size_t) r.count * row)) return false;
+                    }
                 }
+                if (from < n && !stream_live(from, n)) return false;
             }
             return true;
         };
@@ -5889,7 +6982,7 @@ private:
                     cur_ = s_idx;
                     bind_seq(phys);
                 } else if (!cur().seq.empty()) {
-                    if (park(slots_.size(), nullptr, true)) {
+                    if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                         const size_t old = cur_;
                         detach_gpu_from_slot(old);
                         cur_ = take(old);
@@ -5905,12 +6998,16 @@ private:
             clear_slot_keep_gpu(cur_);
             e_.reset();
             try {
-                for (const ConvRowSegView& rs : segs) {
-                    if (rs.first >= need) break;
-                    const int64_t take_n = std::min(rs.keep, need - rs.first);
-                    if (take_n > 0) e_.load_rows(rs.data, rs.first, rs.count, rs.first, take_n);
+                {
+                    LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
+                    for (const ConvRowSegView& rs : segs) {
+                        if (rs.first >= need) break;
+                        const int64_t take_n = std::min(rs.keep, need - rs.first);
+                        if (take_n > 0) e_.load_rows(rs.data, rs.first, rs.count, rs.first, take_n);
+                    }
+                    load_batch.finish(false);
                 }
-                e_.load_state(state_at(in, need), need);
+                timed_load_state(state_at(in, need), need);
             } catch (...) {
                 clear_slot_keep_gpu(cur_);
                 e_.reset();
@@ -6040,6 +7137,7 @@ private:
             if (pl > best && pl <= end && prefix_matches(p.slot, s, pl)) best = pl;
         }
         for (const PinnedEntry& p : auto_prefixes_) {
+            if (p.stable_decision) continue;
             const int64_t pl = len(p.slot);
             if (pl > best && pl <= end && prefix_matches(p.slot, s, pl)) best = pl;
         }
@@ -6056,7 +7154,7 @@ private:
                 return true;
         }
         for (const PinnedEntry& p : auto_prefixes_) {
-            if (p.disk_lazy) continue;
+            if (p.stable_decision || p.disk_lazy) continue;
             if (p.cow_id != 0) {
                 if (!cow_has(p.cow_id)) continue;
             } else if (saved(p.slot) < at) {
@@ -6080,7 +7178,7 @@ private:
             if (r > best && saved(p.slot) >= r) best = r;
         }
         for (const PinnedEntry& p : auto_prefixes_) {
-            if (p.disk_lazy) continue;
+            if (p.stable_decision || p.disk_lazy) continue;
             if (p.cow_id != 0 && !cow_has(p.cow_id)) continue;
             const int64_t shared = std::min(common(p.slot.seq, target.seq), limit);
             if (shared <= best) continue;
@@ -6459,7 +7557,7 @@ private:
 
         for (size_t k = base_rows.size(); k > 0; --k) {
             const Rows& r = base_rows[k - 1];
-            if (blob_shared_with_kept(r.blob.get(), keep, will_drop)) break;
+            if (r.flat_pinned || blob_shared_with_kept(r.blob.get(), keep, will_drop)) break;
             if (r.keep < r.count) {
                 dead_rows += (r.count - r.keep);
                 dead_idx = k - 1;
@@ -6724,12 +7822,35 @@ private:
     // read after that cannot be come back to and is dropped.  False: it cannot be kept in RAM (it may still have
     // overflowed asynchronously to the disk tier when enabled).
     bool park(size_t keep, std::vector<Checkpoint>* pre_trim_marks = nullptr, bool allow_disk_fallback = false,
-              int64_t min_keep = 0) {
+              int64_t min_keep = 0, bool allow_detach_kv_cold = false) {
         drain_pending_kv_cow_releases_locked();
         Slot& s = cur();
         if (s.ephemeral || cur_exact_pinned_locked()) return false;
+        struct ParkTimerGuard {
+            Conversations& self;
+            bool active;
+            Clock::time_point t0;
+            explicit ParkTimerGuard(Conversations& c) noexcept
+                : self(c), active(c.in_resume_ && c.park_timer_depth_ == 0),
+                  t0(active ? Clock::now() : Clock::time_point{}) {
+                ++self.park_timer_depth_;
+            }
+            ~ParkTimerGuard() noexcept {
+                --self.park_timer_depth_;
+                if (active) {
+                    self.last_trace_.park_ms +=
+                        std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                }
+            }
+            ParkTimerGuard(const ParkTimerGuard&) = delete;
+            ParkTimerGuard& operator=(const ParkTimerGuard&) = delete;
+        } park_timer{*this};
 #if STRATA_POLY_HAVE_DISK_STORE
-        if (disk_ && disk_->enabled()) return park_with_disk(keep, pre_trim_marks, allow_disk_fallback, min_keep);
+        if (disk_ && disk_->enabled()) {
+            return park_with_disk(keep, pre_trim_marks, allow_disk_fallback, min_keep, allow_detach_kv_cold);
+        }
+#else
+        (void) allow_detach_kv_cold;
 #endif
         const bool full_live = allow_disk_fallback;
         if (ephemeral_guard_) allow_disk_fallback = false;
@@ -6814,12 +7935,6 @@ private:
                     for (Rows& r : added) e_.save_rows(r.first, r.count, r.blob->data());
                     for (Rows& r : added) s.rows.push_back(std::move(r));
                 } else {
-                    const BlobPtr b = blob(bytes);
-                    if (!b) {
-                        evict_guard.restore();
-                        rows_guard.restore();
-                        return false;
-                    }
                     if constexpr (detail::HasPrepareSaveRows<E>::value) {
                         if (!e_.prepare_save_rows(end)) {
                             prep_failed = true;
@@ -6828,8 +7943,38 @@ private:
                             return false;
                         }
                     }
-                    e_.save_rows(from, end - from, b->data());
-                    s.rows.push_back({b, from, end - from, end - from});
+                    bool saved_flat = false;
+                    if constexpr (detail::HasPinnedParkApi<E>::value) {
+                        if (!ephemeral_guard_) {
+                            const size_t fb = e_.pinned_park_flat_bytes(from, end - from);
+                            if (fb > 0) {
+                                auto alloc = e_.alloc_pinned_park_buffer(fb);
+                                if (alloc.ptr && alloc.deleter) {
+                                    BlobPtr fb_blob;
+                                    try {
+                                        fb_blob = std::make_shared<Spill>(alloc.ptr, alloc.bytes, alloc.deleter);
+                                    } catch (...) {
+                                        alloc.deleter(alloc.ptr, alloc.bytes);
+                                        fb_blob.reset();
+                                    }
+                                    if (fb_blob && e_.save_rows_flat_pinned(from, end - from, fb_blob->data())) {
+                                        s.rows.push_back({std::move(fb_blob), from, end - from, end - from, true});
+                                        saved_flat = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!saved_flat) {
+                        const BlobPtr b = blob(bytes);
+                        if (!b) {
+                            evict_guard.restore();
+                            rows_guard.restore();
+                            return false;
+                        }
+                        e_.save_rows(from, end - from, b->data());
+                        s.rows.push_back({b, from, end - from, end - from, false});
+                    }
                 }
             }
             if (!fit(0, keep, staged)) {
@@ -6913,6 +8058,232 @@ private:
             covered += std::min(r.keep, end - covered);
         }
         return covered >= end;
+    }
+
+    // True when `ids` continues `target` linearly (at/past `target.prompt` or a confirmed `same_turn_tail` header
+    // match) so in-place `cut()` is safe without branching/parking the overwritten tail.
+    bool is_linear_continue_locked(const Slot& target, const std::vector<int32_t>& ids, int64_t same, int64_t at,
+                                   bool full_live) const {
+        constexpr int64_t kLinearTurnTailMax = 128;
+        const int64_t n = (int64_t) ids.size();
+        const int64_t turn_pos = target.last_turn;
+        const bool at_turn_tail =
+            (at == turn_pos) || (stateless_kv() && at > turn_pos && at <= target.prompt);
+        const bool turn_tail_geom = turn_pos > 0 && at_turn_tail && same >= turn_pos && target.prompt >= turn_pos &&
+                                    target.prompt - turn_pos <= kLinearTurnTailMax;
+        const bool base_turn_tail = o_.radix_prefix && turn_tail_geom;
+        const bool multi_turn_tail = multi_gpu_enabled() && full_live && !ephemeral_guard_ && turn_tail_geom;
+        const bool hdr_match =
+            (base_turn_tail || multi_turn_tail) &&
+            turn_header_matches(target, ids, turn_pos, std::min(len(target), target.prompt), n);
+        // With `o_.radix_prefix`, preserve PR #788's `same_turn_tail` (preventing false `reused_branch_` churn on
+        // linear turns) while rejecting shared-opener role conflicts (e.g. `<|im_start|> assistant` vs `<|im_start|>
+        // user` where `same == turn_pos + 1` and `!hdr_match`). In default single-seq mode (`!o_.radix_prefix &&
+        // !multi_gpu_enabled()`), keep `branch()` before prefill so cancelled prefills (`eager-evict-4g`) and
+        // divergent siblings keep their fallback intact, while `park()` eagerly drops obsolete same-session snapshots
+        // once committed. Under multi-resident GPU mode, a confirmed `hdr_match` rolls back in-place on the live GPU
+        // sequence while divergent siblings (`!hdr_match`) still branch.
+        const bool shared_opener_role_conflict =
+            base_turn_tail && same == turn_pos + 1 && turn_pos + 1 < len(target) && turn_pos + 1 < n && !hdr_match;
+        const bool same_turn_tail =
+            (base_turn_tail && !shared_opener_role_conflict) || (multi_turn_tail && hdr_match);
+        return (ephemeral_guard_ && !target.ephemeral) ? false : (same >= target.prompt || same_turn_tail);
+    }
+
+    static bool has_image_tokens(const Slot& s) noexcept {
+        for (int32_t t : s.seq)
+            if (t < 0) return true;
+        return false;
+    }
+
+    bool has_other_unlocked_seq_locked(int chosen) const noexcept {
+        for (int s = 0; s < max_gpu_seqs_; ++s) {
+            if (s == chosen) continue;
+            const size_t owner = seq_owner_[(size_t) s];
+            if (owner == slots_.size() || !slots_[owner].batch_locked) return true;
+        }
+        return false;
+    }
+
+    bool vacate_cur_if_needed_locked(int phys) {
+        if (slots_[cur_].gpu_seq != phys) return true;
+        const auto finish_vacate = [&](size_t next_cur, int next_seq) {
+            cur_ = next_cur;
+            active_seq_ = next_seq;
+            cur_fresh_ = false;
+            due_.clear();
+            turn_ = -1;
+            prefix_ = -1;
+            reset_radix_request();
+            return true;
+        };
+        for (int s = 0; s < max_gpu_seqs_; ++s) {
+            if (s == phys) continue;
+            const size_t owner = seq_owner_[(size_t) s];
+            if (owner < slots_.size() && !slots_[owner].batch_locked && slots_[owner].seq.empty()) {
+                return finish_vacate(owner, s);
+            }
+        }
+        for (int s = 0; s < max_gpu_seqs_; ++s) {
+            if (s == phys) continue;
+            if (seq_owner_[(size_t) s] == slots_.size()) {
+                const size_t idx = take(cur_);
+                clear_slot(slots_[idx]);
+                attach_gpu_to_slot(idx, s);
+                return finish_vacate(idx, s);
+            }
+        }
+        size_t best = slots_.size();
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].gpu_seq >= 0 && slots_[i].gpu_seq != phys && !slots_[i].batch_locked) {
+                if (best == slots_.size() || slots_[i].stamp > slots_[best].stamp) best = i;
+            }
+        }
+        if (best == slots_.size()) return false;
+        return finish_vacate(best, slots_[best].gpu_seq);
+    }
+
+    std::pair<size_t, int64_t> find_warm_resident_for_bco_locked(const std::vector<int32_t>& ids,
+                                                                 const std::vector<int>& exclude_seqs) const {
+        if (!multi_gpu_enabled() || ids.size() < 2) return {slots_.size(), 0};
+        for (int32_t t : ids)
+            if (t < 0) return {slots_.size(), 0};
+        const auto is_excluded = [&](int s) {
+            return std::find(exclude_seqs.begin(), exclude_seqs.end(), s) != exclude_seqs.end();
+        };
+        const int64_t n = (int64_t) ids.size();
+        const size_t sb = e_.state_bytes();
+        size_t best_idx = slots_.size();
+        int64_t best_r = 0;
+        bool best_exact_tip = false;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (i == loading_slot_) continue;
+            const Slot& s = slots_[i];
+            if (s.gpu_seq < 0 || s.batch_locked || s.seq.empty()) continue;
+            if (is_excluded(s.gpu_seq)) continue;
+            if (has_image_tokens(s)) continue;
+            if (!has_other_unlocked_seq_locked(s.gpu_seq)) continue;
+            const int64_t c = common(s.seq, ids);
+            const int64_t r = reach(i, c, n, /*allow_exact=*/false, /*allow_live_trim=*/false);
+            if (r <= 0 || r > n - 1 || r > len(s)) continue;
+            if (s.kv_cow_id != 0 && r < s.kv_cow_len) continue;
+            const bool exact_tip = (r == len(s));
+            if (!exact_tip && sb > 0) {
+                bool rewindable = false;
+                for (const Checkpoint& m : s.marks) {
+                    if (m.pos == r && m.state && m.state->bytes() == sb) {
+                        rewindable = true;
+                        break;
+                    }
+                }
+                if (!rewindable) continue;
+            }
+            const bool better = (best_idx == slots_.size()) || (r > best_r) ||
+                                (r == best_r && exact_tip && !best_exact_tip) ||
+                                (r == best_r && exact_tip == best_exact_tip && s.stamp > slots_[best_idx].stamp);
+            if (better) {
+                best_idx = i;
+                best_r = r;
+                best_exact_tip = exact_tip;
+            }
+        }
+        return {best_idx, best_r};
+    }
+
+    enum class BcoPrefixSource : int {
+        none = -1,
+        ram_slot = 0,
+        auto_prefix = 1,
+        pinned = 2,
+    };
+    struct BcoPrefixCandidate {
+        BcoPrefixSource source = BcoPrefixSource::none;
+        size_t index = 0;
+        int64_t reused = 0;
+        bool p_cow = false;
+        int64_t cow_cover = 0;
+        uint64_t stamp = 0;
+    };
+    BcoPrefixCandidate find_prefix_for_bco_locked(const std::vector<int32_t>& ids) const {
+        if (ids.size() < 2) return {};
+        for (int32_t t : ids)
+            if (t < 0) return {};
+        const int64_t n = (int64_t) ids.size();
+        const size_t sb = e_.state_bytes();
+        const size_t rb = e_.row_bytes();
+        const auto has_valid_state = [&](const Slot& src, int64_t r) -> bool {
+            if (sb == 0) return state_ptr_for_load(src, r) != nullptr;
+            for (const Checkpoint& m : src.marks) {
+                if (m.pos == r && m.state && m.state->bytes() == sb) return true;
+            }
+            return false;
+        };
+
+        BcoPrefixCandidate best;
+        const auto consider = [&](BcoPrefixSource source, size_t idx, const Slot& src, int64_t r, uint64_t stamp) {
+            if (r <= 0 || r > n - 1 || r > len(src)) return;
+            if (!has_valid_state(src, r)) return;
+            const bool p_cow = (src.kv_cow_id != 0 && src.kv_cow_len > 0 && cow2_has(src.kv_cow_id));
+            if (src.kv_cow_id != 0 && !p_cow) return;
+            const int64_t cow_cover = p_cow ? std::min(src.kv_cow_len, r) : 0;
+            int64_t cov = cow_cover;
+            for (const Rows& rw : src.rows) {
+                if (cov >= r) break;
+                if (rw.blob && rw.keep > 0 && rw.first <= cov && rw.first + rw.keep > cov) {
+                    cov = std::min(r, rw.first + rw.keep);
+                }
+            }
+            if (cov < r && (p_cow || rb > 0)) return;
+
+            bool better = (best.source == BcoPrefixSource::none);
+            if (!better) {
+                if (r != best.reused) {
+                    better = (r > best.reused);
+                } else if (p_cow != best.p_cow) {
+                    better = p_cow;
+                } else if (cow_cover != best.cow_cover) {
+                    better = (cow_cover > best.cow_cover);
+                } else if (source != best.source) {
+                    better = ((int) source > (int) best.source);
+                } else {
+                    better = (stamp > best.stamp);
+                }
+            }
+            if (better) {
+                best.source = source;
+                best.index = idx;
+                best.reused = r;
+                best.p_cow = p_cow;
+                best.cow_cover = cow_cover;
+                best.stamp = stamp;
+            }
+        };
+
+        for (size_t i = 0; i < pinned_.size(); ++i) {
+            const PinnedEntry& p = pinned_[i];
+            if (p.disk_lazy || p.slot.seq.empty() || has_image_tokens(p.slot)) continue;
+            const int64_t c = common(p.slot.seq, ids);
+            const int64_t r = pinned_reach(p.slot, c, n, /*allow_exact=*/false, /*allow_exact_logits=*/false);
+            consider(BcoPrefixSource::pinned, i, p.slot, r, p.stamp);
+        }
+        for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
+            const PinnedEntry& p = auto_prefixes_[i];
+            if (p.disk_lazy || p.stable_decision || p.cow_id != 0 || p.slot.seq.empty() || has_image_tokens(p.slot))
+                continue;
+            const int64_t c = common(p.slot.seq, ids);
+            const int64_t r = pinned_reach(p.slot, c, n, /*allow_exact=*/false, /*allow_exact_logits=*/false);
+            consider(BcoPrefixSource::auto_prefix, i, p.slot, r, p.stamp);
+        }
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (i == loading_slot_) continue;
+            const Slot& s = slots_[i];
+            if (s.gpu_seq >= 0 || s.batch_locked || s.seq.empty() || has_image_tokens(s)) continue;
+            const int64_t c = common(s.seq, ids);
+            const int64_t r =
+                reach(i, c, n, /*allow_exact=*/false, /*allow_live_trim=*/false, /*allow_exact_logits=*/false);
+            consider(BcoPrefixSource::ram_slot, i, s, r, s.stamp);
+        }
+        return best;
     }
 
     void bind_seq(int s) {
@@ -7118,6 +8489,129 @@ private:
         return {victim, phys};
     }
 
+    enum class LockedForkResult {
+        ok,
+        retry,
+        ephemeral_refused,
+    };
+
+    // Non-destructive read-only fork from an active `batch_locked` GPU-resident slot at checkpoint `at`
+    // onto a fresh physical GPU sequence via `copy_seq` + `load_state`. Leaves `slots_[best]` and `src_seq` untouched.
+    LockedForkResult fork_batch_locked_gpu(size_t best, int64_t at) {
+        if constexpr (!detail::HasCopySeqApi<E>::value) {
+            (void) best;
+            (void) at;
+            return LockedForkResult::retry;
+        } else {
+            const Clock::time_point t0 = Clock::now();
+            drain_pending_kv_cow_releases_locked();
+            if (!o_.radix_prefix || !multi_gpu_enabled() || best >= slots_.size()) return LockedForkResult::retry;
+            const Slot& src = slots_[best];
+            if (!src.batch_locked || src.bco_pending || src.gpu_seq < 0 || at <= 0 || at > len(src) ||
+                in_negative_image_span(src.seq, at))
+                return LockedForkResult::retry;
+
+            const int src_seq = src.gpu_seq;
+            const size_t sb = e_.state_bytes();
+            BlobPtr state_keep;
+            if (sb > 0) {
+                for (const Checkpoint& m : src.marks) {
+                    if (m.pos == at && m.state && m.state->bytes() == sb) {
+                        state_keep = m.state;
+                        break;
+                    }
+                }
+                if (!state_keep) return LockedForkResult::retry;
+            }
+            std::vector<int32_t> fork_seq(src.seq.begin(), src.seq.begin() + (std::ptrdiff_t) at);
+            const int64_t fork_prompt = std::min(src.prompt, at);
+            std::vector<Checkpoint> fork_marks;
+            fork_marks.reserve(src.marks.size());
+            for (const Checkpoint& m : src.marks)
+                if (m.pos <= at) fork_marks.push_back(m);
+            const int64_t fork_last_prefix = (src.last_prefix > 0 && src.last_prefix <= at) ? src.last_prefix : -1;
+            const int64_t fork_last_fork = (src.last_fork > 0 && src.last_fork <= at) ? src.last_fork : -1;
+
+            const auto [dst_idx, dst_seq] = acquire_gpu_slot_for_new_conv(best);
+            if (dst_seq < 0 || dst_seq == src_seq) {
+                return ephemeral_refused_ ? LockedForkResult::ephemeral_refused : LockedForkResult::retry;
+            }
+
+            cur_ = dst_idx;
+            bind_seq(dst_seq);
+
+            struct ForkRollbackGuard {
+                Conversations& self;
+                size_t dst_idx;
+                int dst_seq;
+                bool armed = true;
+                ~ForkRollbackGuard() noexcept {
+                    if (!armed) return;
+                    self.clear_slot_keep_gpu(dst_idx);
+                    try {
+                        self.bind_seq(dst_seq);
+                        self.e_.reset();
+                    } catch (...) {}
+                }
+            } rollback_guard{*this, dst_idx, dst_seq};
+
+            ScopedValueGuard slot_load_guard(loading_slot_, dst_idx);
+            try {
+                if constexpr (detail::HasCopySeqPrefixApi<E>::value) {
+                    e_.copy_seq(src_seq, dst_seq, at);
+                } else {
+                    e_.copy_seq(src_seq, dst_seq);
+                }
+                bind_seq(dst_seq);
+                if constexpr (requires(const E& e) { e.pos(); }) {
+                    if (e_.pos() < at) return LockedForkResult::retry;
+                }
+                static constexpr uint8_t kEmptyState = 0;
+                timed_load_state(state_keep ? state_keep->data() : &kEmptyState, at);
+                if constexpr (requires(const E& e) { e.pos(); }) {
+                    if (e_.pos() != at) return LockedForkResult::retry;
+                }
+            } catch (const std::exception& ex) {
+                if (o_.recoverable_load_error && o_.recoverable_load_error(ex)) {
+                    return LockedForkResult::retry;
+                }
+                throw;
+            }
+
+            Slot c;
+            KvCowSlotGuard c_cow_guard{*this, c};
+            c.seq = std::move(fork_seq);
+            c.prompt = fork_prompt;
+            c.lineage_id = ++next_lineage_;
+            c.marks = std::move(fork_marks);
+            while (c.marks.size() > (size_t) std::max(o_.checkpoints, 0)) c.marks.erase(c.marks.begin());
+            if (fork_last_prefix > 0 && has_mark(c, fork_last_prefix)) c.last_prefix = fork_last_prefix;
+            if (fork_last_fork > 0 && has_mark(c, fork_last_fork)) c.last_fork = fork_last_fork;
+            if (cow2_supported()) {
+                const uint64_t bid = cow2_bound_id();
+                if (bid != 0) {
+                    const int64_t blen = detail::HasKvCowBoundLenApi<E>::value ? cow2_bound_len() : at;
+                    if (blen <= 0 || blen > at || !cow2_has(bid) || !cow2_retain(bid)) {
+                        return LockedForkResult::retry;
+                    }
+                    c.kv_cow_id = bid;
+                    c.kv_cow_len = blen;
+                }
+            }
+            ensure_stateless_mark(c, at);
+            c.stamp = clock_;
+
+            c_cow_guard.armed = false;
+            rollback_guard.armed = false;
+            assign_slot_keep_gpu(cur_, std::move(c));
+            cur_fresh_ = true;
+            reused_branch_ = at;
+            last_trace_.branch_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            say("restored", at, t0, slots_.size(), " (branched active)");
+            return LockedForkResult::ok;
+        }
+    }
+
     // Slot i takes the engine, with its rows before `need` back in the caches.  The conversation that leaves is
     // parked if it can be.  Rows that both have from the same blob are in the caches already.
     bool enter(size_t i, int64_t need) {
@@ -7157,9 +8651,21 @@ private:
                     if (in.rows[k].keep != old_rows[k].keep) break;
                 }
             }
+            bool has_slices = false;
             for (const Rows& r : in.rows) {
                 const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, need);
-                if (a < b) e_.load_rows(r.blob->data(), r.first, r.count, a, b - a);
+                if (a < b) {
+                    has_slices = true;
+                    break;
+                }
+            }
+            if (has_slices) {
+                LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
+                for (const Rows& r : in.rows) {
+                    const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, need);
+                    if (a < b) load_row_slice(r, a, b - a);
+                }
+                load_batch.finish(false);
             }
             detach_gpu_from_slot(tmp_idx);
             cur_ = i;
@@ -7178,7 +8684,7 @@ private:
             }
         }
         if (!cur().seq.empty()) {
-            if (!park(i, nullptr, true)) {
+            if (!park(i, nullptr, true, 0, /*allow_detach_kv_cold=*/have == 0)) {
                 if (ephemeral_refused_) return false;
                 clear_slot_keep_gpu(cur_);
             }
@@ -7198,9 +8704,21 @@ private:
         }
         {
             ScopedValueGuard switch_guard(cur_parked_for_switch_, true);
+            bool has_slices = false;
             for (const Rows& r : in.rows) {
                 const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, need);
-                if (a < b) e_.load_rows(r.blob->data(), r.first, r.count, a, b - a);
+                if (a < b) {
+                    has_slices = true;
+                    break;
+                }
+            }
+            if (has_slices) {
+                LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
+                for (const Rows& r : in.rows) {
+                    const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, need);
+                    if (a < b) load_row_slice(r, a, b - a);
+                }
+                load_batch.finish(false);
             }
         }
         const size_t old = cur_;
@@ -7212,9 +8730,10 @@ private:
         return true;
     }
 
-    bool branch_kv_cow(int64_t at) {
+    bool branch_kv_cow(int64_t at, bool require_full_pos = false) {
         if constexpr (!detail::HasKvCowPrefixApi<E>::value) {
             (void) at;
+            (void) require_full_pos;
             return false;
         } else {
             if (o_.park_mib < 1 || o_.park_slots < 1) return false;
@@ -7225,15 +8744,42 @@ private:
             if (s.marks.empty()) return false;
             const int64_t end = s.marks.back().pos;
             if (at <= 0 || at >= end || end < o_.park_min) return false;
-            const bool reusing = s.kv_cow_id != 0;
-            if (!reusing && !s.rows.empty()) return false;
-            if (reusing && (at != s.kv_cow_len || !cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id))
-                return false;
             const int64_t blk = cow2_idx_block();
-            if (blk <= 0 || (at % blk) != 0 || at <= cow2_min_len()) return false;
+            if (blk <= 0) return false;
+            const bool reusing = s.kv_cow_id != 0;
+            int64_t cow_len = 0;
+            int64_t existing_cov = 0;
+            if (!reusing) {
+                if (!s.rows.empty()) return false;
+                if (effective_park_vram_mib_ == 0) return false;
+                const int64_t aligned_at =
+                    o_.radix_prefix ? align_down_outside_image_span(s.seq, at, blk) : (at / blk) * blk;
+                if (aligned_at <= cow2_min_len()) return false;
+                if (effective_park_vram_mib_ > 0 && cow2_has_capture_bytes()) {
+                    const size_t vram_budget = static_cast<size_t>(effective_park_vram_mib_) << 20;
+                    const size_t est = cow2_capture_bytes(aligned_at);
+                    const size_t cur_vram = cow2_total_prefix_bytes();
+                    if (est > vram_budget || cur_vram > vram_budget - est) return false;
+                }
+                cow_len = aligned_at;
+                if (require_full_pos && at > cow_len) return false;
+                existing_cov = cow_len;
+            } else {
+                if (!cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id) return false;
+                if (at < s.kv_cow_len || (at - s.kv_cow_len) > effective_kv_cow_max_tail_) return false;
+                cow_len = s.kv_cow_len;
+                if (require_full_pos && at > cow_len) return false;
+                if (cow_len <= cow2_min_len() || (cow_len % blk) != 0) return false;
+                existing_cov = cow_len;
+                for (const Rows& r : s.rows) {
+                    if (!r.blob || r.keep <= 0 || r.first != existing_cov) return false;
+                    existing_cov += r.keep;
+                }
+                if (existing_cov > end) return false;
+            }
 
             const size_t row = e_.row_bytes();
-            const int64_t saved_tail = reusing ? std::max(rows_end(s), at) : at;
+            const int64_t saved_tail = existing_cov;
             const size_t tail_bytes = end > saved_tail ? (size_t) (end - saved_tail) * row : 0;
             const size_t fit_extra = tail_bytes + (reusing ? 0 : (size_t) end * row);
 
@@ -7266,6 +8812,7 @@ private:
             // Prepare `b` before mutating engine state so allocation failures roll back cleanly.
             const std::vector<Checkpoint>& preview_marks = marks_guard.active ? marks_guard.saved : s.marks;
             Slot b;
+            KvCowSlotGuard b_cow_guard{*this, b};
             b.seq.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
             b.prompt = std::min(s.prompt, at);
             b.lineage_id = ++next_lineage_;
@@ -7273,19 +8820,22 @@ private:
                 if (m.pos <= at) b.marks.push_back(m);
             if (s.last_prefix > 0 && s.last_prefix <= at && has_mark(b, s.last_prefix)) b.last_prefix = s.last_prefix;
             if (s.last_fork > 0 && s.last_fork <= at && has_mark(b, s.last_fork)) b.last_fork = s.last_fork;
+            const size_t max_rows = s.rows.size() + (tail_blob ? 1u : 0u);
+            s.rows.reserve(max_rows);
+            b.rows.reserve(max_rows);
             const std::vector<uint8_t> drop_mask =
                 ephemeral_guard_ ? std::vector<uint8_t>{} : compute_eager_drop_mask(slots_.size());
 
             uint64_t id = 0;
             if (!reusing) {
-                id = e_.capture_kv_cow_prefix(at, end, tail_blob ? tail_blob->data() : nullptr);
+                id = e_.capture_kv_cow_prefix(cow_len, end, tail_blob ? tail_blob->data() : nullptr);
                 if (id == 0) {
                     evict_guard.restore();
                     marks_guard.restore();
                     return false;
                 }
                 s.kv_cow_id = id;
-                s.kv_cow_len = at;
+                s.kv_cow_len = cow_len;
                 s.rows.clear();
                 // Case A: capture gave 1 cache_ref for parked `s`; retain 1 more for active `b`.
                 if (!cow2_retain(id)) {
@@ -7295,12 +8845,25 @@ private:
                     evict_guard.commit();
                     apply_eager_drop_mask(drop_mask);
                     commit_staged_evictions(staged);
+                    // capture_kv_cow_prefix() replaced the suffix VMM buffer; restore [cow_len, at) on GPU
+                    // before returning false so fallback branch(at, full_live=true) leaves [0, at) bit-exact.
+                    if (at > cow_len && row > 0 && !s.rows.empty()) {
+                        try {
+                            ScopedValueGuard slot_load_guard(loading_slot_, from);
+                            const Rows& r = s.rows.back();
+                            load_row_slice(r, cow_len, at - cow_len);
+                        } catch (...) {
+                            clear_slot_keep_gpu(from);
+                            e_.reset();
+                            throw;
+                        }
+                    }
                     return false;
                 }
             } else {
                 if (tail_blob) e_.save_rows(saved_tail, end - saved_tail, tail_blob->data());
                 // Case B: `s` already owns 1 cache_ref; capture increments cache_refs by +1 for `b`.
-                id = e_.capture_kv_cow_prefix(at, end, nullptr);
+                id = e_.capture_kv_cow_prefix(cow_len, end, nullptr);
                 if (id == 0) {
                     evict_guard.restore();
                     marks_guard.restore();
@@ -7309,17 +8872,42 @@ private:
             }
 
             b.kv_cow_id = id;
-            b.kv_cow_len = at;
+            b.kv_cow_len = cow_len;
             if (tail_blob) s.rows.push_back({std::move(tail_blob), saved_tail, end - saved_tail, end - saved_tail});
+            if (at > cow_len && row > 0) {
+                for (const Rows& r : s.rows) {
+                    if (r.first >= at) break;
+                    if (r.first + r.keep <= cow_len) continue;
+                    const int64_t want = std::min(r.keep, at - r.first);
+                    b.rows.push_back({r.blob, r.first, r.count, want, r.flat_pinned});
+                }
+            }
             cut(s, end);
             (void) marks_guard.release_saved();
             evict_guard.commit();
             apply_eager_drop_mask(drop_mask);
             commit_staged_evictions(staged);
 
+            // Populate GPU suffix [cow_len, at) BEFORE detaching `from` / switching `cur_ = to`:
+            // if load_rows() throws (e.g. KvFull), `cur_` remains `from` owning `phys`, preserving the
+            // `slots_[cur_].gpu_seq == active_seq_` invariant across callers such as `BranchScope`.
+            if (!b.rows.empty()) {
+                try {
+                    ScopedValueGuard slot_load_guard(loading_slot_, from);
+                    for (const Rows& r : b.rows) {
+                        load_row_slice(r, r.first, r.keep);
+                    }
+                } catch (...) {
+                    clear_slot_keep_gpu(from);
+                    e_.reset();
+                    throw;
+                }
+            }
+
             detach_gpu_from_slot(from);
             const size_t to = take(from);
             move_slot_into(slots_[to], std::move(b));
+            b_cow_guard.armed = false;
             attach_gpu_to_slot(to, phys);
             cur_ = to;
             cur_fresh_ = true;
@@ -7331,9 +8919,9 @@ private:
     // saved.  False: it cannot be parked.  `full_live` is true only when `e_` still holds the complete
     // outgoing conversation (`best == cur_`), so disk fallback / tail compaction are allowed only then and
     // never after a partial `enter(best, at)` restore.
-    bool branch(int64_t at, bool full_live) {
+    bool branch(int64_t at, bool full_live, bool require_full_pos = false) {
         const Clock::time_point bt0 = Clock::now();
-        if (full_live && cow2_supported() && branch_kv_cow(at)) {
+        if (full_live && cow2_supported() && branch_kv_cow(at, require_full_pos)) {
             last_trace_.branch_ms += std::chrono::duration<double, std::milli>(Clock::now() - bt0).count();
             last_trace_.kv_cow_hit = true;
             try { say("parked", at, bt0, cur_, " [kv_cow]"); } catch (...) {}
@@ -7386,11 +8974,17 @@ private:
             // so a child never retains an oversized parent blob across eviction, tight park_mib, or pinning.
             if (stateless_kv() && want < r.count) break;
             if (a.kv_cow_id == 0 || b.kv_cow_id != 0)
-                b.rows.push_back({r.blob, r.first, r.count, want});
+                b.rows.push_back({r.blob, r.first, r.count, want, r.flat_pinned});
         }
         const size_t full_blocks = at > 0 ? (size_t) (at / 4096) : 0;
         const size_t copy_blocks = std::min(full_blocks, a.disk_blocks.size());
         b.disk_blocks.assign(a.disk_blocks.begin(), a.disk_blocks.begin() + (std::ptrdiff_t) copy_blocks);
+        for (const DiskStateRef& ds : a.disk_states) {
+            if (ds.pos <= at) b.disk_states.push_back(ds);
+        }
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (a.disk_root_ref && a.disk_root_ref->pos <= at) b.disk_root_ref = a.disk_root_ref;
+#endif
         move_slot_into(slots_[to], std::move(b));
         attach_gpu_to_slot(to, phys);
         cur_ = to;
@@ -7504,7 +9098,7 @@ private:
                         }
                     } restore_seq{*this, orig_seq};
                     for (size_t i = 0; i < slots_.size(); ++i) {
-                        const Slot& s = slots_[i];
+                        Slot& s = slots_[i];
                         if (s.gpu_seq < 0 || s.batch_locked || s.seq.empty()) continue;
                         try {
                             bind_seq(s.gpu_seq);
@@ -7558,6 +9152,10 @@ private:
             h = disk_store_hash(&tlen, sizeof tlen, h);
             if (!tag.empty()) h = disk_store_hash(tag.data(), tag.size(), h);
         }
+        if (disk_kv_direct_mount_on()) {
+            static constexpr char kDmTag[] = ":dm1_kvi_if16";
+            h = disk_store_hash(kDmTag, sizeof(kDmTag) - 1, h);
+        }
         if constexpr (requires(const E& x) { x.checkpoint_dtype(); }) {
             const uint8_t dt = static_cast<uint8_t>(e_.checkpoint_dtype());
             h = disk_store_hash(&dt, sizeof dt, h);
@@ -7602,6 +9200,61 @@ private:
         if (!buf) return {};
         if (src.size > 0 && !src.read(0, buf->data(), src.size)) return {};
         return DiskByteSource::from_buffer(std::move(buf));
+    }
+
+    bool async_disk_ram_ok(uint64_t ram_need, uint64_t qcap) const {
+        if (!disk_ || !disk_->takes(ram_need, qcap)) return false;
+        if (o_.admit && !o_.admit((size_t) std::min<uint64_t>(ram_need, SIZE_MAX))) return false;
+        if (o_.available) {
+            if (const auto avail = o_.available(); avail && ram_need >= *avail) return false;
+        }
+        return true;
+    }
+
+    uint64_t find_disk_state_key(const Slot& s, int64_t pos, uint64_t prefix_key) const {
+        if (!disk_ || !disk_->enabled() || prefix_key == 0) return 0;
+        for (const DiskStateRef& ds : s.disk_states) {
+            if (ds.pos == pos && ds.prefix_key == prefix_key && ds.content_key != 0 &&
+                disk_->has_state(ds.content_key)) {
+                return ds.content_key;
+            }
+        }
+        return 0;
+    }
+
+    std::optional<DiskRootStateRef> usable_disk_root_ref(const Slot& s, const std::vector<int32_t>& cut_tokens,
+                                                         int64_t end, int64_t first_kept_mark_pos,
+                                                         bool allow_existing) const {
+        if (!allow_existing || !disk_ || !disk_->enabled() || !s.disk_root_ref) return std::nullopt;
+        const DiskRootStateRef& r = *s.disk_root_ref;
+        if (r.pos <= 0 || r.pos >= end || r.content_key == 0 || (size_t) r.pos > cut_tokens.size()) {
+            return std::nullopt;
+        }
+        if (first_kept_mark_pos > 0 && r.pos >= first_kept_mark_pos) return std::nullopt;
+        if (disk_prefix_key(cut_tokens.data(), (size_t) r.pos, disk_->identity()) != r.prefix_key) {
+            return std::nullopt;
+        }
+        if (!disk_->has_state(r.content_key)) return std::nullopt;
+        return r;
+    }
+
+    void sync_slot_disk_keys(Slot& s, const std::vector<int32_t>& cut_seq) {
+        if (!disk_ || !disk_->enabled() || cut_seq.empty()) return;
+        std::vector<DiskRestoredBlockMeta> blocks_out;
+        std::vector<DiskPublishedStateMeta> states_out;
+        if (!disk_->published_keys(cut_seq, blocks_out, states_out)) return;
+        s.disk_blocks.clear();
+        s.disk_blocks.reserve(blocks_out.size());
+        for (const auto& blk : blocks_out) {
+            if ((size_t) blk.block_index == s.disk_blocks.size()) {
+                s.disk_blocks.emplace_back(blk.prefix_key, blk.content_key);
+            }
+        }
+        s.disk_states.clear();
+        s.disk_states.reserve(states_out.size());
+        for (const auto& st : states_out) {
+            if (st.content_key != 0) s.disk_states.push_back({st.pos, st.prefix_key, st.content_key});
+        }
     }
 
     void say_disk(const char* what, int64_t tokens, Clock::time_point t0, size_t with, const char* note) const {
@@ -7655,18 +9308,31 @@ private:
                 }
             }
         }
-        out.checkpoints.reserve(total_valid);
+        out.checkpoints.reserve(total_valid + 1);
+        const auto skipped_root =
+            usable_disk_root_ref(s, out.tokens, end, s.marks.front().pos, allow_existing && !has_required_early);
+        if (skipped_root) {
+            out.checkpoints.push_back({skipped_root->pos, true, {}, skipped_root->content_key});
+            used_existing = true;
+        }
         for (size_t i = 0; i < total_valid; ++i) {
             const bool is_root =
                 has_required_early
                     ? (i < tail_start &&
                        std::find(required_marks->begin(), required_marks->end(), s.marks[i].pos) !=
                            required_marks->end())
-                    : (i == 0);
+                    : (!skipped_root && i == 0);
             if (!is_root && i < tail_start) continue;
-            const uint8_t* p = s.marks[i].state ? s.marks[i].state->data() : nullptr;
-            if (!p || s.marks[i].state->bytes() != sb) return false;
-            out.checkpoints.push_back({s.marks[i].pos, is_root, DiskByteSource::from_raw(p, sb)});
+            const uint64_t cp_pfx = disk_prefix_key(out.tokens.data(), (size_t) s.marks[i].pos, disk_->identity());
+            const uint64_t existing_skey = allow_existing ? find_disk_state_key(s, s.marks[i].pos, cp_pfx) : 0;
+            if (existing_skey != 0) {
+                out.checkpoints.push_back({s.marks[i].pos, is_root, {}, existing_skey});
+                used_existing = true;
+            } else {
+                const uint8_t* p = s.marks[i].state ? s.marks[i].state->data() : nullptr;
+                if (!p || s.marks[i].state->bytes() != sb) return false;
+                out.checkpoints.push_back({s.marks[i].pos, is_root, DiskByteSource::from_raw(p, sb), 0});
+            }
         }
         if (out.checkpoints.empty() || out.checkpoints.back().pos != end) return false;
 
@@ -7681,18 +9347,26 @@ private:
                 const uint64_t pfx =
                     disk_prefix_key(out.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
                 if (allow_existing && (size_t) b < s.disk_blocks.size() && s.disk_blocks[(size_t) b].first == pfx &&
-                    disk_->has_block(s.disk_blocks[(size_t) b].second)) {
-                    out.blocks.push_back({b, s.disk_blocks[(size_t) b].second, {}});
+                    disk_->has_block_format(s.disk_blocks[(size_t) b].second, /*want_split=*/false)) {
+                    DiskBlockSnapshot bsnap;
+                    bsnap.block_index = b;
+                    bsnap.existing_key = s.disk_blocks[(size_t) b].second;
+                    out.blocks.push_back(std::move(bsnap));
                     used_existing = true;
                 } else {
                     const uint64_t expect_bytes = (uint64_t) kDiskBlockCells * rb;
+                    if (r.flat_pinned) return false;
                     const uint8_t* p = r.blob ? r.blob->data() : nullptr;
                     if (!p || r.blob->bytes() != expect_bytes) return false;
-                    out.blocks.push_back({b, 0, DiskByteSource::from_raw(p, expect_bytes)});
+                    DiskBlockSnapshot bsnap;
+                    bsnap.block_index = b;
+                    bsnap.data = DiskByteSource::from_raw(p, expect_bytes);
+                    out.blocks.push_back(std::move(bsnap));
                 }
                 next_block_row += kDiskBlockCells;
             } else {
                 const uint64_t expect_bytes = (uint64_t) r.count * rb;
+                if (r.flat_pinned) return false;
                 const uint8_t* p = r.blob ? r.blob->data() : nullptr;
                 if (!p || r.blob->bytes() != expect_bytes) return false;
                 out.tail_spans.push_back({r.first, r.count, keep, DiskByteSource::from_raw(p, expect_bytes)});
@@ -7722,11 +9396,7 @@ private:
             }
             const uint64_t est_bytes = direct.estimated_bytes();
             const uint64_t ram_bytes = direct.resident_ram_bytes();
-            if (o_.admit && !o_.admit((size_t) std::min<uint64_t>(ram_bytes, SIZE_MAX))) return false;
-            if (o_.available) {
-                if (const auto avail = o_.available(); avail && ram_bytes >= *avail) return false;
-            }
-            if (!disk_->takes(ram_bytes, qcap) || !disk_->fits(est_bytes, ram_bytes, qcap)) return false;
+            if (!async_disk_ram_ok(ram_bytes, qcap) || !disk_->fits(est_bytes, ram_bytes, qcap)) return false;
 
             DiskConversationSnapshot snap;
             snap.tokens = std::move(direct.tokens);
@@ -7735,9 +9405,13 @@ private:
             snap.state_bytes = direct.state_bytes;
             snap.checkpoints.reserve(direct.checkpoints.size());
             for (const auto& cp : direct.checkpoints) {
-                DiskByteSource bs = detach_byte_source(cp.state);
-                if (!bs.read) return false;
-                snap.checkpoints.push_back({cp.pos, cp.is_root, std::move(bs)});
+                if (cp.existing_key != 0) {
+                    snap.checkpoints.push_back({cp.pos, cp.is_root, {}, cp.existing_key});
+                } else {
+                    DiskByteSource bs = detach_byte_source(cp.state);
+                    if (!bs.read) return false;
+                    snap.checkpoints.push_back({cp.pos, cp.is_root, std::move(bs), 0});
+                }
             }
             snap.blocks.reserve(direct.blocks.size());
             for (const auto& blk : direct.blocks) {
@@ -7768,7 +9442,7 @@ private:
 
     // Zero-copy synchronous disk write of an already-parked RAM slot directly from its RAM/Spill buffers.
     // Gated only by disk budget & free-space floor (`disk_->may_take()`), never by `disk_queue_cap`.
-    bool spill_slot_to_disk_sync(const Slot& s, const std::vector<int64_t>* required_marks = nullptr,
+    bool spill_slot_to_disk_sync(Slot& s, const std::vector<int64_t>* required_marks = nullptr,
                                  const char* note = " (disk, spill-sync)") {
         if (!disk_ || !disk_->enabled() || s.marks.empty()) return false;
         const int64_t end = s.marks.back().pos;
@@ -7787,6 +9461,7 @@ private:
             if (!disk_->may_take(direct.estimated_bytes())) return false;
             std::string err;
             if (disk_->write(direct, err)) {
+                sync_slot_disk_keys(s, cut_seq);
                 say_disk("parked", end, t0, slots_.size(), note);
                 return true;
             }
@@ -7798,7 +9473,7 @@ private:
     // Persist an already-parked RAM slot to `.bcs` disk store: uses the non-blocking async queue when
     // RAM headroom and `disk_queue_cap` allow, and falls back to zero-copy synchronous streaming when
     // the conversation exceeds `disk_queue_cap`, the queue is full, or host RAM is under pressure.
-    bool spill_slot_to_disk_with_fallback(const Slot& s, size_t slot_idx,
+    bool spill_slot_to_disk_with_fallback(Slot& s, size_t slot_idx,
                                           const std::vector<int64_t>* required_marks = nullptr,
                                           bool prefer_sync_under_pressure = false,
                                           const char* sync_note = nullptr) {
@@ -7814,12 +9489,20 @@ private:
         return spill_slot_to_disk_sync(s, required_marks, note);
     }
 
+    bool disk_kv_direct_mount_on() const {
+        if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+            return e_.supports_disk_kv_direct_mount();
+        }
+        return false;
+    }
+
     // Park cur() when disk tier is enabled:
     //  1) If RAM park is allowed and fits, capture in aligned 4096-cell blocks + tail in RAM (zero-cost spill later).
     //  2) Otherwise (RAM park disabled, budget full, or admit() refused — Basalt ff4268e3), overflow straight to disk
     //     asynchronously via detached 4096-cell blocks (with streamed direct write fallback if queue cap is too tight).
     bool park_with_disk(size_t keep, std::vector<Checkpoint>* pre_trim_marks = nullptr,
-                        bool allow_disk_fallback = false, int64_t min_keep = 0) {
+                        bool allow_disk_fallback = false, int64_t min_keep = 0,
+                        bool allow_detach_kv_cold = false) {
         Slot& s = cur();
         const bool can_stateless_tip = allow_disk_fallback && stateless_kv() && len(s) >= o_.park_min;
         const int64_t disk_end = s.marks.empty() ? 0 : s.marks.back().pos;
@@ -7861,7 +9544,7 @@ private:
                     const Rows& last = aligned_rows.back();
                     const std::vector<uint8_t> will_drop =
                         ephemeral_guard_ ? std::vector<uint8_t>(slots_.size(), 0) : compute_eager_drop_mask(keep);
-                    if (last.first % kDiskBlockCells == 0 && last.count < kDiskBlockCells &&
+                    if (!last.flat_pinned && last.first % kDiskBlockCells == 0 && last.count < kDiskBlockCells &&
                         end >= last.first + kDiskBlockCells &&
                         !blob_shared_with_kept(last.blob.get(), keep, will_drop)) {
                         aligned_rows.pop_back();
@@ -7967,11 +9650,11 @@ private:
                 return false;
             }
         }
-        park_current_to_disk(s, disk_end, t0);
+        park_current_to_disk(s, disk_end, t0, allow_detach_kv_cold);
         return false;  // not held in RAM slots_
     }
 
-    void park_current_to_disk(const Slot& s, int64_t end, Clock::time_point t0) {
+    void park_current_to_disk(Slot& s, int64_t end, Clock::time_point t0, bool allow_detach_kv_cold = false) {
         const size_t rb = e_.row_bytes();
         const size_t sb = e_.state_bytes();
         const int64_t nb = end / kDiskBlockCells;
@@ -7981,7 +9664,344 @@ private:
 
         // Pre-flight size estimate BEFORE any GPU save_rows() DMA (fits-before-evict / zero wasted copies!).
         const auto align4k = [](uint64_t v) -> uint64_t { return (v + kDiskAlign - 1) / kDiskAlign * kDiskAlign; };
-        const size_t kept_cp_count = std::min<size_t>(s.marks.size(), (size_t) (1 + kDiskTurnStates));
+        const size_t raw_cp_count = s.marks.size() + (s.disk_root_ref ? 1u : 0u);
+        const size_t kept_cp_count = std::min<size_t>(raw_cp_count, (size_t) (1 + kDiskTurnStates));
+
+        // Keep root + last kDiskTurnStates checkpoints (pos <= end).
+        std::vector<size_t> keep_idx;
+        if (!s.marks.empty()) {
+            size_t total_valid = 0;
+            for (const Checkpoint& m : s.marks) {
+                if (m.pos > end) break;
+                ++total_valid;
+            }
+            if (total_valid > 0) {
+                keep_idx.push_back(0);
+                const size_t start_tail = total_valid > (size_t) kDiskTurnStates ? total_valid - kDiskTurnStates : 1;
+                for (size_t i = start_tail; i < total_valid; ++i) {
+                    if (i != 0) keep_idx.push_back(i);
+                }
+            }
+        }
+
+        if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+            if (e_.supports_disk_kv_direct_mount()) {
+                const size_t kv_blk_b = e_.disk_kv_block_bytes();
+                const size_t idx_blk_b = e_.disk_idx_block_bytes();
+                const int cold_layers = e_.disk_kv_cold_layers();
+                const size_t cold_rstride = e_.disk_kv_cold_row_stride();
+                const uint64_t blk_layer_b = (uint64_t) kDiskBlockCells * (uint64_t) cold_rstride;
+                const uint64_t est_disk_dm =
+                    kDiskAlign * 4 + (uint64_t) end * sizeof(int32_t) +
+                    (uint64_t) kept_cp_count * (align4k(sb) + kDiskAlign * 3) +
+                    (uint64_t) nb * (align4k(kv_blk_b) + align4k(idx_blk_b) + kDiskAlign * 3) +
+                    (tail_n > 0 ? align4k((uint64_t) tail_n * rb) : 0);
+                if (!disk_->may_take(est_disk_dm)) {
+                    say("skipped", end, t0, slots_.size(), " (disk budget/space)");
+                    return;
+                }
+
+                DiskKvColdDetach detach_state;
+                bool detached_once = false;
+                std::shared_ptr<DiskHostBuffer> captured_tail;
+
+                auto make_detached_kv_handle = [&](int64_t b) -> MountedKvBlock {
+                    if ((size_t) b < detach_state.prev_mounted.size()) {
+                        return detach_state.prev_mounted[(size_t) b];
+                    }
+                    MountedKvBlock mb;
+                    mb.lease = detach_state.detached;
+                    mb.fd = detach_state.detached ? detach_state.detached->fd : -1;
+                    mb.base_offset = b * (int64_t) blk_layer_b;
+                    mb.layer_stride = detach_state.detached ? detach_state.detached->layout.layer_stride : 0;
+                    return mb;
+                };
+
+                auto build_async_dm = [&](bool allow_existing, DiskConversationSnapshot& snap, bool& oom,
+                                          bool& used_existing) -> bool {
+                    oom = false;
+                    used_existing = false;
+                    snap = DiskConversationSnapshot{};
+                    snap.tokens.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+                    snap.prompt_tokens = std::min(s.prompt, end);
+                    snap.row_bytes = rb;
+                    snap.state_bytes = sb;
+                    snap.kv_block_bytes = kv_blk_b;
+                    snap.idx_block_bytes = idx_blk_b;
+                    snap.kv_cold_layers = (int32_t) cold_layers;
+                    snap.kv_cold_row_stride = cold_rstride;
+
+                    uint64_t ram_need = (uint64_t) end * sizeof(int32_t) + (uint64_t) tail_n * rb;
+                    const int64_t first_kept_pos = keep_idx.empty() ? 0 : s.marks[keep_idx.front()].pos;
+                    const auto skipped_root =
+                        usable_disk_root_ref(s, snap.tokens, end, first_kept_pos, allow_existing);
+                    const size_t k_start =
+                        (skipped_root && keep_idx.size() > (size_t) kDiskTurnStates) ? 1u : 0u;
+                    if (skipped_root) used_existing = true;
+                    std::vector<uint64_t> reuse_skeys(keep_idx.size(), 0);
+                    for (size_t k = k_start; k < keep_idx.size(); ++k) {
+                        const int64_t cpos = s.marks[keep_idx[k]].pos;
+                        if (allow_existing) {
+                            const uint64_t cp_pfx =
+                                disk_prefix_key(snap.tokens.data(), (size_t) cpos, disk_->identity());
+                            const uint64_t skey = find_disk_state_key(s, cpos, cp_pfx);
+                            if (skey != 0) {
+                                reuse_skeys[k] = skey;
+                                used_existing = true;
+                                continue;
+                            }
+                        }
+                        ram_need += sb;
+                    }
+                    std::vector<uint64_t> reuse_keys((size_t) nb, 0);
+                    for (int64_t b = 0; b < nb; ++b) {
+                        if (allow_existing && (size_t) b < s.disk_blocks.size()) {
+                            const uint64_t pfx = disk_prefix_key(
+                                snap.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
+                            if (s.disk_blocks[(size_t) b].first == pfx &&
+                                disk_->has_block_format(s.disk_blocks[(size_t) b].second, /*want_split=*/true)) {
+                                reuse_keys[(size_t) b] = s.disk_blocks[(size_t) b].second;
+                                used_existing = true;
+                                continue;
+                            }
+                        }
+                        ram_need += idx_blk_b;  // KV stays on detached/mounted FD (0 anonymous RAM)
+                    }
+                    if (!async_disk_ram_ok(ram_need, qcap)) return false;
+
+                    // Capture trailing partial rows BEFORE detaching kv_cold_fd_!
+                    if (tail_n > 0 && !captured_tail) {
+                        captured_tail = acquire_disk_buf((size_t) tail_n * rb);
+                        if (!captured_tail) {
+                            oom = true;
+                            return false;
+                        }
+                        e_.save_rows(tail_from, tail_n, captured_tail->data());
+                    }
+                    if (!detached_once) {
+                        detach_state = e_.detach_kv_cold_for_disk_park(end);
+                        detached_once = static_cast<bool>(detach_state.detached);
+                        if (!detached_once) return false;
+                    }
+                    snap.detached_temp_disk_bytes = detach_state.detached->approx_bytes;
+
+                    snap.checkpoints.reserve(keep_idx.size() + (skipped_root ? 1u : 0u));
+                    if (skipped_root) {
+                        snap.checkpoints.push_back({skipped_root->pos, true, {}, skipped_root->content_key});
+                    }
+                    for (size_t k = k_start; k < keep_idx.size(); ++k) {
+                        const size_t idx = keep_idx[k];
+                        DiskCheckpointSnapshot cp;
+                        cp.pos = s.marks[idx].pos;
+                        cp.is_root = (!skipped_root && idx == 0);
+                        if (reuse_skeys[k] != 0) {
+                            cp.existing_key = reuse_skeys[k];
+                        } else {
+                            cp.state = detach_blob(s.marks[idx].state);
+                            if (!cp.state.read) {
+                                oom = true;
+                                return false;
+                            }
+                        }
+                        snap.checkpoints.push_back(std::move(cp));
+                    }
+
+                    snap.blocks.reserve((size_t) nb);
+                    for (int64_t b = 0; b < nb; ++b) {
+                        DiskBlockSnapshot blk;
+                        blk.block_index = b;
+                        if (reuse_keys[(size_t) b] != 0) {
+                            blk.existing_key = reuse_keys[(size_t) b];
+                            blk.kv_is_ram_resident = false;
+                            snap.blocks.push_back(std::move(blk));
+                            continue;
+                        }
+                        auto ibuf = acquire_disk_buf(idx_blk_b);
+                        if (!ibuf) {
+                            oom = true;
+                            return false;
+                        }
+                        e_.save_disk_idx_block(b, ibuf->data());
+                        MountedKvBlock mb = make_detached_kv_handle(b);
+                        DiskByteSource kv_bs = DiskByteSource::from_mounted_kv(mb, cold_layers, blk_layer_b);
+                        if (!kv_bs.read) {
+                            oom = true;
+                            return false;
+                        }
+                        blk.kv_data = std::move(kv_bs);
+                        blk.idx_data = DiskByteSource::from_buffer(std::move(ibuf));
+                        blk.kv_is_ram_resident = false;
+                        blk.direct_mount_source = std::move(mb);
+                        snap.blocks.push_back(std::move(blk));
+                    }
+                    if (tail_n > 0) {
+                        snap.tail_spans.push_back(
+                            {tail_from, tail_n, tail_n, DiskByteSource::from_buffer(captured_tail)});
+                    }
+                    return true;
+                };
+
+                if (allow_detach_kv_cold) {
+                    for (int pass = 0; pass < 2; ++pass) {
+                        DiskConversationSnapshot snap;
+                        bool oom = false;
+                        bool used_existing = false;
+                        if (!build_async_dm(pass == 0, snap, oom, used_existing)) break;
+                        if (disk_->put(std::move(snap), qcap)) {
+                            say_disk("parked", end, t0, slots_.size(), " (disk, async dm)");
+                            return;
+                        }
+                        if (pass == 0 && !used_existing) break;
+                    }
+                }
+
+                // Fallback: zero-RAM streamed direct-mount split write (also used when allow_detach_kv_cold == false,
+                // e.g. branch(), so live kv_cold_fd_ remains intact for subsequent cut()/load_state()!).
+                if (!disk_->may_take(est_disk_dm)) {
+                    say("skipped", end, t0, slots_.size(), " (disk queue/budget)");
+                    return;
+                }
+                if (!detached_once) e_.sync_disk_kv_cold();
+                std::string err;
+                for (int pass = 0; pass < 2; ++pass) {
+                    const bool allow_existing = (pass == 0);
+                    bool used_existing = false;
+                    DiskConversationSnapshot direct;
+                    direct.tokens.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+                    direct.prompt_tokens = std::min(s.prompt, end);
+                    direct.row_bytes = rb;
+                    direct.state_bytes = sb;
+                    direct.kv_block_bytes = kv_blk_b;
+                    direct.idx_block_bytes = idx_blk_b;
+                    direct.kv_cold_layers = (int32_t) cold_layers;
+                    direct.kv_cold_row_stride = cold_rstride;
+                    direct.checkpoints.reserve(keep_idx.size() + 1);
+                    const int64_t first_kept_pos = keep_idx.empty() ? 0 : s.marks[keep_idx.front()].pos;
+                    const auto skipped_root =
+                        usable_disk_root_ref(s, direct.tokens, end, first_kept_pos, allow_existing);
+                    const size_t k_start =
+                        (skipped_root && keep_idx.size() > (size_t) kDiskTurnStates) ? 1u : 0u;
+                    if (skipped_root) {
+                        direct.checkpoints.push_back({skipped_root->pos, true, {}, skipped_root->content_key});
+                        used_existing = true;
+                    }
+                    for (size_t k = k_start; k < keep_idx.size(); ++k) {
+                        const size_t idx = keep_idx[k];
+                        const int64_t cpos = s.marks[idx].pos;
+                        const uint64_t cp_pfx =
+                            disk_prefix_key(direct.tokens.data(), (size_t) cpos, disk_->identity());
+                        const uint64_t existing_skey = allow_existing ? find_disk_state_key(s, cpos, cp_pfx) : 0;
+                        const bool is_root = (!skipped_root && idx == 0);
+                        if (existing_skey != 0) {
+                            direct.checkpoints.push_back({cpos, is_root, {}, existing_skey});
+                            used_existing = true;
+                        } else {
+                            const uint8_t* p = s.marks[idx].state ? s.marks[idx].state->data() : nullptr;
+                            if (!p) return;
+                            direct.checkpoints.push_back({cpos, is_root, DiskByteSource::from_raw(p, sb), 0});
+                        }
+                    }
+                    std::vector<uint64_t> reuse_keys((size_t) nb, 0);
+                    bool need_full_block_stage = false;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        if (allow_existing && (size_t) b < s.disk_blocks.size()) {
+                            const uint64_t pfx = disk_prefix_key(
+                                direct.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
+                            if (s.disk_blocks[(size_t) b].first == pfx &&
+                                disk_->has_block_format(s.disk_blocks[(size_t) b].second, /*want_split=*/true)) {
+                                reuse_keys[(size_t) b] = s.disk_blocks[(size_t) b].second;
+                                used_existing = true;
+                                continue;
+                            }
+                        }
+                        need_full_block_stage = true;
+                    }
+                    auto idx_stage =
+                        std::make_shared<DiskHostBuffer>(need_full_block_stage ? idx_blk_b : 0, false);
+                    if (!idx_stage->ptr && need_full_block_stage && idx_blk_b > 0) {
+                        say("skipped", end, t0, slots_.size(), " (disk oom)");
+                        return;
+                    }
+                    auto idx_staged_blk = std::make_shared<int64_t>(-1);
+                    auto make_dm_kv_source = [&](int64_t b) -> DiskByteSource {
+                        if (detached_once) {
+                            return DiskByteSource::from_mounted_kv(
+                                make_detached_kv_handle(b), cold_layers, blk_layer_b);
+                        }
+                        DiskByteSource bs;
+                        bs.size = kv_blk_b;
+                        bs.read = [this, b](uint64_t off, uint8_t* dst, uint64_t n) -> bool {
+                            return e_.read_disk_kv_block(b, off, dst, n);
+                        };
+                        return bs;
+                    };
+                    auto make_dm_idx_source = [&](int64_t b) -> DiskByteSource {
+                        DiskByteSource bs;
+                        bs.size = idx_blk_b;
+                        bs.read = [this, idx_stage, idx_staged_blk, b, idx_blk_b](
+                                      uint64_t off, uint8_t* dst, uint64_t n) -> bool {
+                            if (*idx_staged_blk != b) {
+                                e_.save_disk_idx_block(b, idx_stage->data());
+                                *idx_staged_blk = b;
+                            }
+                            if (off > idx_blk_b || n > idx_blk_b - off) return false;
+                            if (n > 0) std::memcpy(dst, idx_stage->data() + off, (size_t) n);
+                            return true;
+                        };
+                        return bs;
+                    };
+                    direct.blocks.reserve((size_t) nb);
+                    for (int64_t b = 0; b < nb; ++b) {
+                        DiskBlockSnapshot blk;
+                        blk.block_index = b;
+                        blk.kv_is_ram_resident = false;
+                        if (reuse_keys[(size_t) b] != 0) {
+                            blk.existing_key = reuse_keys[(size_t) b];
+                        } else {
+                            blk.kv_data = make_dm_kv_source(b);
+                            blk.idx_data = make_dm_idx_source(b);
+                        }
+                        direct.blocks.push_back(std::move(blk));
+                    }
+                    if (tail_n > 0) {
+                        if (captured_tail) {
+                            direct.tail_spans.push_back(
+                                {tail_from, tail_n, tail_n, DiskByteSource::from_buffer(captured_tail)});
+                        } else {
+                            auto tail_stage = std::make_shared<DiskHostBuffer>((size_t) tail_n * rb, false);
+                            if (!tail_stage->ptr) {
+                                say("skipped", end, t0, slots_.size(), " (disk oom)");
+                                return;
+                            }
+                            auto tail_loaded = std::make_shared<bool>(false);
+                            DiskByteSource tbs;
+                            tbs.size = (uint64_t) tail_n * rb;
+                            tbs.read = [this, tail_stage, tail_loaded, tail_from, tail_n, rb](
+                                           uint64_t off, uint8_t* dst, uint64_t n) -> bool {
+                                if (!*tail_loaded) {
+                                    e_.save_rows(tail_from, tail_n, tail_stage->data());
+                                    *tail_loaded = true;
+                                }
+                                const uint64_t total = (uint64_t) tail_n * rb;
+                                if (off > total || n > total - off) return false;
+                                if (n > 0) std::memcpy(dst, tail_stage->data() + off, (size_t) n);
+                                return true;
+                            };
+                            direct.tail_spans.push_back({tail_from, tail_n, tail_n, std::move(tbs)});
+                        }
+                    }
+                    if (disk_->write(direct, err)) {
+                        sync_slot_disk_keys(s, direct.tokens);
+                        say_disk("parked", end, t0, slots_.size(), " (disk, streamed dm)");
+                        return;
+                    }
+                    if (pass == 0 && !used_existing) break;
+                }
+                say("skipped", end, t0, slots_.size(), " (disk write failed)");
+                return;
+            }
+        }
+
         const uint64_t est_disk =
             kDiskAlign * 4 + (uint64_t) end * sizeof(int32_t) +
             (uint64_t) kept_cp_count * (align4k(sb) + kDiskAlign * 3) +
@@ -7997,56 +10017,72 @@ private:
         auto find_ram_block = [&](int64_t block_idx) -> const Rows* {
             const int64_t row0 = block_idx * kDiskBlockCells;
             for (const Rows& r : s.rows) {
-                if (r.first == row0 && r.count == kDiskBlockCells && r.keep == kDiskBlockCells) return &r;
+                if (!r.flat_pinned && r.first == row0 && r.count == kDiskBlockCells && r.keep == kDiskBlockCells)
+                    return &r;
             }
             return nullptr;
         };
 
-        auto build_async_snapshot = [&](bool allow_existing, DiskConversationSnapshot& snap, bool& oom) -> bool {
+        auto build_async_snapshot = [&](bool allow_existing, DiskConversationSnapshot& snap, bool& oom,
+                                        bool& used_existing) -> bool {
             oom = false;
+            used_existing = false;
             snap = DiskConversationSnapshot{};
             snap.tokens.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
             snap.prompt_tokens = std::min(s.prompt, end);
             snap.row_bytes = rb;
             snap.state_bytes = sb;
 
-            // Keep root + last kDiskTurnStates checkpoints.
-            std::vector<size_t> keep_idx;
-            if (!s.marks.empty()) {
-                keep_idx.push_back(0);
-                const size_t start_tail = s.marks.size() > (size_t) kDiskTurnStates ? s.marks.size() - kDiskTurnStates : 1;
-                for (size_t i = start_tail; i < s.marks.size(); ++i) {
-                    if (i != 0) keep_idx.push_back(i);
+            // Compute resident RAM cost (excluding deduplicated blocks & states) and check host RAM admission
+            // BEFORE any detach_blob() or GPU save_rows() DMA.
+            uint64_t ram_need = (uint64_t) end * sizeof(int32_t) + (uint64_t) tail_n * rb;
+            std::vector<uint64_t> reuse_skeys(keep_idx.size(), 0);
+            for (size_t k = 0; k < keep_idx.size(); ++k) {
+                const int64_t cpos = s.marks[keep_idx[k]].pos;
+                if (allow_existing) {
+                    const uint64_t cp_pfx = disk_prefix_key(snap.tokens.data(), (size_t) cpos, disk_->identity());
+                    const uint64_t skey = find_disk_state_key(s, cpos, cp_pfx);
+                    if (skey != 0) {
+                        reuse_skeys[k] = skey;
+                        used_existing = true;
+                        continue;
+                    }
                 }
+                ram_need += sb;
             }
-            for (size_t idx : keep_idx) {
-                DiskCheckpointSnapshot cp;
-                cp.pos = s.marks[idx].pos;
-                cp.is_root = (idx == 0);
-                cp.state = detach_blob(s.marks[idx].state);
-                if (!cp.state.read) {
-                    oom = true;
-                    return false;
-                }
-                snap.checkpoints.push_back(std::move(cp));
-            }
-
-            // Compute resident RAM cost first so we never DMA if the async queue cap cannot take it.
-            uint64_t ram_need = (uint64_t) end * sizeof(int32_t) + (uint64_t) snap.checkpoints.size() * sb +
-                                (uint64_t) tail_n * rb;
             std::vector<uint64_t> reuse_keys((size_t) nb, 0);
             for (int64_t b = 0; b < nb; ++b) {
                 if (allow_existing && (size_t) b < s.disk_blocks.size()) {
                     const uint64_t pfx =
                         disk_prefix_key(snap.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
-                    if (s.disk_blocks[(size_t) b].first == pfx && disk_->has_block(s.disk_blocks[(size_t) b].second)) {
+                    if (s.disk_blocks[(size_t) b].first == pfx &&
+                        disk_->has_block_format(s.disk_blocks[(size_t) b].second, /*want_split=*/false)) {
                         reuse_keys[(size_t) b] = s.disk_blocks[(size_t) b].second;
+                        used_existing = true;
                         continue;
                     }
                 }
                 ram_need += (uint64_t) kDiskBlockCells * rb;
             }
-            if (!disk_->takes(ram_need, qcap)) return false;
+            if (!async_disk_ram_ok(ram_need, qcap)) return false;
+
+            snap.checkpoints.reserve(keep_idx.size());
+            for (size_t k = 0; k < keep_idx.size(); ++k) {
+                const size_t idx = keep_idx[k];
+                DiskCheckpointSnapshot cp;
+                cp.pos = s.marks[idx].pos;
+                cp.is_root = (idx == 0);
+                if (reuse_skeys[k] != 0) {
+                    cp.existing_key = reuse_skeys[k];
+                } else {
+                    cp.state = detach_blob(s.marks[idx].state);
+                    if (!cp.state.read) {
+                        oom = true;
+                        return false;
+                    }
+                }
+                snap.checkpoints.push_back(std::move(cp));
+            }
 
             snap.blocks.reserve((size_t) nb);
             for (int64_t b = 0; b < nb; ++b) {
@@ -8083,16 +10119,17 @@ private:
             return true;
         };
 
-        // Try fast non-blocking async queue first (retry once without existing_key if a block was concurrently evicted).
+        // Try fast non-blocking async queue first (retry once without existing_key if a part was concurrently evicted).
         for (int pass = 0; pass < 2; ++pass) {
             DiskConversationSnapshot snap;
             bool oom = false;
-            if (!build_async_snapshot(pass == 0, snap, oom)) break;
+            bool used_existing = false;
+            if (!build_async_snapshot(pass == 0, snap, oom, used_existing)) break;
             if (disk_->put(std::move(snap), qcap)) {
                 say_disk("parked", end, t0, slots_.size(), " (disk, async)");
                 return;
             }
-            if (pass == 0 && s.disk_blocks.empty()) break;
+            if (pass == 0 && !used_existing) break;
         }
 
         // Fallback: streamed direct write (c1ecc085) using a single reusable 4096-cell staging buffer (no full RAM copy!).
@@ -8100,64 +10137,92 @@ private:
             say("skipped", end, t0, slots_.size(), " (disk queue/budget)");
             return;
         }
-        DiskConversationSnapshot direct;
-        direct.tokens.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
-        direct.prompt_tokens = std::min(s.prompt, end);
-        direct.row_bytes = rb;
-        direct.state_bytes = sb;
-        if (!s.marks.empty()) {
-            std::vector<size_t> keep_idx{0};
-            const size_t start_tail = s.marks.size() > (size_t) kDiskTurnStates ? s.marks.size() - kDiskTurnStates : 1;
-            for (size_t i = start_tail; i < s.marks.size(); ++i) {
-                if (i != 0) keep_idx.push_back(i);
-            }
-            for (size_t idx : keep_idx) {
-                const uint8_t* p = s.marks[idx].state->data();
-                if (!p) return;
-                direct.checkpoints.push_back({s.marks[idx].pos, idx == 0, DiskByteSource::from_raw(p, sb)});
-            }
-        }
-        auto single_stage = std::make_shared<DiskHostBuffer>(
-            (size_t) std::max<int64_t>(nb > 0 ? kDiskBlockCells : 0, tail_n) * rb, false);
-        if (!single_stage->ptr && (nb > 0 || tail_n > 0)) {
-            say("skipped", end, t0, slots_.size(), " (disk oom)");
-            return;
-        }
-        auto staged_from = std::make_shared<int64_t>(-1);
-        auto make_engine_source = [&](int64_t row_first, int64_t row_count) -> DiskByteSource {
-            DiskByteSource bs;
-            bs.size = (uint64_t) row_count * rb;
-            bs.read = [this, single_stage, staged_from, row_first, row_count, rb](uint64_t off, uint8_t* dst,
-                                                                                  uint64_t n) -> bool {
-                if (*staged_from != row_first) {
-                    e_.save_rows(row_first, row_count, single_stage->data());
-                    *staged_from = row_first;
-                }
-                const uint64_t total = (uint64_t) row_count * rb;
-                if (off > total || n > total - off) return false;
-                if (n > 0) std::memcpy(dst, single_stage->data() + off, (size_t) n);
-                return true;
-            };
-            return bs;
-        };
-        for (int64_t b = 0; b < nb; ++b) {
-            direct.blocks.push_back({b, 0, make_engine_source(b * kDiskBlockCells, kDiskBlockCells)});
-        }
-        if (tail_n > 0) {
-            direct.tail_spans.push_back({tail_from, tail_n, tail_n, make_engine_source(tail_from, tail_n)});
-        }
         std::string err;
-        if (disk_->write(direct, err)) {
-            say_disk("parked", end, t0, slots_.size(), " (disk, streamed)");
-        } else {
-            say("skipped", end, t0, slots_.size(), " (disk write failed)");
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool allow_existing = (pass == 0);
+            bool used_existing = false;
+            DiskConversationSnapshot direct;
+            direct.tokens.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+            direct.prompt_tokens = std::min(s.prompt, end);
+            direct.row_bytes = rb;
+            direct.state_bytes = sb;
+            direct.checkpoints.reserve(keep_idx.size());
+            for (size_t idx : keep_idx) {
+                const int64_t cpos = s.marks[idx].pos;
+                const uint64_t cp_pfx = disk_prefix_key(direct.tokens.data(), (size_t) cpos, disk_->identity());
+                const uint64_t existing_skey = allow_existing ? find_disk_state_key(s, cpos, cp_pfx) : 0;
+                if (existing_skey != 0) {
+                    direct.checkpoints.push_back({cpos, idx == 0, {}, existing_skey});
+                    used_existing = true;
+                } else {
+                    const uint8_t* p = s.marks[idx].state ? s.marks[idx].state->data() : nullptr;
+                    if (!p) return;
+                    direct.checkpoints.push_back({cpos, idx == 0, DiskByteSource::from_raw(p, sb), 0});
+                }
+            }
+            std::vector<uint64_t> reuse_keys((size_t) nb, 0);
+            bool need_full_block_stage = false;
+            for (int64_t b = 0; b < nb; ++b) {
+                if (allow_existing && (size_t) b < s.disk_blocks.size()) {
+                    const uint64_t pfx =
+                        disk_prefix_key(direct.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
+                    if (s.disk_blocks[(size_t) b].first == pfx &&
+                        disk_->has_block_format(s.disk_blocks[(size_t) b].second, /*want_split=*/false)) {
+                        reuse_keys[(size_t) b] = s.disk_blocks[(size_t) b].second;
+                        used_existing = true;
+                        continue;
+                    }
+                }
+                need_full_block_stage = true;
+            }
+            const int64_t stage_rows = std::max<int64_t>(need_full_block_stage ? kDiskBlockCells : 0, tail_n);
+            auto single_stage = std::make_shared<DiskHostBuffer>((size_t) stage_rows * rb, false);
+            if (!single_stage->ptr && stage_rows > 0) {
+                say("skipped", end, t0, slots_.size(), " (disk oom)");
+                return;
+            }
+            auto staged_from = std::make_shared<int64_t>(-1);
+            auto make_engine_source = [&](int64_t row_first, int64_t row_count) -> DiskByteSource {
+                DiskByteSource bs;
+                bs.size = (uint64_t) row_count * rb;
+                bs.read = [this, single_stage, staged_from, row_first, row_count, rb](uint64_t off, uint8_t* dst,
+                                                                                      uint64_t n) -> bool {
+                    if (*staged_from != row_first) {
+                        e_.save_rows(row_first, row_count, single_stage->data());
+                        *staged_from = row_first;
+                    }
+                    const uint64_t total = (uint64_t) row_count * rb;
+                    if (off > total || n > total - off) return false;
+                    if (n > 0) std::memcpy(dst, single_stage->data() + off, (size_t) n);
+                    return true;
+                };
+                return bs;
+            };
+            direct.blocks.reserve((size_t) nb);
+            for (int64_t b = 0; b < nb; ++b) {
+                if (reuse_keys[(size_t) b] != 0) {
+                    direct.blocks.push_back({b, reuse_keys[(size_t) b], {}});
+                } else {
+                    direct.blocks.push_back({b, 0, make_engine_source(b * kDiskBlockCells, kDiskBlockCells)});
+                }
+            }
+            if (tail_n > 0) {
+                direct.tail_spans.push_back({tail_from, tail_n, tail_n, make_engine_source(tail_from, tail_n)});
+            }
+            if (disk_->write(direct, err)) {
+                sync_slot_disk_keys(s, direct.tokens);
+                say_disk("parked", end, t0, slots_.size(), " (disk, streamed)");
+                return;
+            }
+            if (pass == 0 && !used_existing) break;
         }
+        say("skipped", end, t0, slots_.size(), " (disk write failed)");
     }
 
     // Read-only flush of a slot whose rows [0..end) and checkpoint at `end` are already fully
     // saved in RAM (`s.rows` + `s.marks`) into `.bcs` DiskConversationStore without touching VRAM.
     // Tries async enqueue when host RAM admission allows, otherwise streams zero-copy via disk_->write().
-    bool flush_ram_slot_to_disk_store_locked(const Slot& s, size_t slot_idx) {
+    bool flush_ram_slot_to_disk_store_locked(Slot& s, size_t slot_idx) {
         if (!disk_ || !disk_->enabled() || s.marks.empty()) return false;
         const int64_t end = s.marks.back().pos;
         if (end < std::max<int64_t>(o_.disk_min_tokens, 1) || !rows_cover_from_zero(s, end)) return false;
@@ -8174,7 +10239,7 @@ private:
     // `opt_slot = &cur()`, or an idle `--batch` slot `1..batch` with `opt_slot = nullptr`) into
     // the `.bcs` DiskConversationStore without mutating live VRAM or `cur_`.
     bool flush_bound_to_disk_store_locked(const std::vector<int32_t>& tokens, int64_t prompt_tokens,
-                                          const Slot* opt_slot, size_t opt_slot_idx = SIZE_MAX) {
+                                          Slot* opt_slot, size_t opt_slot_idx = SIZE_MAX) {
         if (!disk_ || !disk_->enabled()) return false;
         if (opt_slot != nullptr) {
             if constexpr (requires(const E& e) { e.bound(); }) {
@@ -8211,8 +10276,14 @@ private:
             if (tokens[(size_t) i] < 0) return false;
 
         // If every row [0..end) and checkpoint at `end` are already in RAM, flush purely from RAM
-        // without touching `e_` (safe even when `e_.pos() < end`).
-        if (opt_slot != nullptr && !need_live_end_state && rows_cover_from_zero(*opt_slot, end)) {
+        // without touching `e_` (safe even when `e_.pos() < end`). When Direct-Mount is active and the
+        // live engine holds [0..end), prefer the split-section DM flush below so flushed blocks match
+        // direct-mount format instead of legacy kSecBlockRows.
+        bool can_use_live_dm = disk_kv_direct_mount_on();
+        if constexpr (requires(const E& e) { e.pos(); }) {
+            if (e_.pos() < end) can_use_live_dm = false;
+        }
+        if (opt_slot != nullptr && !need_live_end_state && rows_cover_from_zero(*opt_slot, end) && !can_use_live_dm) {
             return flush_ram_slot_to_disk_store_locked(*opt_slot, (opt_slot_idx != SIZE_MAX) ? opt_slot_idx : cur_);
         }
 
@@ -8234,13 +10305,25 @@ private:
         const uint64_t qcap = disk_queue_cap();
 
         const auto align4k = [](uint64_t v) -> uint64_t { return (v + kDiskAlign - 1) / kDiskAlign * kDiskAlign; };
-        const size_t raw_cp_count = (opt_slot ? opt_slot->marks.size() : 0) + (need_live_end_state ? 1 : 0);
+        const size_t raw_cp_count =
+            (opt_slot ? (opt_slot->marks.size() + (opt_slot->disk_root_ref ? 1u : 0u)) : 0u) +
+            (need_live_end_state ? 1u : 0u);
         const size_t kept_cp_count = std::min<size_t>(std::max<size_t>(raw_cp_count, 1), (size_t) (1 + kDiskTurnStates));
-        const uint64_t est_disk =
+        const bool use_dm_flush = disk_kv_direct_mount_on();
+        uint64_t est_disk =
             kDiskAlign * 4 + (uint64_t) end * sizeof(int32_t) +
             (uint64_t) kept_cp_count * (align4k(sb) + kDiskAlign * 3) +
-            (uint64_t) nb * (align4k((uint64_t) kDiskBlockCells * rb) + kDiskAlign * 3) +
             (tail_n > 0 ? align4k((uint64_t) tail_n * rb) : 0);
+        if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+            if (use_dm_flush) {
+                est_disk += (uint64_t) nb *
+                            (align4k(e_.disk_kv_block_bytes()) + align4k(e_.disk_idx_block_bytes()) + kDiskAlign * 3);
+            } else {
+                est_disk += (uint64_t) nb * (align4k((uint64_t) kDiskBlockCells * rb) + kDiskAlign * 3);
+            }
+        } else {
+            est_disk += (uint64_t) nb * (align4k((uint64_t) kDiskBlockCells * rb) + kDiskAlign * 3);
+        }
         const Clock::time_point t0 = Clock::now();
         if (!disk_->may_take(est_disk)) {
             say("skipped", end, t0, slots_.size(), " (disk flush budget/space)");
@@ -8253,27 +10336,50 @@ private:
             e_.save_state(end_state_vec->data());
         }
 
-        auto append_checkpoints = [&](DiskConversationSnapshot& snap, bool detach_blobs) -> bool {
+        std::vector<size_t> flush_keep_idx;
+        if (opt_slot != nullptr) {
+            for (size_t i = 0; i < opt_slot->marks.size(); ++i) {
+                if (opt_slot->marks[i].pos <= end) flush_keep_idx.push_back(i);
+            }
+            const size_t max_cps = (size_t) (1 + kDiskTurnStates);
+            const size_t extra =
+                (need_live_end_state &&
+                 (flush_keep_idx.empty() || opt_slot->marks[flush_keep_idx.back()].pos < end))
+                    ? 1
+                    : 0;
+            if (flush_keep_idx.size() + extra > max_cps) {
+                std::vector<size_t> pruned;
+                pruned.push_back(flush_keep_idx.front());
+                const size_t keep_tail = max_cps > 1 + extra ? (max_cps - 1 - extra) : 0;
+                const size_t start = flush_keep_idx.size() > keep_tail ? flush_keep_idx.size() - keep_tail : 1;
+                for (size_t k = std::max<size_t>(start, 1); k < flush_keep_idx.size(); ++k) {
+                    pruned.push_back(flush_keep_idx[k]);
+                }
+                flush_keep_idx = std::move(pruned);
+            }
+        }
+        const bool append_live_end_cp =
+            need_live_end_state && (flush_keep_idx.empty() || opt_slot->marks[flush_keep_idx.back()].pos < end);
+
+        auto append_checkpoints = [&](DiskConversationSnapshot& snap, bool detach_blobs,
+                                      const std::vector<uint64_t>& reuse_skeys,
+                                      const std::optional<DiskRootStateRef>& skipped_root = std::nullopt) -> bool {
+            const size_t i_start =
+                (skipped_root && opt_slot != nullptr &&
+                 flush_keep_idx.size() + (append_live_end_cp ? 1u : 0u) > (size_t) kDiskTurnStates)
+                    ? 1u
+                    : 0u;
+            if (skipped_root) {
+                snap.checkpoints.push_back({skipped_root->pos, true, {}, skipped_root->content_key});
+            }
             if (opt_slot != nullptr) {
-                std::vector<size_t> keep_idx;
-                for (size_t i = 0; i < opt_slot->marks.size(); ++i) {
-                    if (opt_slot->marks[i].pos <= end) keep_idx.push_back(i);
-                }
-                const size_t max_cps = (size_t) (1 + kDiskTurnStates);
-                const size_t extra =
-                    (need_live_end_state && (keep_idx.empty() || opt_slot->marks[keep_idx.back()].pos < end)) ? 1 : 0;
-                if (keep_idx.size() + extra > max_cps) {
-                    std::vector<size_t> pruned;
-                    pruned.push_back(keep_idx.front());
-                    const size_t keep_tail = max_cps > 1 + extra ? (max_cps - 1 - extra) : 0;
-                    const size_t start = keep_idx.size() > keep_tail ? keep_idx.size() - keep_tail : 1;
-                    for (size_t k = std::max<size_t>(start, 1); k < keep_idx.size(); ++k) {
-                        pruned.push_back(keep_idx[k]);
+                for (size_t i = i_start; i < flush_keep_idx.size(); ++i) {
+                    const Checkpoint& m = opt_slot->marks[flush_keep_idx[i]];
+                    const bool is_root = (!skipped_root && i == 0);
+                    if (i < reuse_skeys.size() && reuse_skeys[i] != 0) {
+                        snap.checkpoints.push_back({m.pos, is_root, {}, reuse_skeys[i]});
+                        continue;
                     }
-                    keep_idx = std::move(pruned);
-                }
-                for (size_t i = 0; i < keep_idx.size(); ++i) {
-                    const Checkpoint& m = opt_slot->marks[keep_idx[i]];
                     DiskByteSource bs;
                     if (detach_blobs) {
                         bs = detach_blob(m.state);
@@ -8281,21 +10387,139 @@ private:
                         bs = DiskByteSource::from_raw(m.state->data(), sb);
                     }
                     if (!bs.read) return false;
-                    snap.checkpoints.push_back({m.pos, i == 0, std::move(bs)});
+                    snap.checkpoints.push_back({m.pos, is_root, std::move(bs), 0});
                 }
             }
-            if (need_live_end_state && (snap.checkpoints.empty() || snap.checkpoints.back().pos < end)) {
+            if (append_live_end_cp) {
                 snap.checkpoints.push_back(
-                    {end, snap.checkpoints.empty(), DiskByteSource::from_vector(end_state_vec)});
+                    {end, snap.checkpoints.empty(), DiskByteSource::from_vector(end_state_vec), 0});
             }
             return !snap.checkpoints.empty() && snap.checkpoints.back().pos == end;
         };
+
+        // Direct-mount read-only split-section flush (zero KV RAM copy, preserves live engine state).
+        if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+            if (use_dm_flush) {
+                const size_t kv_blk_b = e_.disk_kv_block_bytes();
+                const size_t idx_blk_b = e_.disk_idx_block_bytes();
+                const int cold_layers = e_.disk_kv_cold_layers();
+                const size_t cold_rstride = e_.disk_kv_cold_row_stride();
+                e_.sync_disk_kv_cold();
+                std::string err;
+                for (int pass = 0; pass < 2; ++pass) {
+                    const bool allow_existing = (pass == 0);
+                    bool used_existing = false;
+                    const int64_t first_kept_pos =
+                        (opt_slot && !flush_keep_idx.empty()) ? opt_slot->marks[flush_keep_idx.front()].pos : end;
+                    const auto skipped_root =
+                        opt_slot ? usable_disk_root_ref(*opt_slot, cut_tokens, end, first_kept_pos, allow_existing)
+                                 : std::nullopt;
+                    if (skipped_root) used_existing = true;
+                    std::vector<uint64_t> reuse_skeys(flush_keep_idx.size(), 0);
+                    for (size_t i = 0; i < flush_keep_idx.size(); ++i) {
+                        if (allow_existing && opt_slot) {
+                            const int64_t cpos = opt_slot->marks[flush_keep_idx[i]].pos;
+                            const uint64_t cp_pfx =
+                                disk_prefix_key(cut_tokens.data(), (size_t) cpos, disk_->identity());
+                            const uint64_t skey = find_disk_state_key(*opt_slot, cpos, cp_pfx);
+                            if (skey != 0) {
+                                reuse_skeys[i] = skey;
+                                used_existing = true;
+                            }
+                        }
+                    }
+                    std::vector<uint64_t> reuse_keys((size_t) nb, 0);
+                    bool need_full_block_stage = false;
+                    for (int64_t b = 0; b < nb; ++b) {
+                        if (allow_existing && opt_slot && (size_t) b < opt_slot->disk_blocks.size()) {
+                            const uint64_t pfx = disk_prefix_key(
+                                cut_tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
+                            if (opt_slot->disk_blocks[(size_t) b].first == pfx &&
+                                disk_->has_block_format(opt_slot->disk_blocks[(size_t) b].second, /*want_split=*/true)) {
+                                reuse_keys[(size_t) b] = opt_slot->disk_blocks[(size_t) b].second;
+                                used_existing = true;
+                                continue;
+                            }
+                        }
+                        need_full_block_stage = true;
+                    }
+                    DiskConversationSnapshot direct;
+                    direct.tokens = cut_tokens;
+                    direct.prompt_tokens = std::min(prompt_tokens, end);
+                    direct.row_bytes = rb;
+                    direct.state_bytes = sb;
+                    direct.kv_block_bytes = kv_blk_b;
+                    direct.idx_block_bytes = idx_blk_b;
+                    direct.kv_cold_layers = (int32_t) cold_layers;
+                    direct.kv_cold_row_stride = cold_rstride;
+                    if (!append_checkpoints(direct, /*detach_blobs=*/false, reuse_skeys, skipped_root)) return false;
+
+                    auto idx_stage =
+                        std::make_shared<DiskHostBuffer>(need_full_block_stage ? idx_blk_b : 0, false);
+                    if (!idx_stage->ptr && need_full_block_stage && idx_blk_b > 0) return false;
+                    auto idx_staged_blk = std::make_shared<int64_t>(-1);
+                    direct.blocks.reserve((size_t) nb);
+                    for (int64_t b = 0; b < nb; ++b) {
+                        DiskBlockSnapshot blk;
+                        blk.block_index = b;
+                        blk.kv_is_ram_resident = false;
+                        if (reuse_keys[(size_t) b] != 0) {
+                            blk.existing_key = reuse_keys[(size_t) b];
+                        } else {
+                            blk.kv_data.size = kv_blk_b;
+                            blk.kv_data.read = [this, b](uint64_t off, uint8_t* dst, uint64_t len_b) -> bool {
+                                return e_.read_disk_kv_block(b, off, dst, len_b);
+                            };
+                            blk.idx_data.size = idx_blk_b;
+                            blk.idx_data.read = [this, idx_stage, idx_staged_blk, b, idx_blk_b](
+                                                    uint64_t off, uint8_t* dst, uint64_t len_b) -> bool {
+                                if (*idx_staged_blk != b) {
+                                    e_.save_disk_idx_block(b, idx_stage->data());
+                                    *idx_staged_blk = b;
+                                }
+                                if (off > idx_blk_b || len_b > idx_blk_b - off) return false;
+                                if (len_b > 0) std::memcpy(dst, idx_stage->data() + off, (size_t) len_b);
+                                return true;
+                            };
+                        }
+                        direct.blocks.push_back(std::move(blk));
+                    }
+                    if (tail_n > 0) {
+                        auto tail_stage = std::make_shared<DiskHostBuffer>((size_t) tail_n * rb, false);
+                        if (!tail_stage->ptr) return false;
+                        auto tail_loaded = std::make_shared<bool>(false);
+                        DiskByteSource tbs;
+                        tbs.size = (uint64_t) tail_n * rb;
+                        tbs.read = [this, tail_stage, tail_loaded, tail_from, tail_n, rb](
+                                       uint64_t off, uint8_t* dst, uint64_t len_b) -> bool {
+                            if (!*tail_loaded) {
+                                e_.save_rows(tail_from, tail_n, tail_stage->data());
+                                *tail_loaded = true;
+                            }
+                            const uint64_t total = (uint64_t) tail_n * rb;
+                            if (off > total || len_b > total - off) return false;
+                            if (len_b > 0) std::memcpy(dst, tail_stage->data() + off, (size_t) len_b);
+                            return true;
+                        };
+                        direct.tail_spans.push_back({tail_from, tail_n, tail_n, std::move(tbs)});
+                    }
+                    if (disk_->write(direct, err)) {
+                        if (opt_slot) sync_slot_disk_keys(*opt_slot, cut_tokens);
+                        say_disk("parked", end, t0, slots_.size(), " (disk, flush streamed dm)");
+                        return true;
+                    }
+                    if (pass == 0 && !used_existing) break;
+                }
+                return false;
+            }
+        }
 
         auto find_ram_block = [&](int64_t block_idx) -> const Rows* {
             if (!opt_slot) return nullptr;
             const int64_t row0 = block_idx * kDiskBlockCells;
             for (const Rows& r : opt_slot->rows) {
-                if (r.first == row0 && r.count == kDiskBlockCells && r.keep == kDiskBlockCells) return &r;
+                if (!r.flat_pinned && r.first == row0 && r.count == kDiskBlockCells && r.keep == kDiskBlockCells)
+                    return &r;
             }
             return nullptr;
         };
@@ -8303,36 +10527,46 @@ private:
         // 1. Try fast non-blocking async queue first when host RAM admission allows (avoid multi-GiB RAM spikes
         //    on tight hosts by falling straight through to the single-4096-cell streamed direct write below).
         for (int pass = 0; pass < 2; ++pass) {
-            uint64_t ram_need = (uint64_t) end * sizeof(int32_t) + (uint64_t) kept_cp_count * sb +
-                                (uint64_t) tail_n * rb;
+            const bool allow_existing = (pass == 0);
+            bool used_existing = false;
+            uint64_t ram_need = (uint64_t) end * sizeof(int32_t) + (uint64_t) tail_n * rb +
+                                (append_live_end_cp ? (uint64_t) sb : 0ull);
+            std::vector<uint64_t> reuse_skeys(flush_keep_idx.size(), 0);
+            for (size_t i = 0; i < flush_keep_idx.size(); ++i) {
+                const int64_t cpos = opt_slot->marks[flush_keep_idx[i]].pos;
+                if (allow_existing && opt_slot) {
+                    const uint64_t cp_pfx = disk_prefix_key(cut_tokens.data(), (size_t) cpos, disk_->identity());
+                    const uint64_t skey = find_disk_state_key(*opt_slot, cpos, cp_pfx);
+                    if (skey != 0) {
+                        reuse_skeys[i] = skey;
+                        used_existing = true;
+                        continue;
+                    }
+                }
+                ram_need += sb;
+            }
             std::vector<uint64_t> reuse_keys((size_t) nb, 0);
             for (int64_t b = 0; b < nb; ++b) {
-                if (pass == 0 && opt_slot && (size_t) b < opt_slot->disk_blocks.size()) {
+                if (allow_existing && opt_slot && (size_t) b < opt_slot->disk_blocks.size()) {
                     const uint64_t pfx =
                         disk_prefix_key(cut_tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
                     if (opt_slot->disk_blocks[(size_t) b].first == pfx &&
-                        disk_->has_block(opt_slot->disk_blocks[(size_t) b].second)) {
+                        disk_->has_block_format(opt_slot->disk_blocks[(size_t) b].second, /*want_split=*/false)) {
                         reuse_keys[(size_t) b] = opt_slot->disk_blocks[(size_t) b].second;
+                        used_existing = true;
                         continue;
                     }
                 }
                 ram_need += (uint64_t) kDiskBlockCells * rb;
             }
-            bool async_ram_ok = disk_->takes(ram_need, qcap);
-            if (async_ram_ok && o_.admit && !o_.admit((size_t) std::min<uint64_t>(ram_need, SIZE_MAX))) {
-                async_ram_ok = false;
-            }
-            if (async_ram_ok && o_.available) {
-                if (const auto avail = o_.available(); avail && ram_need >= *avail) async_ram_ok = false;
-            }
-            if (!async_ram_ok) break;
+            if (!async_disk_ram_ok(ram_need, qcap)) break;
 
             DiskConversationSnapshot snap;
             snap.tokens = cut_tokens;
             snap.prompt_tokens = std::min(prompt_tokens, end);
             snap.row_bytes = rb;
             snap.state_bytes = sb;
-            if (!append_checkpoints(snap, /*detach_blobs=*/true)) break;
+            if (!append_checkpoints(snap, /*detach_blobs=*/true, reuse_skeys)) break;
 
             bool ok_blocks = true;
             snap.blocks.reserve((size_t) nb);
@@ -8369,54 +10603,91 @@ private:
                 say_disk("parked", end, t0, slots_.size(), " (disk, flush async)");
                 return true;
             }
-            if (pass == 0 && (!opt_slot || opt_slot->disk_blocks.empty())) break;
+            if (pass == 0 && !used_existing) break;
         }
 
         // 2. Fallback: streamed direct write using a single reusable 4096-cell staging buffer.
         if (!disk_->may_take(est_disk)) return false;
-        DiskConversationSnapshot direct;
-        direct.tokens = std::move(cut_tokens);
-        direct.prompt_tokens = std::min(prompt_tokens, end);
-        direct.row_bytes = rb;
-        direct.state_bytes = sb;
-        if (!append_checkpoints(direct, /*detach_blobs=*/false)) return false;
-
-        auto single_stage = std::make_shared<DiskHostBuffer>(
-            (size_t) std::max<int64_t>(nb > 0 ? kDiskBlockCells : 0, tail_n) * rb, false);
-        if (!single_stage->ptr && (nb > 0 || tail_n > 0)) return false;
-        auto staged_from = std::make_shared<int64_t>(-1);
-        auto make_engine_source = [&](int64_t row_first, int64_t row_count) -> DiskByteSource {
-            DiskByteSource bs;
-            bs.size = (uint64_t) row_count * rb;
-            bs.read = [this, single_stage, staged_from, row_first, row_count, rb](uint64_t off, uint8_t* dst,
-                                                                                  uint64_t len_b) -> bool {
-                if (*staged_from != row_first) {
-                    e_.save_rows(row_first, row_count, single_stage->data());
-                    *staged_from = row_first;
-                }
-                const uint64_t total = (uint64_t) row_count * rb;
-                if (off > total || len_b > total - off) return false;
-                if (len_b > 0) std::memcpy(dst, single_stage->data() + off, (size_t) len_b);
-                return true;
-            };
-            return bs;
-        };
-        for (int64_t b = 0; b < nb; ++b) {
-            direct.blocks.push_back({b, 0, make_engine_source(b * kDiskBlockCells, kDiskBlockCells)});
-        }
-        if (tail_n > 0) {
-            direct.tail_spans.push_back({tail_from, tail_n, tail_n, make_engine_source(tail_from, tail_n)});
-        }
         std::string err;
-        if (disk_->write(direct, err)) {
-            say_disk("parked", end, t0, slots_.size(), " (disk, flush streamed)");
-            return true;
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool allow_existing = (pass == 0);
+            bool used_existing = false;
+            std::vector<uint64_t> reuse_skeys(flush_keep_idx.size(), 0);
+            for (size_t i = 0; i < flush_keep_idx.size(); ++i) {
+                if (allow_existing && opt_slot) {
+                    const int64_t cpos = opt_slot->marks[flush_keep_idx[i]].pos;
+                    const uint64_t cp_pfx = disk_prefix_key(cut_tokens.data(), (size_t) cpos, disk_->identity());
+                    const uint64_t skey = find_disk_state_key(*opt_slot, cpos, cp_pfx);
+                    if (skey != 0) {
+                        reuse_skeys[i] = skey;
+                        used_existing = true;
+                    }
+                }
+            }
+            std::vector<uint64_t> reuse_keys((size_t) nb, 0);
+            bool need_full_block_stage = false;
+            for (int64_t b = 0; b < nb; ++b) {
+                if (allow_existing && opt_slot && (size_t) b < opt_slot->disk_blocks.size()) {
+                    const uint64_t pfx =
+                        disk_prefix_key(cut_tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
+                    if (opt_slot->disk_blocks[(size_t) b].first == pfx &&
+                        disk_->has_block_format(opt_slot->disk_blocks[(size_t) b].second, /*want_split=*/false)) {
+                        reuse_keys[(size_t) b] = opt_slot->disk_blocks[(size_t) b].second;
+                        used_existing = true;
+                        continue;
+                    }
+                }
+                need_full_block_stage = true;
+            }
+            DiskConversationSnapshot direct;
+            direct.tokens = cut_tokens;
+            direct.prompt_tokens = std::min(prompt_tokens, end);
+            direct.row_bytes = rb;
+            direct.state_bytes = sb;
+            if (!append_checkpoints(direct, /*detach_blobs=*/false, reuse_skeys)) return false;
+
+            const int64_t stage_rows = std::max<int64_t>(need_full_block_stage ? kDiskBlockCells : 0, tail_n);
+            auto single_stage = std::make_shared<DiskHostBuffer>((size_t) stage_rows * rb, false);
+            if (!single_stage->ptr && stage_rows > 0) return false;
+            auto staged_from = std::make_shared<int64_t>(-1);
+            auto make_engine_source = [&](int64_t row_first, int64_t row_count) -> DiskByteSource {
+                DiskByteSource bs;
+                bs.size = (uint64_t) row_count * rb;
+                bs.read = [this, single_stage, staged_from, row_first, row_count, rb](uint64_t off, uint8_t* dst,
+                                                                                      uint64_t len_b) -> bool {
+                    if (*staged_from != row_first) {
+                        e_.save_rows(row_first, row_count, single_stage->data());
+                        *staged_from = row_first;
+                    }
+                    const uint64_t total = (uint64_t) row_count * rb;
+                    if (off > total || len_b > total - off) return false;
+                    if (len_b > 0) std::memcpy(dst, single_stage->data() + off, (size_t) len_b);
+                    return true;
+                };
+                return bs;
+            };
+            direct.blocks.reserve((size_t) nb);
+            for (int64_t b = 0; b < nb; ++b) {
+                if (reuse_keys[(size_t) b] != 0) {
+                    direct.blocks.push_back({b, reuse_keys[(size_t) b], {}});
+                } else {
+                    direct.blocks.push_back({b, 0, make_engine_source(b * kDiskBlockCells, kDiskBlockCells)});
+                }
+            }
+            if (tail_n > 0) {
+                direct.tail_spans.push_back({tail_from, tail_n, tail_n, make_engine_source(tail_from, tail_n)});
+            }
+            if (disk_->write(direct, err)) {
+                if (opt_slot) sync_slot_disk_keys(*opt_slot, cut_tokens);
+                say_disk("parked", end, t0, slots_.size(), " (disk, flush streamed)");
+                return true;
+            }
+            if (pass == 0 && !used_existing) break;
         }
         return false;
     }
 
     int64_t restore_from_disk(const DiskMatch& dm) {
-        const Clock::time_point t0 = Clock::now();
         if (!ephemeral_guard_) disk_->touch(dm);
         if (multi_gpu_enabled()) {
             const auto [s_idx, phys] = acquire_gpu_slot_for_new_conv(slots_.size());
@@ -8424,7 +10695,7 @@ private:
             cur_ = s_idx;
             bind_seq(phys);
         } else if (!cur().seq.empty()) {
-            if (park(slots_.size(), nullptr, true)) {
+            if (park(slots_.size(), nullptr, true, 0, /*allow_detach_kv_cold=*/true)) {
                 const size_t old = cur_;
                 detach_gpu_from_slot(old);
                 cur_ = take(old);
@@ -8434,34 +10705,88 @@ private:
             }
         }
         if (ephemeral_guard_) disk_->touch(dm);
+        // Start restore timer AFTER park() completes so park and restore wall times are not conflated.
+        const Clock::time_point t_restore = Clock::now();
         clear_slot_keep_gpu(cur_);
         e_.reset();
+
+        DiskLoadOptions load_opts;
+        if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+            if (e_.supports_disk_kv_direct_mount()) {
+                load_opts.skip_root_cp = true;
+                load_opts.direct_mount_kv = true;
+                load_opts.expect_kv_block_bytes = e_.disk_kv_block_bytes();
+                load_opts.expect_idx_block_bytes = e_.disk_idx_block_bytes();
+                load_opts.kv_layer_stride = (int64_t) ((uint64_t) kDiskBlockCells * e_.disk_kv_cold_row_stride());
+            }
+        }
 
         DiskRestoreResult res;
         std::string err;
         std::string load_err;
-        const bool ok = disk_->load_streamed(
-            dm, res,
-            [&](int64_t from, int64_t count, int64_t first, int64_t n, const uint8_t* data) -> bool {
-                try {
-                    e_.load_rows(data, from, count, first, n);
-                    return true;
-                } catch (const std::exception& e) {
-                    if (o_.recoverable_load_error && o_.recoverable_load_error(e)) {
-                        load_err = e.what();
-                        return false;
+        double row_sink_ms = 0.0;
+        const Clock::time_point t_stream0 = Clock::now();
+        bool ok = false;
+        {
+            DiskConversationStore::ScopedWritePause write_pause(disk_.get());
+            LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
+            ok = disk_->load_streamed(
+                dm, res,
+                [&](int64_t from, int64_t count, int64_t first, int64_t n, const uint8_t* data) -> bool {
+                    try {
+                        const Clock::time_point st0 = Clock::now();
+                        e_.load_rows(data, from, count, first, n);
+                        row_sink_ms += std::chrono::duration<double, std::milli>(Clock::now() - st0).count();
+                        return true;
+                    } catch (const std::exception& e) {
+                        if (o_.recoverable_load_error && o_.recoverable_load_error(e)) {
+                            load_err = e.what();
+                            return false;
+                        }
+                        throw;
                     }
-                    throw;
+                },
+                err, load_opts);
+            if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
+                if (ok && res.direct_mounted) {
+                    try {
+                        const Clock::time_point st0 = Clock::now();
+                        e_.mount_kv_cold_blocks(std::move(res.mounted_blocks));
+                        for (size_t b = 0; b < res.idx_blocks.size(); ++b) {
+                            e_.load_disk_idx_block((int64_t) b, res.idx_blocks[b].data());
+                        }
+                        row_sink_ms += std::chrono::duration<double, std::milli>(Clock::now() - st0).count();
+                    } catch (const std::exception& e) {
+                        e_.unmount_kv_cold_blocks();
+                        if (o_.recoverable_load_error && o_.recoverable_load_error(e)) {
+                            load_err = e.what();
+                            ok = false;
+                        } else {
+                            throw;
+                        }
+                    }
                 }
-            },
-            err);
+            }
+            load_batch.finish(false);
+        }
+        const double load_streamed_ms =
+            std::chrono::duration<double, std::milli>(Clock::now() - t_stream0).count();
+        const double read_ms = std::max(0.0, load_streamed_ms - row_sink_ms);
         if (!ok || res.match_state.size() != e_.state_bytes()) {
+            if constexpr (detail::HasDiskKvDirectMountApi<E>::value) e_.unmount_kv_cold_blocks();
             e_.reset();
             const std::string& msg = !load_err.empty() ? load_err : err;
             if (o_.log && !msg.empty()) std::fprintf(o_.log, "strata-poly: %s\n", msg.c_str());
             return 0;
         }
-        e_.load_state(res.match_state.data(), dm.tokens);
+        const Clock::time_point t_state0 = Clock::now();
+        try {
+            timed_load_state(res.match_state.data(), dm.tokens);
+        } catch (...) {
+            if constexpr (detail::HasDiskKvDirectMountApi<E>::value) e_.unmount_kv_cold_blocks();
+            throw;
+        }
+        const double state_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_state0).count();
 
         Slot in;
         in.seq = std::move(res.tokens);
@@ -8487,6 +10812,16 @@ private:
                 for (const Checkpoint& m : in.marks) pos.push_back(m.pos);
                 in.marks.erase(in.marks.begin() + (std::ptrdiff_t) drop_of(pos));
             }
+            for (const auto& cp : res.checkpoints) {
+                if (cp.content_key != 0 && has_mark(in, cp.pos)) {
+                    in.disk_states.push_back({cp.pos, cp.prefix_key, cp.content_key});
+                }
+            }
+            if (res.skipped_root && res.skipped_root->content_key != 0) {
+                in.disk_root_ref = res.skipped_root;
+                in.disk_states.push_back(
+                    {res.skipped_root->pos, res.skipped_root->prefix_key, res.skipped_root->content_key});
+            }
         }
         for (const auto& blk : res.blocks) {
             if ((size_t) blk.block_index == in.disk_blocks.size()) {
@@ -8495,7 +10830,10 @@ private:
         }
         assign_slot_keep_gpu(cur_, std::move(in));
         cur_fresh_ = true;
-        say_disk("restored", dm.tokens, t0, slots_.size(), " (disk)");
+        char note_buf[128];
+        std::snprintf(note_buf, sizeof(note_buf), " (disk%s: read=%.1fms sink=%.1fms state=%.1fms)",
+                      res.direct_mounted ? ", dm" : "", read_ms, row_sink_ms, state_ms);
+        say_disk("restored", dm.tokens, t_restore, slots_.size(), note_buf);
         return dm.tokens;
     }
 #endif
@@ -8588,15 +10926,72 @@ private:
         AutoPrefixPruneGuard& operator=(const AutoPrefixPruneGuard&) = delete;
     };
 
+    struct LoadRowsBatchGuard {
+        E& e;
+        bool active = false;
+        bool commit_hot_ring = false;
+        explicit LoadRowsBatchGuard(E& eng, bool commit_on_exit = false)
+            : e(eng), commit_hot_ring(commit_on_exit) {
+            if constexpr (detail::HasLoadRowsBatchApi<E>::value) {
+                e.begin_load_rows();
+                active = true;
+            }
+        }
+        void finish(bool commit) {
+            if (!active) return;
+            active = false;
+            if constexpr (detail::HasLoadRowsBatchApi<E>::value) {
+                e.end_load_rows(commit);
+            }
+        }
+        ~LoadRowsBatchGuard() noexcept {
+            if (!active) return;
+            active = false;
+            if constexpr (detail::HasLoadRowsBatchApi<E>::value) {
+                try {
+                    e.end_load_rows(std::uncaught_exceptions() > 0 ? false : commit_hot_ring);
+                } catch (...) {
+                }
+            }
+        }
+        LoadRowsBatchGuard(const LoadRowsBatchGuard&) = delete;
+        LoadRowsBatchGuard& operator=(const LoadRowsBatchGuard&) = delete;
+    };
+
+    void load_row_slice(const Rows& r, int64_t a, int64_t n) {
+        if (n <= 0) return;
+        const uint8_t* ptr = r.blob ? r.blob->data() : nullptr;
+        if (r.flat_pinned) {
+            if constexpr (detail::HasPinnedParkApi<E>::value) {
+                if (!ptr || !e_.load_rows_flat_pinned(ptr, r.first, r.count, a, n))
+                    throw std::runtime_error("load_rows_flat_pinned failed");
+                return;
+            } else {
+                throw std::runtime_error("load_rows_flat_pinned unsupported");
+            }
+        }
+        e_.load_rows(ptr, r.first, r.count, a, n);
+    }
+
+    void timed_load_state(const uint8_t* ptr, int64_t pos) {
+        const Clock::time_point lt0 = Clock::now();
+        e_.load_state(ptr, pos);
+        last_trace_.gdn_restore_ms += std::chrono::duration<double, std::milli>(Clock::now() - lt0).count();
+    }
+
     int64_t prefix_ = -1;           // prefix_at()'s place in the prompt being read; -1: none
     int64_t fork_ = -1;             // dynamic Radix fork-point checkpoint armed by resume(); -1: none
+    int64_t split_mark_ = -1;       // one-shot BCO cold-prefix split checkpoint armed by caller; -1: none
     int64_t reused_branch_ = -1;    // slots_ checkpoint branched/reused by resume() for hot-node promotion; -1: none
     int64_t tail_mark_ = -1;        // fine-grained Radix tail checkpoint (< prompt_end - 1) armed by resume(); -1: none
     int64_t tail_every_ = -1;       // nearest every-aligned checkpoint (< prompt_end - 1) protected with tail_mark_; -1: none
     bool suppress_every_ = false;   // single-pack BCO co-read: suppress periodic every/tail splits for this request only
+    bool suppress_turn_ = false;    // opt-in BCO pack-merge: suppress mid-suffix turn_ split/checkpoint for this request only
     std::vector<int64_t> extra_marks_;  // explicit client breakpoints from extra_marks(); empty when none
     BlobPtr resumed_logits_;            // cached FP32 logits from exact-match resume(..., allow_exact_logits=true)
     ResumeTrace last_trace_{};
+    bool in_resume_ = false;
+    int park_timer_depth_ = 0;
     size_t loading_slot_ = SIZE_MAX;          // slot index currently being restored via e_.load_rows()
     size_t loading_auto_prefix_ = SIZE_MAX;   // auto_prefixes_ index currently being restored via from_pinned()
     bool cur_parked_for_switch_ = false;      // true during enter()'s post-park load_rows() window
@@ -8613,6 +11008,8 @@ private:
     bool reclaiming_gpu_kv_ = false;
     int protected_gpu_seq_ = -1;
     uint64_t next_lock_gen_ = 0;
+    int64_t effective_park_vram_mib_ = -1;
+    int64_t effective_kv_cow_max_tail_ = 4096;
 };
 
 }  // namespace strata::poly

@@ -4,6 +4,7 @@
 #include "strata/poly/kernels.hpp"
 #include "temp_mmap_buf.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "sampler.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/gr_mpp_i8.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
@@ -65,7 +66,7 @@ public:
     void set_cache_bias_from_rank(int k) { opt_.cache_bias_from_rank = k; }
     void set_stage_ahead(int v) { opt_.stage_ahead = v; }
     void set_shared_ahead(bool v) { shared_ahead_ = v; }
-    void set_host_pages_dropped(bool v) { host_pages_dropped_ = v; }
+    void set_host_pages_dropped(bool v) { host_pages_dropped_.store(v, std::memory_order_relaxed); }
     void set_stage_uncached(bool v) { stage_uncached_ = v; }
     void set_kept(std::vector<uint8_t> v) { kept_ = std::move(v); }
     bool test_stage_expert_uncached(int il, size_t e) const noexcept { return stage_expert_uncached(il, e); }
@@ -1578,7 +1579,59 @@ public:
         metal_swapout_window_base_bytes_ = swapout_win_base;
     }
     uint64_t swap_prev_bytes() const { return metal_swap_prev_bytes_; }
+    uint64_t swapout_prev_bytes() const { return metal_swapout_prev_bytes_; }
     uint64_t swapout_window_base_bytes() const { return metal_swapout_window_base_bytes_; }
+    uint64_t swap_used_win_base_bytes() const { return metal_swap_used_win_base_bytes_; }
+    uint64_t comp_ops_prev_bytes() const { return metal_comp_ops_prev_bytes_; }
+    uint64_t test_aimd_rate_anchor_ms() const { return metal_aimd_rate_anchor_ms_; }
+    uint64_t test_aimd_swapout_win_start_ms() const { return metal_swapout_win_start_ms_; }
+    bool test_aimd_uma_enabled() const { return metal_aimd_uma_enabled(); }
+    void test_aimd_ensure_init() { metal_aimd_ensure_init(); }
+    size_t test_aimd_cap_bytes() const { return metal_aimd_.cap_bytes; }
+    size_t test_aimd_ssthresh_bytes() const { return metal_aimd_.ssthresh_bytes; }
+    size_t test_aimd_calm_cap_bytes() const { return metal_aimd_env_.calm_cap_bytes; }
+    size_t test_aimd_safe_floor_bytes() const { return metal_aimd_env_.safe_floor_bytes; }
+    void set_aimd_cap_for_test(size_t cap) { metal_aimd_.cap_bytes = cap; }
+    void set_aimd_baselines(uint64_t anchor_ms, uint64_t swapout, uint64_t swapout_win_base,
+                            uint64_t comp_ops, uint64_t decomp_ops, uint64_t comp_pool,
+                            uint64_t proc_fp, uint64_t swap_used = UINT64_MAX,
+                            uint64_t swap_used_win_base = UINT64_MAX) {
+        metal_aimd_rate_anchor_ms_ = anchor_ms;
+        metal_swapout_win_start_ms_ = anchor_ms;
+        metal_swapout_prev_bytes_ = swapout;
+        metal_swapout_window_base_bytes_ = swapout_win_base;
+        if (swap_used != UINT64_MAX) {
+            metal_swap_prev_bytes_ = swap_used;
+            metal_swap_low_bytes_ = swap_used;
+            metal_swap_used_win_base_bytes_ =
+                (swap_used_win_base != UINT64_MAX) ? swap_used_win_base : swap_used;
+        }
+        metal_comp_ops_prev_bytes_ = comp_ops;
+        metal_decomp_ops_prev_bytes_ = decomp_ops;
+        metal_comp_pool_prev_bytes_ = comp_pool;
+        metal_proc_fp_prev_bytes_ = proc_fp;
+        metal_proc_fp_low_bytes_ = proc_fp;
+        metal_aimd_was_unwired_idle_ = false;
+    }
+    size_t test_evictable_cache_bytes() const { return metal_evictable_cache_bytes(); }
+    bool test_mind_memory(bool allow_grow, bool mid_gen) { return metal_mind_memory(allow_grow, mid_gen); }
+    MetalHeadroomBreakdown test_headroom_breakdown(bool for_kv_admission) {
+        return metal_host_headroom_breakdown(for_kv_admission);
+    }
+    void set_planar_q6_n8_for_test(bool on) {
+        if (layers_.empty()) layers_.resize(1);
+        layers_[0].planar_q6_n8 = on;
+    }
+    void set_reseed_test_cfg(bool uncached, int inplace_env, uint64_t min_free_bytes) {
+        pool_uncached_ = uncached;
+        metal_pool_reseed_inplace_env_ = inplace_env;
+        host_min_free_bytes_ = min_free_bytes;
+    }
+    void test_rekeep() { rekeep(); }
+    void test_pool_reseed() { pool_reseed(); }
+    bool test_rekeep_backed_off() const { return rekeep_backed_off_; }
+    const char* test_rekeep_backoff_reason() const { return rekeep_backoff_reason_; }
+    uint64_t test_pool_reseed_skips() const { return pool_reseed_skips_; }
     void set_end_read_unclamp_env(int v) { metal_end_read_unclamp_env_ = v; }
     void add_mock_cache_bytes(size_t delta) { metal_cache_bytes_ += delta; }
     bool mock_resize_noop = false;
@@ -2474,9 +2527,19 @@ void test_metal_end_read_reclaim() {
                 "pageable h_res_buf_ releases 0 Metal bytes and must not trigger Metal refill");
     }
 
-    // 9a. STRATA_METAL_END_READ_UNCLAMP=0 rollback (16 GiB) and >18 GiB default (24 GiB) clamp strictly to
-    //     held + freed_prompt even when unrelated headroom is much larger.
+    // 9a. STRATA_METAL_END_READ_UNCLAMP=0 rollback (16 GiB) and ungraduated >18 GiB default (24 GiB M3 Pro)
+    //     clamp strictly to held + freed_prompt even when unrelated headroom is much larger.
     for (int mode = 0; mode < 2; ++mode) {
+        namespace md = strata::poly::metal_detail;
+        md::MetalHwTopo m3_pro_24g{};
+        m3_pro_24g.is_apple10 = false;
+        m3_pro_24g.gpu_gen = 15;
+        m3_pro_24g.gpu_cores = 14;
+        m3_pro_24g.host_ram_bytes = uint64_t(24) << 30;
+        struct TopoReset {
+            ~TopoReset() { md::set_hw_topo_override_for_test(nullptr); }
+        } topo_reset;
+        if (mode == 1) md::set_hw_topo_override_for_test(&m3_pro_24g);
         MetalCoverBudgetTestEngine eng;
         eng.mock_total_ram = mode == 0 ? (uint64_t(16) << 30) : (uint64_t(24) << 30);
         eng.set_end_read_unclamp_env(mode == 0 ? 0 : -1);
@@ -2801,21 +2864,27 @@ void test_metal_end_read_reclaim() {
             eng.attach_mock_prompt_h_res(freed_bytes);
         };
 
-        // 17a. Unset, "0", and invalid values keep exact legacy veto under swap_growing=true.
-        for (const char* v : {static_cast<const char*>(nullptr), "0", "invalid"}) {
-            if (v) setenv(kSwapReclaimEnv, v, 1);
-            else unsetenv(kSwapReclaimEnv);
-            MetalCoverBudgetTestEngine eng;
-            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
-                                                 strata::poly::kMetalVmPressureWarn, 200 * MiB};
-            setup_swap_eng(eng, kFreed1117, vm);
+        // 17a. With autotune=0 (baseline tier), unset, "0", and invalid values keep exact legacy veto under swap_growing=true.
+        {
+            struct AutotuneOffGuard {
+                AutotuneOffGuard() { strata::poly::metal_detail::set_metal_autotune_override_for_test(0); }
+                ~AutotuneOffGuard() { strata::poly::metal_detail::set_metal_autotune_override_for_test(-1); }
+            } at_guard;
+            for (const char* v : {static_cast<const char*>(nullptr), "0", "invalid"}) {
+                if (v) setenv(kSwapReclaimEnv, v, 1);
+                else unsetenv(kSwapReclaimEnv);
+                MetalCoverBudgetTestEngine eng;
+                const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                     strata::poly::kMetalVmPressureWarn, 200 * MiB};
+                setup_swap_eng(eng, kFreed1117, vm);
 
-            eng.end_read();
-            require(!eng.has_h_res(), "17a: blocked end_read() must still free prompt buffers");
-            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
-                    "17a: STRATA_METAL_END_READ_SWAP_RECLAIM unset/0/invalid must keep legacy swap_growing veto");
-            require(eng.swap_prev_bytes() == 4 * GiB && eng.swapout_window_base_bytes() == 100 * MiB,
-                    "17a: blocked end_read() must preserve VM swap baseline");
+                eng.end_read();
+                require(!eng.has_h_res(), "17a: blocked end_read() must still free prompt buffers");
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17a: STRATA_METAL_END_READ_SWAP_RECLAIM unset/0/invalid must keep legacy swap_growing veto");
+                require(eng.swap_prev_bytes() == 4 * GiB && eng.swapout_window_base_bytes() == 100 * MiB,
+                        "17a: blocked end_read() must preserve VM swap baseline");
+            }
         }
 
         // 17b. =1 with swap_growing=true and 1117 MiB freed grows strictly within net-negative cap and refreshes VM baseline.
@@ -2975,9 +3044,580 @@ void test_metal_end_read_reclaim() {
             require(eng.vm_stats_calls == 4,
                     "17j: settled CRITICAL at swap ceiling must skip metal_compute_target_cache_bytes()");
         }
+
+        // 17k. Tier-default graduation strictly on apple9-m4-16g under autotune=1, with explicit =0 / autotune=0
+        //      rollback and zero extrapolation to apple9-m3-24g.
+        {
+            namespace md = strata::poly::metal_detail;
+            struct TopoAutotuneGuard {
+                TopoAutotuneGuard() { md::set_metal_m3_broad_opt_override_for_test(0); }
+                ~TopoAutotuneGuard() {
+                    md::set_hw_topo_override_for_test(nullptr);
+                    md::set_metal_autotune_override_for_test(-1);
+                    md::set_metal_m3_broad_opt_override_for_test(-1);
+                }
+            } topo_guard;
+
+            md::MetalHwTopo m4_16g{};
+            m4_16g.is_apple10 = false;
+            m4_16g.gpu_gen = 16;
+            m4_16g.gpu_cores = 10;
+            m4_16g.host_ram_bytes = 16 * GiB;
+
+            md::MetalHwTopo m3_24g{};
+            m3_24g.is_apple10 = false;
+            m3_24g.gpu_gen = 15;
+            m3_24g.gpu_cores = 10;
+            m3_24g.host_ram_bytes = 24 * GiB;
+
+            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                 strata::poly::kMetalVmPressureWarn, 200 * MiB};
+
+            // (i) Unset env on m4_16g with autotune=1 enables swap-reclaim cleanly.
+            unsetenv(kSwapReclaimEnv);
+            md::set_hw_topo_override_for_test(&m4_16g);
+            md::set_metal_autotune_override_for_test(1);
+            {
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kExpectedGrow1117 &&
+                            eng.cache_bytes() == kHeld + kExpectedGrow1117,
+                        "17k: unset STRATA_METAL_END_READ_SWAP_RECLAIM on m4_16g (autotune=1) must enable reclaim");
+            }
+
+            // (ii) Explicit =0 (and invalid) overrides m4_16g tier default back to legacy veto.
+            for (const char* off_v : {"0", "invalid"}) {
+                setenv(kSwapReclaimEnv, off_v, 1);
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17k: explicit STRATA_METAL_END_READ_SWAP_RECLAIM=0/invalid must disable reclaim on m4_16g");
+            }
+
+            // (iii) autotune=0 disables tier default on m4_16g when env is unset.
+            unsetenv(kSwapReclaimEnv);
+            md::set_metal_autotune_override_for_test(0);
+            {
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17k: autotune=0 must disable swap-reclaim on m4_16g when env is unset");
+            }
+
+            // (iv) m3_24g with autotune=1 and unset env graduates swap-reclaim ON; explicit =0 / autotune=0 roll back.
+            md::set_hw_topo_override_for_test(&m3_24g);
+            md::set_metal_autotune_override_for_test(1);
+            {
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kExpectedGrow1117 &&
+                            eng.cache_bytes() == kHeld + kExpectedGrow1117,
+                        "17k: unset STRATA_METAL_END_READ_SWAP_RECLAIM on m3_24g (autotune=1) must enable reclaim");
+            }
+            for (const char* off_v : {"0", "invalid"}) {
+                setenv(kSwapReclaimEnv, off_v, 1);
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17k: explicit STRATA_METAL_END_READ_SWAP_RECLAIM=0/invalid must disable reclaim on m3_24g");
+            }
+            unsetenv(kSwapReclaimEnv);
+            md::set_metal_autotune_override_for_test(0);
+            {
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17k: autotune=0 must disable swap-reclaim on m3_24g when env is unset");
+            }
+
+            // (v) Layer 1 apple9-stream-base (m3_pro_14c_24g) enables swap-reclaim, while non-streaming
+            //     apple9-base (m4_pro_20c_48g), Apple8 (M2), and Apple11 keep legacy veto!
+            md::MetalHwTopo m3_pro_14c_24g{};
+            m3_pro_14c_24g.is_apple10 = false;
+            m3_pro_14c_24g.gpu_gen = 15;
+            m3_pro_14c_24g.gpu_cores = 14;
+            m3_pro_14c_24g.host_ram_bytes = 24 * GiB;
+            md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
+            md::set_metal_autotune_override_for_test(1);
+            {
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kExpectedGrow1117 &&
+                            eng.cache_bytes() == kHeld + kExpectedGrow1117,
+                        "17k: m3_pro_14c_24g (apple9-stream-base) with unset swap-reclaim must enable reclaim");
+            }
+            md::MetalHwTopo m4_pro_20c_48g{};
+            m4_pro_20c_48g.is_apple10 = false;
+            m4_pro_20c_48g.gpu_gen = 16;
+            m4_pro_20c_48g.gpu_cores = 20;
+            m4_pro_20c_48g.host_ram_bytes = 48 * GiB;
+            md::MetalHwTopo m2_10c_24g{};
+            m2_10c_24g.is_apple10 = false;
+            m2_10c_24g.gpu_gen = 14;
+            m2_10c_24g.gpu_cores = 10;
+            m2_10c_24g.host_ram_bytes = 24 * GiB;
+            md::MetalHwTopo m6_12c_24g{};
+            m6_12c_24g.is_apple10 = true;
+            m6_12c_24g.is_apple11 = true;
+            m6_12c_24g.gpu_gen = 18;
+            m6_12c_24g.gpu_cores = 12;
+            m6_12c_24g.host_ram_bytes = 24 * GiB;
+            for (const md::MetalHwTopo* off_t : {&m4_pro_20c_48g, &m2_10c_24g, &m6_12c_24g}) {
+                md::set_hw_topo_override_for_test(off_t);
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17k: non-streaming / Apple8 / Apple11 must keep legacy swap-reclaim veto");
+            }
+        }
     }
 #endif
     std::printf("  [PASS] test_metal_end_read_reclaim\n");
+}
+
+void test_metal_aimd_uma_engine() {
+#if defined(STRATA_GPU_METAL)
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    constexpr const char* kAimdEnv = "STRATA_METAL_AIMD_UMA";
+
+    const char* orig_env = std::getenv(kAimdEnv);
+    struct AimdEnvAutotuneGuard {
+        const char* key;
+        bool had;
+        std::string val;
+        ~AimdEnvAutotuneGuard() {
+            if (had) setenv(key, val.c_str(), 1);
+            else unsetenv(key);
+            strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+        }
+    } guard{kAimdEnv, orig_env != nullptr, orig_env ? std::string(orig_env) : std::string()};
+
+    auto make_aimd_vm = [](uint64_t wired, uint64_t comp_pool, uint64_t reclaim, uint64_t swap_used,
+                           uint32_t pressure, uint64_t swapout, uint64_t fp, uint64_t comp_ops,
+                           uint64_t decomp_ops) {
+        strata::poly::MetalVmSample vm{};
+        vm.wired_bytes = wired;
+        vm.compressor_bytes = comp_pool;
+        vm.reclaimable_bytes = reclaim;
+        vm.swap_used_bytes = swap_used;
+        vm.valid = true;
+        vm.pressure_level = pressure;
+        vm.swapout_bytes = swapout;
+        vm.proc_phys_footprint_bytes = fp;
+        vm.proc_phys_footprint_valid = true;
+        vm.compressions_bytes = comp_ops;
+        vm.decompressions_bytes = decomp_ops;
+        return vm;
+    };
+
+    // 1. Default-OFF opt-in gate + atomic STRATA_METAL_AUTOTUNE=0 rollback.
+    {
+        MetalCoverBudgetTestEngine eng;
+        strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+        unsetenv(kAimdEnv);
+        require(!eng.test_aimd_uma_enabled(), "AIMD-1: unset STRATA_METAL_AIMD_UMA must default OFF");
+        setenv(kAimdEnv, "0", 1);
+        require(!eng.test_aimd_uma_enabled(), "AIMD-1: STRATA_METAL_AIMD_UMA=0 must be OFF");
+        setenv(kAimdEnv, "1", 1);
+        require(eng.test_aimd_uma_enabled(), "AIMD-1: STRATA_METAL_AIMD_UMA=1 with autotune=1 must enable AIMD");
+        strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+        require(!eng.test_aimd_uma_enabled(),
+                "AIMD-1: STRATA_METAL_AUTOTUNE=0 must atomically disable AIMD even when STRATA_METAL_AIMD_UMA=1");
+    }
+
+    setenv(kAimdEnv, "1", 1);
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+
+    // 2. 1s idle polling comp_ops accumulation (no false Calm AI) + 500ms mid_gen heavy swapout burst shrink.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 100000;
+        eng.mock_host = 4000 * MiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 6000 * MiB, 2 * GiB,
+                                   strata::poly::kMetalVmPressureWarn, 100 * MiB, 4000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t cap0 = eng.test_aimd_cap_bytes();
+        const size_t held = std::min<size_t>(size_t(3000) * MiB, cap0 / 2);
+        const size_t non_cache = cap0 > held + size_t(600) * MiB ? cap0 - held - size_t(600) * MiB : size_t(512) * MiB;
+        eng.attach_mock_exp(held);
+        eng.mock_non_cache_metal = non_cache;
+        const uint64_t fp0 = uint64_t(non_cache + held);
+        eng.mock_vm.wired_bytes = fp0 + 200 * MiB; // active (!unwired_idle)
+        eng.mock_vm.proc_phys_footprint_bytes = fp0;
+        eng.set_aimd_baselines(100000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB, fp0, 2 * GiB, 2 * GiB);
+
+        // 1s idle polls at t+1s..t+4s adding +150 MiB/s comp_ops: rate anchor must stay pinned at 100000
+        // so accumulated comp_ops reaches Hold (>=256M) instead of resetting to Calm every second!
+        for (int sec = 1; sec <= 4; ++sec) {
+            eng.mock_now_ms = 100000 + uint64_t(sec) * 1000;
+            eng.mock_vm.compressions_bytes = 500 * MiB + uint64_t(sec) * 150 * MiB;
+            const bool did_resize = eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false);
+            require(!did_resize && eng.resizes == 0 && eng.test_aimd_cap_bytes() == cap0,
+                    "AIMD-2: 1s idle comp_ops +150 MiB/s must not trigger false Calm AI grow");
+            require(eng.test_aimd_rate_anchor_ms() == 100000,
+                    "AIMD-2: intermediate <5s poll must keep rate anchor pinned");
+        }
+        // At t+5s (dt == 5000ms): rate window rolls forward cleanly.
+        eng.mock_now_ms = 105000;
+        eng.mock_vm.compressions_bytes = 1250 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false),
+                "AIMD-2: t+5s window boundary under Hold must not resize");
+        require(eng.test_aimd_rate_anchor_ms() == 105000 && eng.comp_ops_prev_bytes() == 1250 * MiB,
+                "AIMD-2: dt>=5000ms must advance rate anchor and per-step baselines");
+
+        // 500ms mid_gen swapout burst: +150M/+120M at 105500 (Severe non-heavy -> deferred),
+        // then +300M/+240M at 106000 (heavy_severe -> immediate mid_gen shrink!).
+        eng.mock_now_ms = 105500;
+        eng.mock_vm.swapout_bytes = 250 * MiB;
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 120 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/true) && eng.resizes == 0,
+                "AIMD-2: non-heavy mid_gen swapout at 500ms must defer while preserving rate anchor");
+        require(eng.test_aimd_rate_anchor_ms() == 105000 && eng.test_aimd_cap_bytes() == cap0,
+                "AIMD-2: deferred mid_gen poll must keep rate anchor pinned");
+
+        eng.mock_now_ms = 106000;
+        eng.mock_vm.swapout_bytes = 400 * MiB; // +300 MiB > 256M
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 240 * MiB; // +240 MiB > 192M -> heavy_severe!
+        require(eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/true),
+                "AIMD-2: accumulated heavy_severe mid_gen swapout burst at 1000ms must trigger immediate shrink");
+        require(eng.resizes == 1 && eng.cache_bytes() < held && eng.test_aimd_cap_bytes() < cap0,
+                "AIMD-2: mid_gen heavy_severe burst must shrink cache and cut AIMD cap");
+        require(eng.swapout_window_base_bytes() == 400 * MiB &&
+                    eng.swap_used_win_base_bytes() == 2 * GiB + 240 * MiB &&
+                    eng.test_aimd_rate_anchor_ms() == 106000,
+                "AIMD-2: mid_gen shrink must refresh swapout/swap_used window base and rate anchor");
+    }
+
+    // 3. No-op MD (mock_resize_noop) on Severe swap-win (>192M/>96M) must reset rolling window once,
+    //    preserve ssthresh on 1st external MD (proc_fp_growing==false), and NEVER cascade to safe_floor.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 200000;
+        eng.mock_host = 4000 * MiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 6000 * MiB, 2 * GiB + 120 * MiB,
+                                   strata::poly::kMetalVmPressureWarn, 320 * MiB, 4000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t cap0 = eng.test_aimd_cap_bytes();
+        const size_t held = std::min<size_t>(size_t(3000) * MiB, cap0 / 2);
+        const size_t non_cache = cap0 > held + size_t(400) * MiB ? cap0 - held - size_t(400) * MiB : size_t(512) * MiB;
+        eng.attach_mock_exp(held);
+        eng.mock_non_cache_metal = non_cache;
+        eng.mock_resize_noop = true;
+        const uint64_t fp0 = uint64_t(non_cache + held);
+        eng.mock_vm.wired_bytes = fp0 + 200 * MiB; // active (!unwired_idle)
+        eng.mock_vm.proc_phys_footprint_bytes = fp0;
+        eng.set_aimd_baselines(200000, 320 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB, fp0,
+                               2 * GiB + 120 * MiB, 2 * GiB);
+
+        // First poll sees win_so = 220M > 192M && win_sw_u = 120M > 96M -> Severe ("swap-win") MD cut.
+        eng.mock_now_ms = 201000;
+        require(!eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false),
+                "AIMD-3: no-op shrink returns false when cache bytes did not change");
+        const size_t cap1 = eng.test_aimd_cap_bytes();
+        const size_t ssthresh1 = eng.test_aimd_ssthresh_bytes();
+        require(cap1 < cap0 && ssthresh1 == cap0,
+                "AIMD-3: 1st external Severe must cut cap_bytes once while preserving ssthresh at prev_cap");
+        require(eng.swapout_window_base_bytes() == 320 * MiB &&
+                    eng.swap_used_win_base_bytes() == 2 * GiB + 120 * MiB &&
+                    eng.test_aimd_rate_anchor_ms() == 201000,
+                "AIMD-3: no-op MD must still reset rolling swap window and rate anchor");
+
+        // 5 consecutive quiet 1s polls with 0 new swapout must NOT cascade cap_bytes or ssthresh further!
+        for (int sec = 1; sec <= 5; ++sec) {
+            eng.mock_now_ms = 201000 + uint64_t(sec) * 1000;
+            (void) eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false);
+            require(eng.test_aimd_cap_bytes() == cap1 && eng.test_aimd_ssthresh_bytes() == ssthresh1,
+                    "AIMD-3: quiet polls after no-op MD must keep cap_bytes and ssthresh flat (no floor cascade)");
+        }
+    }
+
+    // 4. end_read() under AIMD: (a) transient CRITICAL -> unknown -> WARN settles to Mild net-negative reclaim;
+    //    (b) persistent CRITICAL pauses refill and advances per-step baselines while preserving swapout_window_base.
+    {
+        constexpr size_t kHeld = size_t(2000) * MiB;
+        constexpr size_t kFreed = size_t(1000) * MiB;
+        constexpr size_t kNonCache = size_t(1000) * MiB;
+        constexpr size_t kNetGrow = kFreed - size_t(256) * MiB; // 744 MiB
+
+        // 4a. Transient CRITICAL -> unknown(0) -> WARN settles cleanly.
+        {
+            MetalCoverBudgetTestEngine eng;
+            eng.mock_total_ram = 16 * GiB;
+            eng.mock_now_ms = 300000;
+            eng.mock_host = 4000 * MiB;
+            const auto base_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 6000 * MiB, 2 * GiB,
+                                              strata::poly::kMetalVmPressureWarn, 100 * MiB,
+                                              uint64_t(kNonCache + kHeld + kFreed), 500 * MiB, 200 * MiB);
+            eng.mock_vm = base_vm;
+            eng.test_aimd_ensure_init();
+            eng.attach_mock_exp(kHeld);
+            eng.mock_non_cache_metal = kNonCache;
+            eng.attach_mock_prompt_h_res(kFreed);
+            eng.set_aimd_baselines(300000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB,
+                                   uint64_t(kNonCache + kHeld + kFreed), 2 * GiB, 2 * GiB);
+
+            auto crit_vm = base_vm;
+            crit_vm.pressure_level = strata::poly::kMetalVmPressureCritical;
+            auto unk_vm = base_vm;
+            unk_vm.pressure_level = 0u;
+            // [0] pre_vm, [1] post_vm (CRITICAL), [2] poll 0 (CRITICAL), [3] poll 1 (unknown=0), [4] poll 2 (WARN).
+            eng.mock_vm_seq = {crit_vm, crit_vm, crit_vm, unk_vm, base_vm};
+            eng.mock_vm_seq_idx = 0;
+            eng.vm_stats_calls = 0;
+
+            eng.end_read();
+            require(!eng.has_h_res(), "AIMD-4a: end_read must free prompt buffers");
+            require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kNetGrow &&
+                        eng.cache_bytes() == kHeld + kNetGrow,
+                    "AIMD-4a: settled CRITICAL -> WARN must promote to Mild net-negative reclaim (+744 MiB)");
+        }
+
+        // 4b. Persistent CRITICAL pauses refill, updates per-step snapshots, preserves swapout_window_base.
+        {
+            MetalCoverBudgetTestEngine eng;
+            eng.mock_total_ram = 16 * GiB;
+            eng.mock_now_ms = 310000;
+            eng.mock_host = 4000 * MiB;
+            const auto init_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 6000 * MiB, 2 * GiB,
+                                              strata::poly::kMetalVmPressureWarn, 100 * MiB,
+                                              uint64_t(kNonCache + kHeld + kFreed), 500 * MiB, 200 * MiB);
+            eng.mock_vm = init_vm;
+            eng.test_aimd_ensure_init();
+            eng.attach_mock_exp(kHeld);
+            eng.mock_non_cache_metal = kNonCache;
+            eng.attach_mock_prompt_h_res(kFreed);
+            eng.set_aimd_baselines(300000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB,
+                                   uint64_t(kNonCache + kHeld + kFreed), 2 * GiB, 2 * GiB);
+
+            auto crit_post = init_vm;
+            crit_post.pressure_level = strata::poly::kMetalVmPressureCritical;
+            crit_post.compressions_bytes = 2000 * MiB;
+            crit_post.swapout_bytes = 150 * MiB;
+            crit_post.swap_used_bytes = 2 * GiB + 80 * MiB;
+            eng.mock_vm = crit_post;
+            eng.vm_stats_calls = 0;
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "AIMD-4b: persistent CRITICAL must pause end_read refill");
+            require(eng.vm_stats_calls == 5,
+                    "AIMD-4b: persistent CRITICAL must poll pre_vm + post_vm + 3 settle attempts");
+            require(eng.comp_ops_prev_bytes() == 2000 * MiB && eng.swapout_prev_bytes() == 150 * MiB &&
+                        eng.swap_prev_bytes() == 2 * GiB + 80 * MiB && eng.test_aimd_rate_anchor_ms() == 310000,
+                    "AIMD-4b: paused end_read must refresh per-step baselines and rate anchor");
+            require(eng.swapout_window_base_bytes() == 100 * MiB && eng.swap_used_win_base_bytes() == 2 * GiB,
+                    "AIMD-4b: paused end_read must preserve swapout/swap_used window bases");
+        }
+    }
+
+    // 5. rekeep() and pool_reseed() under AIMD: allow above legacy 55%/65% cliff when Calm, deny on Severe.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 400000;
+        eng.mock_host = 500 * MiB;
+        // wired=58% (9502 MiB > 55% cliff), comp=10% (1638 MiB -> w+c=68% > 65% cliff), reclaimable=4500 MiB.
+        eng.mock_vm = make_aimd_vm(9502 * MiB, 1638 * MiB, 4500 * MiB, 4 * GiB,
+                                   strata::poly::kMetalVmPressureWarn, 100 * MiB, 7000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        eng.attach_mock_exp(2000 * MiB);
+        eng.set_aimd_baselines(400000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1638 * MiB, 7000 * MiB,
+                               4 * GiB, 4 * GiB);
+        eng.set_reseed_test_cfg(/*uncached=*/true, /*inplace_env=*/0, uint64_t(2560) << 20);
+
+        eng.test_rekeep();
+        require(!eng.test_rekeep_backed_off(),
+                "AIMD-5: rekeep() at wired=58%/w+c=68% Calm with 4500 MiB reclaimable must succeed");
+        eng.test_pool_reseed();
+        require(eng.test_pool_reseed_skips() == 0,
+                "AIMD-5: pool_reseed() at wired=58%/w+c=68% Calm must succeed");
+
+        // Active Severe swap-step (+100M swapout && +80M swap_used under WARN) denies rekeep & pool_reseed.
+        eng.set_reseed_test_cfg(/*uncached=*/true, /*inplace_env=*/1, uint64_t(2560) << 20);
+        eng.mock_vm.swapout_bytes = 200 * MiB;
+        eng.mock_vm.swap_used_bytes = 4 * GiB + 80 * MiB;
+        eng.test_rekeep();
+        require(eng.test_rekeep_backed_off() && eng.test_rekeep_backoff_reason() &&
+                    std::strcmp(eng.test_rekeep_backoff_reason(), "aimd-pressure") == 0,
+                "AIMD-5: rekeep() under Severe must back off with aimd-pressure");
+        eng.test_pool_reseed();
+        require(eng.test_pool_reseed_skips() == 1,
+                "AIMD-5: pool_reseed() under Severe must skip even with in_place=1");
+    }
+
+    // 6. Non-evictable planar_q6_n8 cache: evictable_cache==0 relaxes Layer-2 KV admission to calm_cap
+    //    and suppresses metal_resize_cache() shrink spam in metal_mind_memory().
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 32 * GiB;
+        eng.mock_now_ms = 500000;
+        eng.mock_host = 16 * GiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 16 * GiB, 0,
+                                   strata::poly::kMetalVmPressureNormal, 100 * MiB, 5000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t calm_cap = eng.test_aimd_calm_cap_bytes();
+        const size_t safe_floor = eng.test_aimd_safe_floor_bytes();
+        const size_t soft_cap = std::max(safe_floor, calm_cap - size_t(2048) * MiB);
+        const size_t eff_fp = soft_cap + (calm_cap - soft_cap) / 2;
+        const size_t held = std::min<size_t>(size_t(2048) * MiB, eff_fp / 2);
+        const size_t non_cache = eff_fp - held;
+
+        eng.attach_mock_exp(held);
+        eng.mock_non_cache_metal = non_cache;
+        eng.mock_vm.wired_bytes = uint64_t(eff_fp); // active (!unwired_idle)
+        eng.mock_vm.proc_phys_footprint_bytes = uint64_t(eff_fp);
+        eng.set_aimd_cap_for_test(soft_cap);
+        eng.set_aimd_baselines(500000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB, uint64_t(eff_fp), 0, 0);
+
+        // Evictable cache (planar_q6_n8 == false): enforces soft_cap -> cap_room == 0.
+        eng.set_planar_q6_n8_for_test(false);
+        require(eng.test_evictable_cache_bytes() == held, "AIMD-6: normal cache must be evictable");
+        const auto hb_evict = eng.test_headroom_breakdown(/*for_kv_admission=*/true);
+        require(hb_evict.cap_room == 0,
+                "AIMD-6: evictable cache above soft cap must report cap_room==0 so experts evict first");
+
+        // Non-evictable planar_q6_n8 == true: relaxes KV admission to calm_cap -> cap_room == calm_cap - eff_fp > 0!
+        eng.set_planar_q6_n8_for_test(true);
+        require(eng.test_evictable_cache_bytes() == 0, "AIMD-6: planar_q6_n8 cache must report 0 evictable bytes");
+        const auto hb_planar = eng.test_headroom_breakdown(/*for_kv_admission=*/true);
+        require(hb_planar.cap_room == (calm_cap - eff_fp) && hb_planar.cap_room > 0,
+                "AIMD-6: non-evictable planar_q6_n8 must relax KV admission to calm_cap");
+
+        // Active Severe swap-step (+150M swapout && +120M swap_used) updates cap_bytes cleanly without resize spam.
+        eng.mock_now_ms = 501000;
+        eng.mock_vm.swapout_bytes = 250 * MiB;
+        eng.mock_vm.swap_used_bytes = 120 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false),
+                "AIMD-6: non-evictable planar_q6_n8 shrink must return false");
+        require(eng.resizes == 0,
+                "AIMD-6: non-evictable planar_q6_n8 must skip metal_resize_cache() to avoid shrink spam");
+        require(eng.test_aimd_cap_bytes() < soft_cap && eng.swapout_window_base_bytes() == 250 * MiB,
+                "AIMD-6: non-evictable shrink must still cut cap and reset swapout_window_base");
+    }
+
+    // 7. XNU unwired-idle swap compaction (-1223M) + wakeup_rewire transition:
+    //    0 false MD cuts while idle, and wakeup transition advances per-step baselines cleanly.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 600000;
+        eng.mock_host = 4000 * MiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 3000 * MiB, 5000 * MiB, 4 * GiB,
+                                   strata::poly::kMetalVmPressureNormal, 100 * MiB, 4000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t cap0 = eng.test_aimd_cap_bytes();
+        const size_t held = std::min<size_t>(size_t(3000) * MiB, cap0 / 2);
+        const size_t non_cache = cap0 > held + size_t(600) * MiB ? cap0 - held - size_t(600) * MiB : size_t(1024) * MiB;
+        eng.attach_mock_exp(held);
+        eng.mock_non_cache_metal = non_cache;
+        const uint64_t fp0 = uint64_t(non_cache + held);
+        eng.mock_vm.proc_phys_footprint_bytes = fp0;
+        eng.set_aimd_baselines(600000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 3000 * MiB, fp0, 4 * GiB, 4 * GiB);
+
+        // Poll 1 (t+1s): XNU unwires idle Metal buffers (wired 2600M < m_alloc), raises compressor +1000M,
+        // and compacts swap (-1223M).
+        eng.mock_now_ms = 601000;
+        eng.mock_vm.wired_bytes = 2600 * MiB;
+        eng.mock_vm.compressor_bytes = 4000 * MiB; // +1000M while idle
+        eng.mock_vm.swapout_bytes = 340 * MiB; // +240M compaction swapout
+        eng.mock_vm.swap_used_bytes = 4 * GiB - 1223 * MiB;
+        eng.mock_vm.compressions_bytes = 2500 * MiB; // +2000M
+        require(!eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false),
+                "AIMD-7: unwired_idle swap compaction must NOT shrink");
+        require(eng.resizes == 0 && eng.test_aimd_cap_bytes() == cap0,
+                "AIMD-7: unwired_idle swap compaction must keep cap_bytes untouched");
+
+        // Poll 2 (t+2s): Request wakes up GPU buffers (unwired_idle true -> false) returning compressor back
+        // to baseline 3000M (comp_pool_drop == 0 vs prev_comp_pool == 3000M!) with dco=+2000M && ddc=+2000M:
+        // was_unwired_idle transition MUST shield churn/swap-steady AND advance rate anchor!
+        eng.mock_now_ms = 602000;
+        eng.mock_vm.wired_bytes = fp0 + 200 * MiB;
+        eng.mock_vm.compressor_bytes = 3000 * MiB; // returned to 3000M -> comp_pool_drop == 0!
+        eng.mock_vm.decompressions_bytes = 2200 * MiB; // +2000M decomp
+        require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/false),
+                "AIMD-7: wakeup_rewire transition with comp_pool_drop==0 must NOT shrink");
+        require(eng.resizes == 0 && eng.test_aimd_cap_bytes() == cap0,
+                "AIMD-7: wakeup_rewire transition with comp_pool_drop==0 must keep cap_bytes untouched");
+        require(eng.test_aimd_rate_anchor_ms() == 602000 && eng.comp_ops_prev_bytes() == 2500 * MiB,
+                "AIMD-7: unwired_idle -> active transition must advance rate anchor and per-step baselines");
+    }
+
+    // 8. Quiet periods advance rolling swapout_win_start_ms_ so a swap ramp starting at t=27s
+    //    after 27s of silence is NOT dropped at t=30.1s (zero late-window expiry blind spot).
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = 16 * GiB;
+        eng.mock_now_ms = 700000;
+        eng.mock_host = 4000 * MiB;
+        eng.mock_vm = make_aimd_vm(5000 * MiB, 1000 * MiB, 6000 * MiB, 2 * GiB,
+                                   strata::poly::kMetalVmPressureWarn, 100 * MiB, 4000 * MiB,
+                                   500 * MiB, 200 * MiB);
+        eng.test_aimd_ensure_init();
+        const size_t cap0 = eng.test_aimd_cap_bytes();
+        const size_t held = std::min<size_t>(size_t(3000) * MiB, cap0 / 2);
+        const size_t non_cache = cap0 > held + size_t(400) * MiB ? cap0 - held - size_t(400) * MiB : size_t(512) * MiB;
+        eng.attach_mock_exp(held);
+        eng.mock_non_cache_metal = non_cache;
+        const uint64_t fp0 = uint64_t(non_cache + held);
+        eng.mock_vm.wired_bytes = fp0 + 200 * MiB;
+        eng.mock_vm.proc_phys_footprint_bytes = fp0;
+        eng.set_aimd_baselines(700000, 100 * MiB, 100 * MiB, 500 * MiB, 200 * MiB, 1000 * MiB, fp0, 2 * GiB, 2 * GiB);
+
+        // 27s of quiet polls keep advancing swapout_win_start_ms_ to 727000.
+        for (uint64_t t : {705000ULL, 710000ULL, 715000ULL, 720000ULL, 725000ULL, 727000ULL}) {
+            eng.mock_now_ms = t;
+            require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/false),
+                    "AIMD-8: quiet poll must not resize");
+        }
+        require(eng.test_aimd_swapout_win_start_ms() == 727000,
+                "AIMD-8: quiet polls must advance swapout_win_start_ms_ to latest quiet timestamp");
+
+        // Swap ramp begins at t=728s..730s (+55M/+30M per second, mid_gen=true so per-step rolls at 730s).
+        eng.mock_now_ms = 728000;
+        eng.mock_vm.swapout_bytes = 155 * MiB;
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 30 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/true), "AIMD-8: t=728s ramp step 1");
+
+        eng.mock_now_ms = 729000;
+        eng.mock_vm.swapout_bytes = 210 * MiB;
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 60 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/true), "AIMD-8: t=729s ramp step 2");
+
+        eng.mock_now_ms = 730000;
+        eng.mock_vm.swapout_bytes = 265 * MiB;
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 90 * MiB;
+        require(!eng.test_mind_memory(/*allow_grow=*/false, /*mid_gen=*/true), "AIMD-8: t=730s ramp step 3");
+        require(eng.test_aimd_swapout_win_start_ms() == 727000 && eng.swapout_window_base_bytes() == 100 * MiB,
+                "AIMD-8: 30s window must NOT expire at t=730s since ramp started at t=727s");
+
+        // At t=730.1s (request boundary): step is only +55M/+30M (Mild), but rolling window is +220M/+120M
+        // over 3.1s (<= 30s) -> fires Severe ("swap-win") and cuts cap by >= 512 MiB!
+        eng.mock_now_ms = 730100;
+        eng.mock_vm.swapout_bytes = 320 * MiB;
+        eng.mock_vm.swap_used_bytes = 2 * GiB + 120 * MiB;
+        require(eng.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false),
+                "AIMD-8: ramp crossing 192M/96M at t=730.1s must still trigger Severe swap-win shrink");
+        require(eng.resizes == 1 && eng.test_aimd_cap_bytes() <= cap0 - size_t(512) * MiB,
+                "AIMD-8: Severe swap-win must cut cap by >= 512 MiB (not expired to Mild)");
+    }
+#endif
+    std::printf("  [PASS] test_metal_aimd_uma_engine\n");
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -3027,7 +3667,6 @@ public:
     bool stage_temp_enabled() const { return metal_end_read_stage_free_enabled(); }
     bool stage_temp_released() const { return metal_stage_temp_released_; }
     bool end_read_unclamp_enabled() const { return metal_end_read_unclamp_enabled(); }
-    bool end_read_reseed_enabled() const { return metal_end_read_reseed_enabled(); }
     size_t small_ram_cap() const { return metal_small_ram_cap(); }
     float recent_of(int il, int e) const {
         const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
@@ -3036,11 +3675,16 @@ public:
     void set_ahead_slots(int n) { ahead_slots_ = n; }
     void set_stage_temp_env(int v) { metal_end_read_stage_free_env_ = v; }
     void set_unclamp_env(int v) { metal_end_read_unclamp_env_ = v; }
-    void set_reseed_env(int v) { metal_end_read_reseed_env_ = v; }
-    void set_reseed_max(int m) { metal_end_read_reseed_max_ = m; }
     void set_short_read_no_stage_max(int v) { metal_short_read_no_stage_max_env_ = v; }
     int test_short_read_no_stage_max() const noexcept { return metal_short_read_no_stage_max(); }
     void set_scratch_sized_regrow_env(int v) { metal_scratch_sized_regrow_env_ = v; }
+    bool test_scratch_sized_regrow_enabled() const noexcept { return metal_scratch_sized_regrow_enabled(); }
+    void set_mmq_sized_alloc_env(int v) { metal_mmq_sized_alloc_env_ = v; }
+    bool test_mmq_sized_alloc_enabled() const noexcept { return metal_mmq_sized_alloc_enabled(); }
+    int test_mmq_target_rows(int need_rows) const noexcept { return metal_mmq_target_rows(need_rows); }
+    size_t test_mmq_bytes_for_rows(int cap_rows) const noexcept { return metal_moe_mmq_bytes_for_rows(cap_rows); }
+    static bool test_bell_card_rows_enabled() noexcept { return Engine::metal_bell_card_rows_enabled(); }
+    static bool test_step_bell_enabled() noexcept { return Engine::metal_step_bell_enabled(); }
     void set_stage_ahead(int v) { opt_.stage_ahead = v; }
     void set_host_pool_bytes(size_t b) { pool_bytes_ = b; }
     void set_external_reserve_mib(int asked_mib, int vram_res_mib) {
@@ -3060,6 +3704,10 @@ public:
         }
         metal_moe_mmq_mixed_ = true;
         metal_moe_mmq_has_mqx_ = has_mqx;
+        metal_moe_mmq_custom_moe_ = false;
+        metal_moe_mmq_full_mqx_bytes_ = has_mqx ? kStep : 0;
+        metal_moe_mmq_cur_bytes_.store(0, std::memory_order_release);
+        metal_moe_mmq_cap_rows_.store(0, std::memory_order_release);
         metal_moe_mmq_captured_.store(false, std::memory_order_release);
         metal_moe_mmq_base_ = nullptr;
         gu_ = hx_ = dx_ = nullptr;
@@ -3068,21 +3716,69 @@ public:
         mqx_bytes_ = kStep;
         metal_moe_mmq_deferred_.store(total_bytes > 0, std::memory_order_release);
     }
-    void set_mqx_resident_for_test(void* p) { mqx_ = p; }
+    void setup_sized_deferred_mmq_fixture(int prompt_rows, int n_used, int64_t n_embd, int64_t n_ff_exp,
+                                          int64_t q_max, bool custom_moe = false, bool mixed_tiles = false,
+                                          bool has_mqx = true) {
+        rows_ = prompt_rows;
+        n_used_ = n_used;
+        n_embd_ = (int) n_embd;
+        n_ff_exp_ = (int) n_ff_exp;
+        prompt_q_max_ = (int) q_max;
+        const Engine::MetalMoeMmqLayout full = Engine::compute_metal_moe_mmq_layout(
+            prompt_rows, n_used, n_embd, n_ff_exp, q_max, custom_moe, mixed_tiles, has_mqx);
+        metal_moe_mmq_total_ = full.total;
+        for (size_t i = 0; i < 7; ++i) metal_moe_mmq_at_[i] = full.at[i];
+        metal_moe_mmq_mixed_ = mixed_tiles;
+        metal_moe_mmq_has_mqx_ = has_mqx;
+        metal_moe_mmq_custom_moe_ = custom_moe;
+        metal_moe_mmq_full_mqx_bytes_ =
+            has_mqx ? full.mqx_bytes : (q_max > 0 ? strata::poly::Mmq::q8_bytes(prompt_rows, q_max) : 0);
+        metal_moe_mmq_cur_bytes_.store(0, std::memory_order_release);
+        metal_moe_mmq_cap_rows_.store(0, std::memory_order_release);
+        metal_moe_mmq_captured_.store(false, std::memory_order_release);
+        metal_moe_mmq_base_ = nullptr;
+        gu_ = hx_ = dx_ = nullptr;
+        mq_ = mq2_ = mqu_ = nullptr;
+        if (has_mqx) {
+            mqx_ = nullptr;
+            mqx_bytes_ = metal_moe_mmq_full_mqx_bytes_;
+        }
+        metal_moe_mmq_deferred_.store(full.total > 0, std::memory_order_release);
+    }
+    void set_mqx_resident_for_test(void* p, size_t bytes = 0) {
+        mqx_ = p;
+        if (bytes > 0) mqx_bytes_ = bytes;
+    }
     void* mqx_ptr() const { return mqx_; }
+    size_t mqx_bytes_val() const { return mqx_bytes_; }
     void set_held_x_for_test(const float* x, const void* xq) {
         held_x_ = x;
         held_xq_ = xq;
     }
     const void* held_xq_ptr() const { return held_xq_; }
-    void call_ensure_deferred_mmq() { ensure_metal_moe_mmq_buffers(); }
-    void call_ensure_mqx() { ensure_metal_mqx_buffer(); }
+    void call_ensure_deferred_mmq(int min_rows = 0) { ensure_metal_moe_mmq_buffers(min_rows); }
+    void call_ensure_mqx(int min_rows = 0) { ensure_metal_mqx_buffer(min_rows); }
     void call_release_deferred_mmq() { release_metal_moe_mmq_buffers(); }
     void call_invalidate_graphs() { metal_invalidate_graphs(); }
     void set_deferred_mmq_captured(bool v) { metal_moe_mmq_captured_.store(v, std::memory_order_release); }
     bool deferred_mmq_captured() const { return metal_moe_mmq_captured_.load(std::memory_order_acquire); }
     bool deferred_mmq_flag() const { return metal_moe_mmq_deferred_.load(std::memory_order_acquire); }
+    int deferred_mmq_cap_rows() const { return metal_moe_mmq_cap_rows_.load(std::memory_order_acquire); }
+    size_t deferred_mmq_cur_bytes() const { return metal_moe_mmq_cur_bytes_.load(std::memory_order_acquire); }
+    size_t deferred_mmq_total_bytes() const { return metal_moe_mmq_total_; }
     void* deferred_mmq_base() const { return metal_moe_mmq_base_; }
+    bool deferred_mmq_ptrs_match_layout(const Engine::MetalMoeMmqLayout& lay) const {
+        auto* const base = static_cast<uint8_t*>(metal_moe_mmq_base_);
+        if (!base) return false;
+        const bool mqu_ok = metal_moe_mmq_mixed_ ? (mqu_ == base + lay.at[5]) : (mqu_ == nullptr);
+        const bool mqx_ok = !metal_moe_mmq_has_mqx_ || (mqx_ == base + lay.at[6] && mqx_bytes_ == lay.mqx_bytes);
+        return reinterpret_cast<uint8_t*>(gu_) == base + lay.at[0] &&
+               reinterpret_cast<uint8_t*>(hx_) == base + lay.at[1] &&
+               reinterpret_cast<uint8_t*>(dx_) == base + lay.at[2] &&
+               mq_ == base + lay.at[3] &&
+               mq2_ == base + lay.at[4] &&
+               mqu_ok && mqx_ok;
+    }
     bool deferred_mmq_ptrs_cleared() const {
         return gu_ == nullptr && hx_ == nullptr && dx_ == nullptr &&
                mq_ == nullptr && mq2_ == nullptr && mqu_ == nullptr &&
@@ -3223,10 +3919,8 @@ public:
     }
     size_t slab_count() const { return metal_slabs_.size(); }
     size_t cache_bytes() const { return metal_cache_bytes_; }
-    int64_t reseed_swaps_total() const { return metal_end_read_reseed_swaps_; }
     bool slots_dirty() const { return slots_table_dirty_; }
     void clear_slots_dirty() { slots_table_dirty_ = false; }
-    int64_t end_read_rows() const { return end_read_prompt_rows_; }
     int64_t pool_prompt_rows() const { return prompt_rows_; }
     const std::vector<float>& pool_prompt_use() const { return prompt_use_; }
     Layer& layer_mut(int il) { return layers_[(size_t) il]; }
@@ -3314,8 +4008,6 @@ public:
         coming_.assign(total_slots, 0);
         prompt_use_.assign(total_slots, 77.f);
         prompt_rows_ = 4096;
-        end_read_prompt_use_.assign(total_slots, 0.f);
-        end_read_prompt_rows_ = 0;
         metal_free_slots_.assign((size_t) n_trade_, {});
         metal_slabs_.clear();
         metal_cache_bytes_ = 0;
@@ -3344,14 +4036,6 @@ public:
         metal_slabs_.push_back(slab);
         metal_cache_bytes_ += cap;
         if (!exp_) exp_ = base;
-    }
-
-    void set_end_read_prompt(int64_t rows, int il, int e, float score, float rec = 0.f) {
-        end_read_prompt_rows_ = rows;
-        const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
-        if (idx >= end_read_prompt_use_.size()) end_read_prompt_use_.resize(idx + 1, 0.f);
-        end_read_prompt_use_[idx] = score;
-        if (idx < recent_.size()) recent_[idx] = rec;
     }
 
     const uint8_t* l0_backing_ptr() const { return l0_backing_.data(); }
@@ -3440,6 +4124,22 @@ void test_metal_temp_stage_reclaim_and_reseed() {
     // 1. STRATA_METAL_END_READ_STAGE_FREE lifecycle: release in end_read(), 0 double-count in
     //    post_cache_vram_breakdown(), lazy re-alloc in ensure_stage(), and opt-out / >18 GiB / ahead_slots_ guards.
     {
+        namespace md = strata::poly::metal_detail;
+        struct TopoGuard {
+            ~TopoGuard() {
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+            }
+        } topo_guard;
+        // Pin an unmeasured non-M3 topology so block 1 validates the <=18 GiB rule on every host (M3 or M4).
+        md::MetalHwTopo m4_pro_20c_24g{};
+        m4_pro_20c_24g.is_apple10 = false;
+        m4_pro_20c_24g.gpu_gen = 16;
+        m4_pro_20c_24g.gpu_cores = 20;
+        m4_pro_20c_24g.host_ram_bytes = 24 * GiB;
+        md::set_hw_topo_override_for_test(&m4_pro_20c_24g);
+        md::set_metal_autotune_override_for_test(1);
+
         MetalEndReadTestEngine eng;
         const size_t st_bytes = 256 * KiB;
         eng.setup_temp_stage_fixture(st_bytes, 16 * GiB, /*env_mode=*/-1);
@@ -3517,6 +4217,132 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         eng.end_read(/*allow_refill=*/false);
         require(eng.stage_ptr() == nullptr && eng.stage_temp_released(),
                 "explicit STRATA_METAL_END_READ_STAGE_FREE=1 releases stage_ when ahead_slots_==0");
+    }
+
+    // 1a. Targeted 18 GiB threshold bypass for apple9-m3-24g (end_read_stage_free & end_read_unclamp).
+    {
+        namespace md = strata::poly::metal_detail;
+        struct TopoGuard {
+            TopoGuard() { md::set_metal_m3_broad_opt_override_for_test(0); }
+            ~TopoGuard() {
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+                md::set_metal_m3_broad_opt_override_for_test(-1);
+            }
+        } topo_guard;
+        auto make_topo = [&](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib * GiB;
+            return t;
+        };
+        const md::MetalHwTopo m3_8c_24 = make_topo(false, 15, 8, 24);
+        const md::MetalHwTopo m3_10c_24 = make_topo(false, 15, 10, 24);
+        const md::MetalHwTopo m3_10c_18g = make_topo(false, 15, 10, 18);
+        const md::MetalHwTopo m3_10c_16g = make_topo(false, 15, 10, 16);
+        const md::MetalHwTopo m3_pro_14c_24g = make_topo(false, 15, 14, 24);
+        const md::MetalHwTopo m4_pro_20c_24g = make_topo(false, 16, 20, 24);
+        const md::MetalHwTopo a10_64g = make_topo(true, 17, 20, 64);
+        const md::MetalHwTopo m4_16g = make_topo(false, 16, 10, 16);
+
+        MetalEndReadTestEngine eng;
+        eng.setup_temp_stage_fixture(256 * KiB, 24 * GiB, /*env_mode=*/-1);
+        eng.set_unclamp_env(-1);
+
+        // m3_8c_24 and m3_10c_24 + 24 GiB + autotune=1 + unset env -> both true.
+        for (const md::MetalHwTopo* t : {&m3_8c_24, &m3_10c_24}) {
+            md::set_hw_topo_override_for_test(t);
+            md::set_metal_autotune_override_for_test(1);
+            require(eng.stage_temp_enabled() && eng.end_read_unclamp_enabled(),
+                    "1a: m3_8c_24 / m3_10c_24 (24 GiB, autotune=1, unset env) must bypass <=18 GiB cap");
+        }
+
+        // m3_10c_18g: tier defaults remain false while engine methods still return true via <= 18 GiB cap.
+        md::set_hw_topo_override_for_test(&m3_10c_18g);
+        md::set_metal_autotune_override_for_test(1);
+        eng.mock_total_ram = 18 * GiB;
+        {
+            const md::MetalTierDefaults d18 = md::metal_tier_defaults_now();
+            require(!d18.end_read_stage_free && !d18.end_read_unclamp,
+                    "1a: m3_10c_18g tier defaults for end_read_stage_free and end_read_unclamp must stay false");
+        }
+        require(eng.stage_temp_enabled() && eng.end_read_unclamp_enabled(),
+                "1a: m3_10c_18g engine methods still return true via <= 18 GiB cap");
+        eng.mock_total_ram = 24 * GiB;
+
+        // m3_10c_16g topo with mismatched mock_total_ram=24 GiB -> fails closed (false).
+        md::set_hw_topo_override_for_test(&m3_10c_16g);
+        md::set_metal_autotune_override_for_test(1);
+        require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                "1a: m3_10c_16g with mismatched mock_total_ram=24 GiB must fail closed");
+
+        // m3_10c_24 + autotune=0 -> both false.
+        md::set_hw_topo_override_for_test(&m3_10c_24);
+        md::set_metal_autotune_override_for_test(0);
+        require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                "1a: m3_10c_24 with autotune=0 must return false for stage_free and unclamp");
+
+        // m3_10c_24 + explicit env=0 -> both false even when autotune=1.
+        md::set_metal_autotune_override_for_test(1);
+        eng.set_stage_temp_env(0);
+        eng.set_unclamp_env(0);
+        require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                "1a: m3_10c_24 with explicit env=0 must return false for stage_free and unclamp");
+        eng.set_stage_temp_env(-1);
+        eng.set_unclamp_env(-1);
+
+        // m3_10c_24 + mocked 32 GiB -> both false (honors metal_host_total_bytes()).
+        eng.mock_total_ram = 32 * GiB;
+        require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                "1a: m3_10c_24 with mock_total_ram=32 GiB must return false for stage_free and unclamp");
+
+        // Unmeasured / non-M3 tiers stay strictly false > 18 GiB.
+        for (const md::MetalHwTopo& t : {m3_pro_14c_24g, m4_pro_20c_24g, a10_64g}) {
+            md::set_hw_topo_override_for_test(&t);
+            eng.mock_total_ram = t.host_ram_bytes;
+            require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                    "1a: m3_pro_14c_24g / m4_pro_20c_24g / a10_64g must return false for stage_free and unclamp");
+        }
+
+        // m4_16g graduates mmq_sized_alloc == true while staying byte-identical on <= 18 GiB rule.
+        md::set_hw_topo_override_for_test(&m4_16g);
+        eng.set_mmq_sized_alloc_env(-1);
+        require(eng.test_mmq_sized_alloc_enabled(), "1a: m4_16g graduates mmq_sized_alloc == true");
+        eng.mock_total_ram = 16 * GiB;
+        require(eng.stage_temp_enabled() && eng.end_read_unclamp_enabled(),
+                "1a: m4_16g (16 GiB) stays true via <=18 GiB cap");
+        eng.mock_total_ram = 24 * GiB;
+        require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                "1a: m4_16g with mock_total_ram=24 GiB stays false (no M3 bypass)");
+
+        // Direct Metal runtime branch matrix for STRATA_POLY_FAST_TOPP and STRATA_POLY_BCO_WARM_RESUME.
+        auto check_fast_and_bco_matrix = [&](const char* label, const md::MetalHwTopo& topo, int at_mode,
+                                             bool expect_fast_topp, bool expect_bco_warm) {
+            md::set_hw_topo_override_for_test(&topo);
+            md::set_metal_autotune_override_for_test(at_mode);
+            for (const char* unset_v : {(const char*) nullptr, ""}) {
+                require(strata::poly::Sampler::fast_topp_enabled_for_env(unset_v) == expect_fast_topp, label);
+                require(md::metal_bco_warm_resume_enabled_for_env(unset_v) == expect_bco_warm, label);
+            }
+            for (const char* on_v : {"1", "on", "ON", "true", "TRUE", "yes", "YES"}) {
+                require(strata::poly::Sampler::fast_topp_enabled_for_env(on_v), label);
+                require(md::metal_bco_warm_resume_enabled_for_env(on_v), label);
+            }
+            for (const char* off_v : {"0", "off", "OFF", "false", "FALSE", "no", "NO", "invalid", "2", "trueish"}) {
+                require(!strata::poly::Sampler::fast_topp_enabled_for_env(off_v), label);
+                require(!md::metal_bco_warm_resume_enabled_for_env(off_v), label);
+            }
+        };
+        const md::MetalHwTopo m2_10c_24g = make_topo(false, 14, 10, 24);
+        check_fast_and_bco_matrix("1a: m3_10c_24 autotune=1", m3_10c_24, 1, true, true);
+        check_fast_and_bco_matrix("1a: m3_8c_24 autotune=1", m3_8c_24, 1, true, true);
+        check_fast_and_bco_matrix("1a: m3_10c_24 autotune=0", m3_10c_24, 0, false, false);
+        check_fast_and_bco_matrix("1a: m4_16g autotune=1", m4_16g, 1, true, true);
+        check_fast_and_bco_matrix("1a: m4_16g autotune=0", m4_16g, 0, false, false);
+        check_fast_and_bco_matrix("1a: m3_pro_14c_24g autotune=1", m3_pro_14c_24g, 1, true, false);
+        check_fast_and_bco_matrix("1a: m2_10c_24g autotune=1", m2_10c_24g, 1, false, false);
     }
 
     // 1b. Proactive headroom check in ensure_stage(): when cur + need > small_cap on 16 GiB with
@@ -3628,137 +4454,6 @@ void test_metal_temp_stage_reclaim_and_reseed() {
                 "end_read(true) must grow back up to unclamped safe target after mid-prefill shrink");
     }
 
-    // 3. Post-prefill hot-expert warm-reseed: trade-class matching, draft boost, 2.0x hysteresis,
-    //    0 new VRAM slabs, prompt_use_ isolation, pread failure preservation, rollback & max cap.
-    {
-        MetalEndReadTestEngine eng;
-        eng.mock_total_ram = 16 * GiB;
-        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/true);
-        // Layer 0 (trade 0): 0,1,2 resident; 3,4,5 cold.
-        // Layer 1 (draft, trade 1, boost=4.0x): 0,1 resident; 2,3,4,5 cold.
-        eng.populate_slab(0, {0, 1, 2});
-        eng.populate_slab(1, {0, 1});
-        // STRATA_METAL_END_READ_RESEED is strictly opt-in: default OFF on ALL hardware tiers (16/18/24/36 GiB);
-        // explicit =1 enables, =0 disables.
-        eng.set_reseed_env(-1);
-        eng.mock_total_ram = 16 * GiB;
-        require(!eng.end_read_reseed_enabled(), "16 GiB balanced Metal must default end-read warm-reseed OFF");
-        eng.mock_total_ram = 18 * GiB;
-        require(!eng.end_read_reseed_enabled(), "18 GiB must default end-read warm-reseed OFF");
-        eng.mock_total_ram = 24 * GiB;
-        require(!eng.end_read_reseed_enabled(), "24 GiB must default end-read warm-reseed OFF");
-        eng.mock_total_ram = 36 * GiB;
-        require(!eng.end_read_reseed_enabled(), "36 GiB must default end-read warm-reseed OFF");
-        eng.set_reseed_env(0);
-        eng.mock_total_ram = 16 * GiB;
-        require(!eng.end_read_reseed_enabled(), "STRATA_METAL_END_READ_RESEED=0 must disable warm-reseed");
-        // Verify default (-1) performs 0 swaps E2E on 16 GiB even with a hot 4096-row prompt.
-        eng.set_reseed_env(-1);
-        eng.set_end_read_prompt(4096, 0, 0, 0.f, 0.f);
-        eng.set_end_read_prompt(4096, 0, 3, 80.f, 0.f);
-        eng.end_read(/*allow_refill=*/true);
-        require(eng.reseed_swaps_total() == 0 && eng.layer_mut(0).slot[3] == nullptr,
-                "default unset STRATA_METAL_END_READ_RESEED must perform 0 warm-reseed swaps on 16 GiB");
-        // Explicit opt-in (=1) enables on both 16 GiB and > 18 GiB.
-        eng.set_reseed_env(1);
-        eng.mock_total_ram = 24 * GiB;
-        require(eng.end_read_reseed_enabled(), "STRATA_METAL_END_READ_RESEED=1 opts in on 24 GiB");
-        eng.mock_total_ram = 16 * GiB;
-        require(eng.end_read_reseed_enabled(), "STRATA_METAL_END_READ_RESEED=1 opts in on 16 GiB");
-        uint8_t* const orig_l0_e0 = eng.layer_mut(0).slot[0];
-        uint8_t* const orig_l0_e1 = eng.layer_mut(0).slot[1];
-        uint8_t* const orig_l1_e0 = eng.layer_mut(1).slot[0];
-        const size_t slabs0 = eng.slab_count();
-        const size_t bytes0 = eng.cache_bytes();
-        const int cached0 = eng.cached_experts();
-
-        // Layer 0 scores: res e0=0, e1=10, e2=100; non-res e3=80 (> 0*2 -> swap e0), e4=20 (== 10*2 -> no swap), e5=5 (no swap).
-        eng.set_end_read_prompt(4096, 0, 0, 0.f, 0.f);
-        eng.set_end_read_prompt(4096, 0, 1, 10.f, 0.f);
-        eng.set_end_read_prompt(4096, 0, 2, 100.f, 0.f);
-        eng.set_end_read_prompt(4096, 0, 3, 80.f, 0.f);
-        eng.set_end_read_prompt(4096, 0, 4, 20.f, 0.f);
-        eng.set_end_read_prompt(4096, 0, 5, 5.f, 0.f);
-
-        // Layer 1 (draft boost 4.0x): res e0=(0 + 0.5*4)*4=8, e1=20*4=80;
-        // non-res e3=50*4=200 (> 8*2 -> swap e0), e2=40*4=160 (== 80*2 -> exact 2.0x boundary, protected!).
-        eng.set_end_read_prompt(4096, 1, 0, 0.f, 4.f);
-        eng.set_end_read_prompt(4096, 1, 1, 20.f, 0.f);
-        eng.set_end_read_prompt(4096, 1, 2, 40.f, 0.f);
-        eng.set_end_read_prompt(4096, 1, 3, 50.f, 0.f);
-
-        eng.clear_slots_dirty();
-        eng.end_read(/*allow_refill=*/true);
-
-        require(eng.slab_count() == slabs0 && eng.cache_bytes() == bytes0 && eng.cached_experts() == cached0,
-                "warm-reseed must be strictly in-place (0 new VRAM slabs/bytes)");
-        require(eng.reseed_swaps_total() == 2, "expected exactly 2 warm-reseed swaps (L0 e3->e0, L1 e3->e0)");
-        require(eng.slots_dirty(), "warm-reseed must mark slots_table_dirty_");
-        require(eng.end_read_rows() == 0, "warm-reseed must clear end_read_prompt_rows_");
-        // Verify pool_reseed()'s own prompt_use_ and prompt_rows_ were NOT touched!
-        require(eng.pool_prompt_rows() == 4096, "warm-reseed must not disturb pool_reseed() prompt_rows_");
-        for (float v : eng.pool_prompt_use()) {
-            require(v == 77.f, "warm-reseed must not disturb pool_reseed() prompt_use_");
-        }
-        // Verify exact in-place slot handoff and payload bytes.
-        require(eng.layer_mut(0).slot[3] == orig_l0_e0 && eng.layer_mut(0).slot[0] == nullptr,
-                "L0 expert 3 must inherit L0 expert 0's exact VRAM slot");
-        require(eng.layer_mut(0).slot[1] == orig_l0_e1 && eng.layer_mut(0).slot[4] == nullptr,
-                "L0 expert 1 must be protected by strict > 2.0x hysteresis (20 <= 10*2)");
-        require(eng.layer_mut(1).slot[3] == orig_l1_e0 && eng.layer_mut(1).slot[0] == nullptr,
-                "draft L1 expert 3 must inherit L1 expert 0's exact VRAM slot");
-        require(eng.layer_mut(1).slot[1] != nullptr && eng.layer_mut(1).slot[2] == nullptr,
-                "draft L1 expert 1 must be protected by strict > 2.0x hysteresis (160 <= 80*2)");
-
-        const uint8_t* hv0 = static_cast<const uint8_t*>(strata::gpu::host_view(eng.layer_mut(0).slot[3]));
-        require(hv0 != nullptr && hv0[0] == 0x13 && hv0[4096] == 0x33 && hv0[8192] == 0x53,
-                "L0 expert 3 gate/up/down bytes must be copied cleanly into slab slot");
-        const uint8_t* hv1 = static_cast<const uint8_t*>(strata::gpu::host_view(eng.layer_mut(1).slot[3]));
-        require(hv1 != nullptr && hv1[0] == 0x73 && hv1[8192] == 0x93 && hv1[16384] == 0xB3,
-                "L1 expert 3 gate/up/down bytes must be copied cleanly into slab slot");
-        // Verify recent_ hysteresis bump so Turn-2 follow() does not immediately bounce evicted experts back in.
-        require(eng.recent_of(0, 3) >= eng.recent_of(0, 0) + 1.0f,
-                "warm-reseed must set recent_[in] >= recent_[out] + 1.0f for L0 swap");
-        require(eng.recent_of(1, 3) >= eng.recent_of(1, 0) + 1.0f,
-                "warm-reseed must set recent_[in] >= recent_[out] + 1.0f for draft L1 swap (5.0 >= 4.0 + 1.0)");
-
-        // (3b) pread failure preservation: broken FileView must keep old resident slot & bytes 100% untouched!
-        eng.add_broken_file_view(eng.l0_backing_ptr(), eng.l0_backing_bytes());
-        std::vector<uint8_t> saved_e1(16384);
-        std::memcpy(saved_e1.data(), strata::gpu::host_view(orig_l0_e1), saved_e1.size());
-        eng.set_end_read_prompt(4096, 0, 1, 0.f, 0.f);
-        eng.set_end_read_prompt(4096, 0, 4, 500.f, 0.f);
-        eng.end_read(/*allow_refill=*/true);
-        require(eng.reseed_swaps_total() == 2, "failed pread must not count as applied swap");
-        require(eng.layer_mut(0).slot[1] == orig_l0_e1 && eng.layer_mut(0).slot[4] == nullptr,
-                "failed pread must leave old resident slot pointer intact");
-        require(std::memcmp(saved_e1.data(), strata::gpu::host_view(orig_l0_e1), saved_e1.size()) == 0,
-                "failed pread must leave old resident slot bytes completely untouched");
-        eng.clear_file_views();
-
-        // (3c) STRATA_METAL_END_READ_RESEED=0 rollback skips completely.
-        eng.set_reseed_env(0);
-        eng.set_end_read_prompt(4096, 0, 1, 0.f, 0.f);
-        eng.set_end_read_prompt(4096, 0, 4, 500.f, 0.f);
-        eng.end_read(/*allow_refill=*/true);
-        require(eng.reseed_swaps_total() == 2 && eng.layer_mut(0).slot[4] == nullptr,
-                "STRATA_METAL_END_READ_RESEED=0 must disable warm-reseed");
-
-        // (3d) STRATA_METAL_END_READ_RESEED_MAX=1 caps replacements to 1 even with 2 eligible pairs,
-        //      and draft_cache_boost (4.0x) lets draft L1 e2 (raw 40 -> boosted 160) beat trunk L0 e5 (raw 100)!
-        eng.set_reseed_env(1);
-        eng.set_reseed_max(1);
-        eng.set_end_read_prompt(4096, 0, 1, 0.f, 0.f);
-        eng.set_end_read_prompt(4096, 0, 2, 0.f, 0.f);
-        eng.set_end_read_prompt(4096, 0, 5, 100.f, 0.f);
-        eng.set_end_read_prompt(4096, 1, 1, 0.f, 0.f);
-        eng.set_end_read_prompt(4096, 1, 2, 40.f, 0.f);  // boosted 40 * 4 = 160 > trunk 100!
-        eng.end_read(/*allow_refill=*/true);
-        require(eng.reseed_swaps_total() == 3, "STRATA_METAL_END_READ_RESEED_MAX=1 must apply exactly 1 swap");
-        require(eng.layer_mut(1).slot[2] != nullptr && eng.layer_mut(0).slot[5] == nullptr,
-                "max=1 with draft_cache_boost=4.0x must pick boosted draft L1 e2 over trunk L0 e5");
-    }
-
     // 4. DqStore release helper tier gate + end_read() lease safety + deferred MMQ Turn-2 cycle / capture guard.
     {
         namespace md = strata::poly::metal_detail;
@@ -3784,7 +4479,8 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         md::set_hw_topo_override_for_test(&topo);
         const bool legacy_955 = strata::poly::metal_moe_mpp_a10_mode() >= 3 ||
                                 md::dense_i8_splitk_small_n_enabled() ||
-                                strata::poly::metal_gr_prefill_i8_enabled();
+                                strata::poly::metal_gr_prefill_i8_enabled() ||
+                                md::metal_gdn_wy_m3_enabled();
         require(md::dq_store_release_on_end_read_enabled() == legacy_955,
                 "24 GiB unset preserves #955 dq_store_release condition");
 
@@ -3891,7 +4587,12 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         const auto saved_scr = save_env("STRATA_METAL_SCRATCH_SHRINK");
         struct EnvGuard {
             std::pair<bool, std::string> mmq, scr;
+            EnvGuard(std::pair<bool, std::string> m, std::pair<bool, std::string> s)
+                : mmq(std::move(m)), scr(std::move(s)) {
+                md::set_metal_m3_broad_opt_override_for_test(0);
+            }
             ~EnvGuard() {
+                md::set_metal_m3_broad_opt_override_for_test(-1);
                 md::set_metal_autotune_override_for_test(-1);
                 md::set_hw_topo_override_for_test(nullptr);
                 if (mmq.first) setenv("STRATA_METAL_SKIP_UNUSED_MMQ", mmq.second.c_str(), 1);
@@ -3957,14 +4658,32 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(), "AUTOTUNE=0 disables SCRATCH_SHRINK");
         md::set_metal_autotune_override_for_test(1);
 
-        // Unmeasured Apple9 and unmeasured Apple10 (<64 GiB) MUST stay OFF (byte-identical baseline).
-        for (const md::MetalHwTopo* off_t : {&m3_16, &m3_10c_18, &m3_pro_14c_18, &m3_14c_24, &m3_16c_24,
-                                             &m3_18c_24, &m3_32, &m2_24, &m4_32, &m4_pro, &a10_48}) {
+        // Layer 1 Apple9 streaming tiers (m3_16..m3_16c_24) enable both SKIP_UNUSED_MMQ & SCRATCH_SHRINK.
+        for (const md::MetalHwTopo* stream_t : {&m3_16, &m3_10c_18, &m3_pro_14c_18, &m3_14c_24, &m3_16c_24}) {
+            md::set_hw_topo_override_for_test(stream_t);
+            require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(),
+                    "apple9-stream-base must default SKIP_UNUSED_MMQ ON");
+            require(MetalEndReadTestEngine::test_scratch_shrink_enabled(),
+                    "apple9-stream-base must default SCRATCH_SHRINK ON");
+        }
+        // Layer 1 Apple9 base-only (>16c or >24G) enables SKIP_UNUSED_MMQ only; SCRATCH_SHRINK stays OFF.
+        for (const md::MetalHwTopo* base_t : {&m3_18c_24, &m3_32, &m4_32, &m4_pro}) {
+            md::set_hw_topo_override_for_test(base_t);
+            require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(),
+                    "apple9-base must default SKIP_UNUSED_MMQ ON");
+            require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(),
+                    "apple9-base (>16c/>24G) must default SCRATCH_SHRINK OFF");
+        }
+        // Hard boundaries (Apple8 M2, Apple10 48 GiB, Apple11) MUST keep both OFF.
+        md::MetalHwTopo a11_24_mut = make_topo(true, 18, 12, 24);
+        a11_24_mut.is_apple11 = true;
+        const md::MetalHwTopo& a11_24 = a11_24_mut;
+        for (const md::MetalHwTopo* off_t : {&m2_24, &a10_48, &a11_24}) {
             md::set_hw_topo_override_for_test(off_t);
             require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(),
-                    "unmeasured Apple9 / Apple10-<64G must default SKIP_UNUSED_MMQ OFF");
+                    "baseline Apple8 / Apple10-48G / Apple11 must default SKIP_UNUSED_MMQ OFF");
             require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(),
-                    "unmeasured Apple9 / Apple10-<64G must default SCRATCH_SHRINK OFF");
+                    "baseline Apple8 / Apple10-48G / Apple11 must default SCRATCH_SHRINK OFF");
         }
 
         // Verified Apple10 >= 64 GiB defaults SKIP_UNUSED_MMQ ON (with AUTOTUNE=0 rollback), SCRATCH_SHRINK OFF.
@@ -4210,13 +4929,185 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             require(threw, "invalid STRATA_METAL_SHORT_READ_NO_STAGE_MAX must throw std::runtime_error");
         }
         {
+            namespace md = strata::poly::metal_detail;
+            auto save_env = [](const char* k) {
+                const char* v = std::getenv(k);
+                return std::pair<bool, std::string>(v != nullptr, v ? std::string(v) : std::string());
+            };
+            const auto saved_bcr = save_env("STRATA_METAL_BELL_CARD_ROWS");
+            const auto saved_sb = save_env("STRATA_METAL_STEP_BELL");
+            struct TierPolicyGuard {
+                std::pair<bool, std::string> bcr, sb;
+                ~TierPolicyGuard() {
+                    md::set_hw_topo_override_for_test(nullptr);
+                    md::set_metal_autotune_override_for_test(-1);
+                    if (bcr.first) setenv("STRATA_METAL_BELL_CARD_ROWS", bcr.second.c_str(), 1);
+                    else unsetenv("STRATA_METAL_BELL_CARD_ROWS");
+                    if (sb.first) setenv("STRATA_METAL_STEP_BELL", sb.second.c_str(), 1);
+                    else unsetenv("STRATA_METAL_STEP_BELL");
+                }
+            } guard{saved_bcr, saved_sb};
+
+            md::MetalHwTopo m4_16g{};
+            m4_16g.is_apple10 = false;
+            m4_16g.gpu_gen = 16;
+            m4_16g.gpu_cores = 10;
+            m4_16g.host_ram_bytes = 16 * GiB;
+
+            md::MetalHwTopo m3_24g{};
+            m3_24g.is_apple10 = false;
+            m3_24g.gpu_gen = 15;
+            m3_24g.gpu_cores = 10;
+            m3_24g.host_ram_bytes = 24 * GiB;
+
             MetalEndReadTestEngine env_eng;
+            // With autotune=0 (baseline), unset (-1) resolves to 0 / false.
+            md::set_metal_autotune_override_for_test(0);
             env_eng.set_short_read_no_stage_max(-1);
-            require(env_eng.test_short_read_no_stage_max() == 0, "unset (-1) resolves to 0 (default OFF)");
+            env_eng.set_scratch_sized_regrow_env(-1);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "unset (-1) with autotune=0 resolves to 0 (baseline OFF)");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "unset (-1) sized_regrow with autotune=0 resolves to false (baseline OFF)");
             env_eng.set_short_read_no_stage_max(0);
             require(env_eng.test_short_read_no_stage_max() == 0, "explicit 0 resolves to 0");
             env_eng.set_short_read_no_stage_max(31);
             require(env_eng.test_short_read_no_stage_max() == 31, "explicit 31 resolves to 31");
+
+            // On m4_16g + autotune=1, unset (-1) resolves to tier defaults 31 / true; explicit =0 and autotune=0 roll back.
+            md::set_hw_topo_override_for_test(&m4_16g);
+            md::set_metal_autotune_override_for_test(1);
+            env_eng.set_short_read_no_stage_max(-1);
+            env_eng.set_scratch_sized_regrow_env(-1);
+            require(env_eng.test_short_read_no_stage_max() == 31,
+                    "m4_16g unset (-1) short_read_no_stage_max resolves to tier default 31");
+            require(env_eng.test_scratch_sized_regrow_enabled(),
+                    "m4_16g unset (-1) scratch_sized_regrow resolves to tier default true");
+            env_eng.set_short_read_no_stage_max(0);
+            env_eng.set_scratch_sized_regrow_env(0);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "m4_16g explicit 0 overrides short_read_no_stage_max back to 0");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "m4_16g explicit 0 overrides scratch_sized_regrow back to false");
+            env_eng.set_short_read_no_stage_max(-1);
+            env_eng.set_scratch_sized_regrow_env(-1);
+            md::set_metal_autotune_override_for_test(0);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "m4_16g autotune=0 rolls back short_read_no_stage_max to 0");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "m4_16g autotune=0 rolls back scratch_sized_regrow to false");
+
+            // On m3_24g + autotune=1, unset (-1) resolves to tier defaults 31 / true; explicit =0 and autotune=0 roll back.
+            md::set_hw_topo_override_for_test(&m3_24g);
+            md::set_metal_autotune_override_for_test(1);
+            require(env_eng.test_short_read_no_stage_max() == 31,
+                    "m3_24g unset (-1) short_read_no_stage_max resolves to tier default 31");
+            require(env_eng.test_scratch_sized_regrow_enabled(),
+                    "m3_24g unset (-1) scratch_sized_regrow resolves to tier default true");
+            env_eng.set_short_read_no_stage_max(0);
+            env_eng.set_scratch_sized_regrow_env(0);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "m3_24g explicit 0 overrides short_read_no_stage_max back to 0");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "m3_24g explicit 0 overrides scratch_sized_regrow back to false");
+            env_eng.set_short_read_no_stage_max(-1);
+            env_eng.set_scratch_sized_regrow_env(-1);
+            md::set_metal_autotune_override_for_test(0);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "m3_24g autotune=0 rolls back short_read_no_stage_max to 0");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "m3_24g autotune=0 rolls back scratch_sized_regrow to false");
+
+            // Layer 1 apple9-stream-base (m3_pro_14c_24g) gets short_read_no_stage_max=31 & scratch_sized_regrow=true;
+            // non-streaming apple9-base (m4_pro_20c_48g) and Apple8 (m2_10c_24g) stay 0 / false.
+            md::MetalHwTopo m3_pro_14c_24g{};
+            m3_pro_14c_24g.is_apple10 = false;
+            m3_pro_14c_24g.gpu_gen = 15;
+            m3_pro_14c_24g.gpu_cores = 14;
+            m3_pro_14c_24g.host_ram_bytes = 24 * GiB;
+            md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
+            md::set_metal_autotune_override_for_test(1);
+            require(env_eng.test_short_read_no_stage_max() == 31,
+                    "m3_pro_14c_24g (apple9-stream-base) short_read_no_stage_max resolves to 31");
+            require(env_eng.test_scratch_sized_regrow_enabled(),
+                    "m3_pro_14c_24g (apple9-stream-base) scratch_sized_regrow resolves to true");
+
+            md::MetalHwTopo m4_pro_20c_48g{};
+            m4_pro_20c_48g.is_apple10 = false;
+            m4_pro_20c_48g.gpu_gen = 16;
+            m4_pro_20c_48g.gpu_cores = 20;
+            m4_pro_20c_48g.host_ram_bytes = 48 * GiB;
+            md::set_hw_topo_override_for_test(&m4_pro_20c_48g);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "m4_pro_20c_48g (apple9-base) unset short_read_no_stage_max stays 0");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "m4_pro_20c_48g (apple9-base) unset scratch_sized_regrow stays false");
+
+            // Bell card-rows (Layer 2 m4_16g only) & step-bell (Layer 1 stream-base) tier defaults + rollback.
+            unsetenv("STRATA_METAL_BELL_CARD_ROWS");
+            unsetenv("STRATA_METAL_STEP_BELL");
+            md::set_hw_topo_override_for_test(&m4_16g);
+            md::set_metal_autotune_override_for_test(1);
+            require(MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m4_16g unset STRATA_METAL_BELL_CARD_ROWS resolves to true");
+            require(MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m4_16g unset STRATA_METAL_STEP_BELL resolves to true");
+            for (const char* off_v : {"0", "invalid"}) {
+                setenv("STRATA_METAL_BELL_CARD_ROWS", off_v, 1);
+                setenv("STRATA_METAL_STEP_BELL", off_v, 1);
+                require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                        "m4_16g explicit 0/invalid rolls back STRATA_METAL_BELL_CARD_ROWS");
+                require(!MetalEndReadTestEngine::test_step_bell_enabled(),
+                        "m4_16g explicit 0/invalid rolls back STRATA_METAL_STEP_BELL");
+            }
+            unsetenv("STRATA_METAL_BELL_CARD_ROWS");
+            unsetenv("STRATA_METAL_STEP_BELL");
+            md::set_metal_autotune_override_for_test(0);
+            require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m4_16g autotune=0 rolls back STRATA_METAL_BELL_CARD_ROWS");
+            require(!MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m4_16g autotune=0 rolls back STRATA_METAL_STEP_BELL");
+            md::set_hw_topo_override_for_test(&m3_24g);
+            md::set_metal_autotune_override_for_test(1);
+            require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m3_24g unset STRATA_METAL_BELL_CARD_ROWS stays false");
+            require(MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m3_24g unset STRATA_METAL_STEP_BELL resolves to true");
+            setenv("STRATA_METAL_BELL_CARD_ROWS", "1", 1);
+            require(MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m3_24g explicit =1 enables STRATA_METAL_BELL_CARD_ROWS");
+            for (const char* off_v : {"0", "invalid"}) {
+                setenv("STRATA_METAL_BELL_CARD_ROWS", off_v, 1);
+                setenv("STRATA_METAL_STEP_BELL", off_v, 1);
+                require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                        "m3_24g explicit 0/invalid disables STRATA_METAL_BELL_CARD_ROWS");
+                require(!MetalEndReadTestEngine::test_step_bell_enabled(),
+                        "m3_24g explicit 0/invalid rolls back STRATA_METAL_STEP_BELL");
+            }
+            unsetenv("STRATA_METAL_BELL_CARD_ROWS");
+            unsetenv("STRATA_METAL_STEP_BELL");
+            md::set_metal_autotune_override_for_test(0);
+            require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m3_24g autotune=0 keeps STRATA_METAL_BELL_CARD_ROWS false");
+            require(!MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m3_24g autotune=0 rolls back STRATA_METAL_STEP_BELL");
+            md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
+            md::set_metal_autotune_override_for_test(1);
+            require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m3_pro_14c_24g unset STRATA_METAL_BELL_CARD_ROWS stays false (Layer 2 M4-16G only)");
+            require(MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m3_pro_14c_24g (apple9-stream-base) unset STRATA_METAL_STEP_BELL resolves to true");
+            md::set_hw_topo_override_for_test(&m4_pro_20c_48g);
+            require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m4_pro_20c_48g (apple9-base) unset STRATA_METAL_BELL_CARD_ROWS stays false");
+            require(!MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m4_pro_20c_48g (apple9-base) unset STRATA_METAL_STEP_BELL stays false");
+            setenv("STRATA_METAL_BELL_CARD_ROWS", "1", 1);
+            setenv("STRATA_METAL_STEP_BELL", "1", 1);
+            require(MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m4_pro_20c_48g explicit =1 enables STRATA_METAL_BELL_CARD_ROWS");
+            require(MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m4_pro_20c_48g explicit =1 enables STRATA_METAL_STEP_BELL");
         }
 
         require(Engine::parse_metal_scratch_sized_regrow_env(nullptr) == -1,
@@ -4548,6 +5439,674 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         }
     }
 
+    // 8. Proportional Metal deferred MMQ/mqx sizing (STRATA_METAL_MMQ_SIZED_ALLOC; default ON on apple9-m4-16g,
+    //    apple9-m3-24g, and apple10-m5-16g under STRATA_METAL_AUTOTUNE, OFF on ungraduated tiers):
+    //    (a) env parser + tier policy matrix across graduated & ungraduated tiers,
+    //    (b) compute_metal_moe_mmq_layout exact byte proportionality & flag combinations,
+    //    (c) metal_mmq_target_rows bucketing & independence from scratch_sized_regrow,
+    //    (d) Default-OFF invariance on ungraduated tiers (always allocates full rows_),
+    //    (e) Sized materialize (64 -> 128, exact 1/8 full & mqx_bytes_),
+    //    (f) In-prompt safe regrow (64 -> 200 -> 600 => 128 -> 256 -> 1024, drops held_xq_, 0 leak),
+    //    (g) Release + re-materialize smaller on next turn (1024 -> release -> 64 -> 128),
+    //    (h) take_prompt() delta proactive headroom avoids unnecessary slab evictions,
+    //    (i) Capture safety (unmaterialized capture allocates full rows_ & pins; regrow during capture throws),
+    //    (j) 6-slot (has_mqx=false) sized materialize + eager (total==0) no-op guard.
+    {
+        namespace md = strata::poly::metal_detail;
+
+        // (a) Env parser + tier policy matrix across graduated & ungraduated tiers
+        require(Engine::parse_metal_mmq_sized_alloc_env(nullptr) == -1,
+                "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC returns -1");
+        require(Engine::parse_metal_mmq_sized_alloc_env("") == -1,
+                "8a: empty STRATA_METAL_MMQ_SIZED_ALLOC returns -1");
+        require(Engine::parse_metal_mmq_sized_alloc_env("0") == 0, "8a: 0 -> 0");
+        require(Engine::parse_metal_mmq_sized_alloc_env("false") == 0, "8a: false -> 0");
+        require(Engine::parse_metal_mmq_sized_alloc_env("OFF") == 0, "8a: OFF -> 0");
+        require(Engine::parse_metal_mmq_sized_alloc_env("1") == 1, "8a: 1 -> 1");
+        require(Engine::parse_metal_mmq_sized_alloc_env("true") == 1, "8a: true -> 1");
+        require(Engine::parse_metal_mmq_sized_alloc_env("ON") == 1, "8a: ON -> 1");
+        for (const char* bad : {"2", "-1", "auto", "bogus", " 1"}) {
+            bool threw = false;
+            try {
+                (void) Engine::parse_metal_mmq_sized_alloc_env(bad);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            require(threw, "8a: invalid STRATA_METAL_MMQ_SIZED_ALLOC must throw std::runtime_error");
+        }
+        {
+            struct TopoGuard {
+                TopoGuard() { md::set_metal_m3_broad_opt_override_for_test(0); }
+                ~TopoGuard() {
+                    md::set_hw_topo_override_for_test(nullptr);
+                    md::set_metal_autotune_override_for_test(-1);
+                    md::set_metal_m3_broad_opt_override_for_test(-1);
+                }
+            } guard;
+            md::MetalHwTopo m4_16g{};
+            m4_16g.is_apple10 = false;
+            m4_16g.gpu_gen = 16;
+            m4_16g.gpu_cores = 10;
+            m4_16g.host_ram_bytes = 16 * GiB;
+            md::MetalHwTopo m4_32g{};
+            m4_32g.is_apple10 = false;
+            m4_32g.gpu_gen = 16;
+            m4_32g.gpu_cores = 10;
+            m4_32g.host_ram_bytes = 32 * GiB;
+            md::MetalHwTopo m3_16g{};
+            m3_16g.is_apple10 = false;
+            m3_16g.gpu_gen = 15;
+            m3_16g.gpu_cores = 10;
+            m3_16g.host_ram_bytes = 16 * GiB;
+            md::MetalHwTopo m3_24g{};
+            m3_24g.is_apple10 = false;
+            m3_24g.gpu_gen = 15;
+            m3_24g.gpu_cores = 10;
+            m3_24g.host_ram_bytes = 24 * GiB;
+            md::MetalHwTopo m3_pro_14c_24g{};
+            m3_pro_14c_24g.is_apple10 = false;
+            m3_pro_14c_24g.gpu_gen = 15;
+            m3_pro_14c_24g.gpu_cores = 14;
+            m3_pro_14c_24g.host_ram_bytes = 24 * GiB;
+            md::MetalHwTopo a10_64g{};
+            a10_64g.is_apple10 = true;
+            a10_64g.gpu_gen = 17;
+            a10_64g.gpu_cores = 20;
+            a10_64g.host_ram_bytes = 64 * GiB;
+            md::MetalHwTopo m5_8c_16g{};
+            m5_8c_16g.is_apple10 = true;
+            m5_8c_16g.gpu_gen = 17;
+            m5_8c_16g.gpu_cores = 8;
+            m5_8c_16g.host_ram_bytes = 16 * GiB;
+            md::MetalHwTopo m5_10c_16g{};
+            m5_10c_16g.is_apple10 = true;
+            m5_10c_16g.gpu_gen = 17;
+            m5_10c_16g.gpu_cores = 10;
+            m5_10c_16g.host_ram_bytes = 16 * GiB;
+            md::MetalHwTopo a11_20c_64g{};
+            a11_20c_64g.is_apple10 = true;
+            a11_20c_64g.is_apple11 = true;
+            a11_20c_64g.gpu_gen = 18;
+            a11_20c_64g.gpu_cores = 20;
+            a11_20c_64g.host_ram_bytes = 64 * GiB;
+
+            MetalEndReadTestEngine env_eng;
+            env_eng.set_mmq_sized_alloc_env(-1);
+            for (const md::MetalHwTopo& t : {m3_16g, m3_pro_14c_24g, m4_32g, a10_64g, m5_10c_16g, a11_20c_64g}) {
+                md::set_hw_topo_override_for_test(&t);
+                md::set_metal_autotune_override_for_test(1);
+                require(!env_eng.test_mmq_sized_alloc_enabled(),
+                        "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC must stay strictly Default-OFF on non-graduated tiers");
+                md::set_metal_autotune_override_for_test(0);
+                require(!env_eng.test_mmq_sized_alloc_enabled(),
+                        "8a: autotune=0 keeps STRATA_METAL_MMQ_SIZED_ALLOC OFF");
+            }
+            for (const md::MetalHwTopo& t : {m5_8c_16g, m3_24g, m4_16g}) {
+                env_eng.set_mmq_sized_alloc_env(-1);
+                md::set_hw_topo_override_for_test(&t);
+                md::set_metal_autotune_override_for_test(1);
+                require(env_eng.test_mmq_sized_alloc_enabled(),
+                        "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC resolves to true on graduated Layer 2 tier (autotune=1)");
+                md::set_metal_autotune_override_for_test(0);
+                require(!env_eng.test_mmq_sized_alloc_enabled(),
+                        "8a: autotune=0 rolls back STRATA_METAL_MMQ_SIZED_ALLOC on graduated Layer 2 tier");
+                md::set_metal_autotune_override_for_test(1);
+                env_eng.set_mmq_sized_alloc_env(0);
+                require(!env_eng.test_mmq_sized_alloc_enabled(),
+                        "8a: explicit =0 disables STRATA_METAL_MMQ_SIZED_ALLOC on graduated Layer 2 tier");
+            }
+            env_eng.set_mmq_sized_alloc_env(1);
+            md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
+            md::set_metal_autotune_override_for_test(1);
+            require(env_eng.test_mmq_sized_alloc_enabled(),
+                    "8a: explicit =1 enables mmq_sized_alloc on non-graduated tier");
+            env_eng.set_mmq_sized_alloc_env(0);
+            require(!env_eng.test_mmq_sized_alloc_enabled(), "8a: explicit =0 disables mmq_sized_alloc");
+
+            // Direct Metal runtime branch matrix for STRATA_POLY_FAST_TOPP (Layer 1 common) and
+            // STRATA_POLY_BCO_WARM_RESUME (Layer 2 apple9-m4-16g & apple9-m3-24g) via shared production resolvers.
+            auto check_fast_and_bco_matrix = [&](const char* label, const md::MetalHwTopo& topo, int at_mode,
+                                                 bool expect_fast_topp, bool expect_bco_warm) {
+                md::set_hw_topo_override_for_test(&topo);
+                md::set_metal_autotune_override_for_test(at_mode);
+                for (const char* unset_v : {(const char*) nullptr, ""}) {
+                    require(strata::poly::Sampler::fast_topp_enabled_for_env(unset_v) == expect_fast_topp, label);
+                    require(md::metal_bco_warm_resume_enabled_for_env(unset_v) == expect_bco_warm, label);
+                }
+                for (const char* on_v : {"1", "on", "ON", "true", "TRUE", "yes", "YES"}) {
+                    require(strata::poly::Sampler::fast_topp_enabled_for_env(on_v), label);
+                    require(md::metal_bco_warm_resume_enabled_for_env(on_v), label);
+                }
+                for (const char* off_v : {"0", "off", "OFF", "false", "FALSE", "no", "NO", "invalid", "2", "trueish"}) {
+                    require(!strata::poly::Sampler::fast_topp_enabled_for_env(off_v), label);
+                    require(!md::metal_bco_warm_resume_enabled_for_env(off_v), label);
+                }
+            };
+            check_fast_and_bco_matrix("8a: m4_16g autotune=1", m4_16g, 1, true, true);
+            check_fast_and_bco_matrix("8a: m4_16g autotune=0", m4_16g, 0, false, false);
+            check_fast_and_bco_matrix("8a: m3_24g autotune=1", m3_24g, 1, true, true);
+            check_fast_and_bco_matrix("8a: m3_24g autotune=0", m3_24g, 0, false, false);
+            check_fast_and_bco_matrix("8a: m3_16g autotune=1", m3_16g, 1, true, false);
+            check_fast_and_bco_matrix("8a: m3_pro_14c_24g autotune=1", m3_pro_14c_24g, 1, true, false);
+            check_fast_and_bco_matrix("8a: m4_32g autotune=1", m4_32g, 1, true, false);
+            check_fast_and_bco_matrix("8a: a10_64g autotune=1", a10_64g, 1, true, false);
+            check_fast_and_bco_matrix("8a: m5_8c_16g autotune=1", m5_8c_16g, 1, true, false);
+            check_fast_and_bco_matrix("8a: m5_10c_16g autotune=1", m5_10c_16g, 1, true, false);
+            check_fast_and_bco_matrix("8a: a11_20c_64g autotune=1", a11_20c_64g, 1, false, false);
+        }
+
+        // (b) compute_metal_moe_mmq_layout proportionality & flag matrix
+        {
+            const auto l128 = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, false, false, true);
+            const auto l256 = Engine::compute_metal_moe_mmq_layout(256, 8, 2048, 512, 8192, false, false, true);
+            const auto l512 = Engine::compute_metal_moe_mmq_layout(512, 8, 2048, 512, 8192, false, false, true);
+            const auto l1024 = Engine::compute_metal_moe_mmq_layout(1024, 8, 2048, 512, 8192, false, false, true);
+            require(l128.total > 0 && l128.mqx_bytes > 0, "8b: 128-row layout must be non-zero");
+            require(l256.total == 2 * l128.total && l512.total == 4 * l128.total && l1024.total == 8 * l128.total,
+                    "8b: 128/256/512/1024 layouts must scale exactly 1:2:4:8");
+            require(l256.mqx_bytes == 2 * l128.mqx_bytes && l512.mqx_bytes == 4 * l128.mqx_bytes &&
+                        l1024.mqx_bytes == 8 * l128.mqx_bytes,
+                    "8b: mqx_bytes must scale exactly 1:2:4:8");
+            for (int k = 0; k < 7; ++k) {
+                require((l128.at[k] & 255u) == 0, "8b: every slot offset must be 256-byte aligned");
+                if (k > 0) require(l128.at[k] >= l128.at[k - 1], "8b: offsets must be non-decreasing");
+            }
+            require(l128.at[5] == l128.at[6], "8b: non-mixed_tiles has 0-byte slot 5 (mqu_)");
+
+            const auto l128_mix = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, false, true, true);
+            const auto l1024_mix = Engine::compute_metal_moe_mmq_layout(1024, 8, 2048, 512, 8192, false, true, true);
+            require(l128_mix.total > l128.total && l128_mix.at[6] > l128_mix.at[5],
+                    "8b: mixed_tiles reserves non-zero slot 5 (mqu_)");
+            require(l1024_mix.total == 8 * l128_mix.total, "8b: mixed_tiles layout scales 1:8");
+
+            const auto l128_nomqx = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, false, false, false);
+            require(l128_nomqx.mqx_bytes == 0 && l128_nomqx.at[6] == 0 &&
+                        l128_nomqx.total == l128.at[6],
+                    "8b: defer_mqx=false excludes slot 6 and sets mqx_bytes=0");
+
+            const auto l128_cmoe = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, true, false, true);
+            require(l128_cmoe.at[6] == 0 && l128_cmoe.mqx_bytes == l128.mqx_bytes &&
+                        l128_cmoe.total == ((l128.mqx_bytes + 255) / 256 * 256),
+                    "8b: custom_moe=true, mixed=false, defer_mqx=true allocates only mqx_");
+
+            const auto l128_cmoe_mix = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, true, true, true);
+            require(l128_cmoe_mix.at[5] == 0 && l128_cmoe_mix.at[6] > 0 &&
+                        l128_cmoe_mix.total == l128_cmoe_mix.at[6] + l128_cmoe.total,
+                    "8b: custom_moe=true, mixed=true, defer_mqx=true allocates mqu_ + mqx_");
+
+            const auto l128_empty = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, true, false, false);
+            require(l128_empty.total == 0 && l128_empty.mqx_bytes == 0,
+                    "8b: custom_moe=true, mixed=false, defer_mqx=false has total==0");
+
+            const auto l0 = Engine::compute_metal_moe_mmq_layout(0, 8, 2048, 512, 8192, false, false, true);
+            require(l0.total == 0 && l0.mqx_bytes == 0, "8b: cap_rows==0 produces empty layout");
+        }
+
+        // (c) metal_mmq_target_rows bucketing & independence from scratch_sized_regrow
+        {
+            MetalEndReadTestEngine eng;
+            eng.set_rows_for_target_test(1024);
+            eng.set_scratch_sized_regrow_env(1);
+            eng.set_mmq_sized_alloc_env(0);
+            require(eng.test_mmq_target_rows(64) == 1024,
+                    "8c: mmq_sized_alloc=0 returns rows_ even when scratch_sized_regrow=1");
+
+            eng.set_scratch_sized_regrow_env(0);
+            eng.set_mmq_sized_alloc_env(1);
+            require(eng.test_mmq_target_rows(0) == 1024, "8c: need_rows=0 -> rows_");
+            require(eng.test_mmq_target_rows(-1) == 1024, "8c: need_rows<0 -> rows_");
+            require(eng.test_mmq_target_rows(17) == 128, "8c: 17 -> 128");
+            require(eng.test_mmq_target_rows(64) == 128, "8c: 64 -> 128 (independent of scratch_sized_regrow=0)");
+            require(eng.test_mmq_target_rows(128) == 128, "8c: 128 -> 128");
+            require(eng.test_mmq_target_rows(129) == 256, "8c: 129 -> 256");
+            require(eng.test_mmq_target_rows(200) == 256, "8c: 200 -> 256");
+            require(eng.test_mmq_target_rows(256) == 256, "8c: 256 -> 256");
+            require(eng.test_mmq_target_rows(257) == 512, "8c: 257 -> 512");
+            require(eng.test_mmq_target_rows(512) == 512, "8c: 512 -> 512");
+            require(eng.test_mmq_target_rows(513) == 1024, "8c: 513 -> 1024");
+            require(eng.test_mmq_target_rows(1024) == 1024, "8c: 1024 -> 1024");
+            require(eng.test_mmq_target_rows(2048) == 1024, "8c: 2048 -> 1024");
+
+            eng.set_rows_for_target_test(64);
+            require(eng.test_mmq_target_rows(40) == 64, "8c: rows_=64 clamps bucket 128 to rows_=64");
+        }
+
+        // (d)-(g) Default-OFF invariance, sized materialize, in-prompt safe regrow, release & re-materialize smaller
+        {
+            // Small proportional dimensions (128..1024 rows) so real Metal dmalloc stays < 2 MiB on test hardware.
+            constexpr int kRows = 1024;
+            constexpr int kUsed = 2;
+            constexpr int64_t kEmbd = 64;
+            constexpr int64_t kFfExp = 64;
+            constexpr int64_t kQMax = 128;
+            const auto l128 = Engine::compute_metal_moe_mmq_layout(128, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l256 = Engine::compute_metal_moe_mmq_layout(256, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l1024 = Engine::compute_metal_moe_mmq_layout(kRows, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            require(l1024.total == 8 * l128.total && l256.total == 2 * l128.total,
+                    "8d: test fixture dimensions scale 1:2:8");
+
+            MetalEndReadTestEngine eng;
+            eng.setup_temp_stage_fixture(256 * KiB, 16 * GiB, /*env_mode=*/0);
+            eng.setup_sized_deferred_mmq_fixture(kRows, kUsed, kEmbd, kFfExp, kQMax,
+                                                 /*custom_moe=*/false, /*mixed_tiles=*/true, /*has_mqx=*/true);
+            const uint64_t dev_base = eng.tracked_dev_bytes();
+
+            // (d) Default-OFF invariance on non-graduated tier (m3_pro_14c_24g: unset -1 and explicit 0 both allocate
+            //     full rows_=1024 even for min_rows=64)
+            {
+                md::MetalHwTopo m3_pro_14c_24g{};
+                m3_pro_14c_24g.is_apple10 = false;
+                m3_pro_14c_24g.gpu_gen = 15;
+                m3_pro_14c_24g.gpu_cores = 14;
+                m3_pro_14c_24g.host_ram_bytes = 24 * GiB;
+                struct TopoReset {
+                    ~TopoReset() { md::set_hw_topo_override_for_test(nullptr); }
+                } topo_reset;
+                md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
+                for (int off_env : {-1, 0}) {
+                    eng.set_mmq_sized_alloc_env(off_env);
+                    eng.call_ensure_deferred_mmq(64);
+                    require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr &&
+                                eng.deferred_mmq_ptrs_populated(),
+                            "8d: Default-OFF materializes deferred MMQ");
+                    require(eng.deferred_mmq_cap_rows() == kRows &&
+                                eng.deferred_mmq_cur_bytes() == l1024.total &&
+                                eng.mqx_bytes_val() == l1024.mqx_bytes,
+                            "8d: Default-OFF allocates full rows_=1024 even when min_rows=64");
+                    require(eng.tracked_dev_bytes() == dev_base + (uint64_t) l1024.total,
+                            "8d: Default-OFF tracks exact full allocation bytes");
+                    eng.end_read(/*allow_refill=*/false);
+                    require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                                eng.deferred_mmq_cap_rows() == 0 && eng.deferred_mmq_cur_bytes() == 0 &&
+                                eng.tracked_dev_bytes() == dev_base,
+                            "8d: Default-OFF end_read() frees back to dev_base");
+                }
+            }
+
+            // (e) Sized materialize (min_rows=64 -> cap_rows=128, exact 1/8 full & mqx_bytes_)
+            eng.set_mmq_sized_alloc_env(1);
+            eng.call_ensure_deferred_mmq(64);
+            void* const p128 = eng.deferred_mmq_base();
+            require(!eng.deferred_mmq_flag() && p128 != nullptr && eng.deferred_mmq_ptrs_populated(),
+                    "8e: min_rows=64 materializes 128-row deferred MMQ");
+            require(eng.deferred_mmq_cap_rows() == 128 &&
+                        eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.deferred_mmq_cur_bytes() * 8 == l1024.total &&
+                        eng.mqx_bytes_val() == l128.mqx_bytes,
+                    "8e: 128-row materialize has exact 1/8 bytes and exact mqx_bytes_");
+            require(eng.tracked_dev_bytes() == dev_base + (uint64_t) l128.total,
+                    "8e: tracked dev_alloc_bytes_ equals exact 128-row layout");
+
+            // Fast-path reuse when subsequent call fits in 128-row bucket
+            eng.call_ensure_mqx(100);
+            require(eng.deferred_mmq_base() == p128 && eng.deferred_mmq_cap_rows() == 128,
+                    "8e: min_rows=100 reuses 128-row buffer without realloc");
+
+            // (f) In-prompt safe regrow (64 -> 200 -> 600 => 128 -> 256 -> 1024, drops held_xq_, no leak)
+            const float dummy_x = 1.0f;
+            eng.set_held_x_for_test(&dummy_x, eng.mqx_ptr());
+            eng.call_ensure_mqx(200);
+            void* const p256 = eng.deferred_mmq_base();
+            require(p256 != nullptr && eng.deferred_mmq_ptrs_populated(), "8f: 128->256 regrow populates all 7 ptrs");
+            require(eng.deferred_mmq_cap_rows() == 256 &&
+                        eng.deferred_mmq_cur_bytes() == l256.total &&
+                        eng.mqx_bytes_val() == l256.mqx_bytes,
+                    "8f: 200-row call regrows to 256-row bucket with exact bytes and mqx_bytes_");
+            require(eng.held_xq_ptr() == nullptr, "8f: 128->256 regrow must drop held_xq_");
+            require(eng.is_dev_tracked(p256) && (p128 == p256 || !eng.is_dev_tracked(p128)),
+                    "8f: old 128-row buffer untracked and new 256-row buffer tracked");
+            require(eng.tracked_dev_bytes() == dev_base + (uint64_t) l256.total,
+                    "8f: 128->256 regrow leaves zero leaked bytes");
+
+            eng.set_held_x_for_test(&dummy_x, eng.mqx_ptr());
+            eng.call_ensure_deferred_mmq(600);
+            void* const p1024 = eng.deferred_mmq_base();
+            require(p1024 != nullptr && eng.deferred_mmq_ptrs_populated(),
+                    "8f: 256->1024 regrow populates all 7 ptrs");
+            require(eng.deferred_mmq_cap_rows() == kRows &&
+                        eng.deferred_mmq_cur_bytes() == l1024.total &&
+                        eng.mqx_bytes_val() == l1024.mqx_bytes,
+                    "8f: 600-row call regrows to full 1024-row bucket with exact bytes and mqx_bytes_");
+            require(eng.held_xq_ptr() == nullptr, "8f: 256->1024 regrow must drop held_xq_");
+            require(eng.is_dev_tracked(p1024) && (p256 == p1024 || !eng.is_dev_tracked(p256)),
+                    "8f: old 256-row buffer untracked and new 1024-row buffer tracked");
+            require(eng.tracked_dev_bytes() == dev_base + (uint64_t) l1024.total,
+                    "8f: 256->1024 regrow leaves zero leaked bytes");
+
+            // Smaller call while at 1024 must NOT shrink mid-turn
+            eng.call_ensure_deferred_mmq(64);
+            require(eng.deferred_mmq_base() == p1024 && eng.deferred_mmq_cap_rows() == kRows,
+                    "8f: smaller min_rows=64 while at 1024 is a no-op");
+
+            // (g) Release + re-materialize smaller on next turn (1024 -> release -> 64 -> 128)
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.deferred_mmq_ptrs_cleared() && eng.deferred_mmq_cap_rows() == 0 &&
+                        eng.deferred_mmq_cur_bytes() == 0 && eng.mqx_bytes_val() == l1024.mqx_bytes &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8g: end_read() frees 1024-row MMQ, resets cap/cur=0, restores full mqx_bytes_, zero leak");
+
+            eng.call_ensure_mqx(64);
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr &&
+                        eng.deferred_mmq_cap_rows() == 128 &&
+                        eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.mqx_bytes_val() == l128.mqx_bytes &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l128.total,
+                    "8g: next turn min_rows=64 re-materializes smaller 128-row bucket");
+            eng.call_release_deferred_mmq();
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8g: release frees 128-row buffer cleanly");
+
+            // (i) Capture safety
+            //   (i.1) Unmaterialized during capture: allocates FULL rows_ (1024) and pins captured=true;
+            //         release / end_read must NOT free pinned buffer until metal_invalidate_graphs().
+            {
+                auto s = static_cast<strata::gpu::Stream>(eng.stream_ptr());
+                require(strata::gpu::begin_capture(s) == strata::gpu::kSuccess,
+                        "8i: begin_capture for unmaterialized MMQ check");
+                eng.call_ensure_deferred_mmq(64);
+                strata::gpu::Graph gr{};
+                require(strata::gpu::end_capture(s, &gr) == strata::gpu::kSuccess,
+                        "8i: end_capture for unmaterialized MMQ check");
+                if (gr) strata::gpu::graph_destroy(gr);
+            }
+            void* const p_cap = eng.deferred_mmq_base();
+            require(!eng.deferred_mmq_flag() && p_cap != nullptr && eng.deferred_mmq_captured() &&
+                        eng.deferred_mmq_cap_rows() == kRows &&
+                        eng.deferred_mmq_cur_bytes() == l1024.total &&
+                        eng.mqx_bytes_val() == l1024.mqx_bytes,
+                    "8i: ensure_metal_moe_mmq_buffers(64) during capture allocates full rows_ and pins captured=true");
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_base() == p_cap && eng.deferred_mmq_ptrs_populated(),
+                    "8i: end_read() must NOT free capture-pinned MMQ buffer");
+            eng.call_release_deferred_mmq();
+            require(eng.deferred_mmq_base() == p_cap && eng.deferred_mmq_ptrs_populated(),
+                    "8i: release_metal_moe_mmq_buffers() must NOT free capture-pinned MMQ buffer");
+            eng.call_invalidate_graphs();
+            require(!eng.deferred_mmq_captured(), "8i: metal_invalidate_graphs() unpins captured MMQ");
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8i: end_read() after metal_invalidate_graphs() reclaims unpinned MMQ cleanly");
+
+            //   (i.2) Already materialized at 128 < rows_: capture calls with min_rows <= cap_rows (32, 64)
+            //         MUST reuse the same buffer without throwing and pin captured=true (so release skips freeing);
+            //         larger min_rows (200 > 128) during capture MUST throw std::logic_error and preserve p128_live;
+            //         a subsequent non-capturing regrow (200) cleanly unpins & upgrades 128 -> 256.
+            eng.call_ensure_deferred_mmq(64);
+            void* const p128_live = eng.deferred_mmq_base();
+            require(p128_live != nullptr && eng.deferred_mmq_cap_rows() == 128 && !eng.deferred_mmq_captured(),
+                    "8i: 128-row buffer live and uncaptured before capture-reuse check");
+            {
+                auto s = static_cast<strata::gpu::Stream>(eng.stream_ptr());
+                require(strata::gpu::begin_capture(s) == strata::gpu::kSuccess,
+                        "8i: begin_capture for capture-reuse check");
+                eng.call_ensure_deferred_mmq(32);
+                eng.call_ensure_mqx(64);
+                strata::gpu::Graph gr{};
+                require(strata::gpu::end_capture(s, &gr) == strata::gpu::kSuccess,
+                        "8i: end_capture for capture-reuse check");
+                if (gr) strata::gpu::graph_destroy(gr);
+            }
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() == p128_live &&
+                        eng.deferred_mmq_cap_rows() == 128 && eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.deferred_mmq_captured() && eng.deferred_mmq_ptrs_match_layout(l128),
+                    "8i: capture with min_rows<=cap_rows reuses 128-row buffer and pins captured=true");
+            eng.call_release_deferred_mmq();
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_base() == p128_live && eng.deferred_mmq_captured() &&
+                        eng.deferred_mmq_cap_rows() == 128,
+                    "8i: capture-pinned 128-row buffer must NOT be freed by release or end_read");
+
+            bool threw_cap_regrow = false;
+            {
+                auto s = static_cast<strata::gpu::Stream>(eng.stream_ptr());
+                require(strata::gpu::begin_capture(s) == strata::gpu::kSuccess,
+                        "8i: begin_capture for regrow-during-capture guard");
+                try {
+                    eng.call_ensure_deferred_mmq(200);
+                } catch (const std::logic_error&) {
+                    threw_cap_regrow = true;
+                }
+                strata::gpu::Graph gr{};
+                require(strata::gpu::end_capture(s, &gr) == strata::gpu::kSuccess,
+                        "8i: end_capture for regrow-during-capture guard");
+                if (gr) strata::gpu::graph_destroy(gr);
+            }
+            require(threw_cap_regrow, "8i: regrow during stream capture must throw std::logic_error");
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() == p128_live &&
+                        eng.deferred_mmq_cap_rows() == 128 && eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.deferred_mmq_captured() && eng.deferred_mmq_ptrs_match_layout(l128),
+                    "8i: failed regrow during capture must leave pinned 128-row buffer intact");
+
+            // Non-capturing upgrade from capture-pinned 128 -> 256 invalidates graphs, unpins, and regrows cleanly.
+            eng.call_ensure_deferred_mmq(200);
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr &&
+                        !eng.deferred_mmq_captured() && eng.deferred_mmq_cap_rows() == 256 &&
+                        eng.deferred_mmq_cur_bytes() == l256.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l256) &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l256.total,
+                    "8i: non-capturing regrow from pinned 128 -> 256 invalidates graphs and upgrades cleanly");
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.deferred_mmq_cap_rows() == 0 && eng.mqx_bytes_val() == l1024.mqx_bytes &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8i: cleanup after capture-reuse & regrow-guard check");
+        }
+
+        // (k) Regrow failure & recovery hygiene:
+        //     (1) Headroom-shrink throw during 128 -> 256 regrow leaves previous 128-row buffer & pointers intact,
+        //         and subsequent retry recovers cleanly.
+        //     (2) Full 128 -> 256 -> 512 -> 1024 -> release -> 128 -> release cycle maintains exact layout offsets
+        //         and mqx_bytes_ consistency with zero leaked bytes.
+        {
+            constexpr int kRows = 1024;
+            constexpr int kUsed = 2;
+            constexpr int64_t kEmbd = 64;
+            constexpr int64_t kFfExp = 64;
+            constexpr int64_t kQMax = 128;
+            const auto l128 = Engine::compute_metal_moe_mmq_layout(128, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l256 = Engine::compute_metal_moe_mmq_layout(256, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l512 = Engine::compute_metal_moe_mmq_layout(512, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l1024 = Engine::compute_metal_moe_mmq_layout(kRows, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+
+            MetalEndReadTestEngine eng;
+            eng.setup_temp_stage_fixture(256 * KiB, 16 * GiB, /*env_mode=*/0);
+            eng.setup_sized_deferred_mmq_fixture(kRows, kUsed, kEmbd, kFfExp, kQMax,
+                                                 /*custom_moe=*/false, /*mixed_tiles=*/true, /*has_mqx=*/true);
+            eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+            eng.populate_slab(0, {0, 1});
+            eng.populate_slab(0, {2, 3});
+            eng.set_mmq_sized_alloc_env(1);
+            const uint64_t dev_base = eng.tracked_dev_bytes();
+
+            eng.call_ensure_deferred_mmq(64);
+            void* const p128 = eng.deferred_mmq_base();
+            require(p128 != nullptr && eng.deferred_mmq_ptrs_match_layout(l128),
+                    "8k: initial 128-row pointers & mqx_bytes_ match layout");
+            const float dummy_x = 1.0f;
+            eng.set_held_x_for_test(&dummy_x, eng.mqx_ptr());
+
+            // Inject throw on 2nd on_drop_recordings() call (inside metal_proactive_prompt_headroom -> shrink_cache).
+            const size_t cap = eng.small_ram_cap();
+            eng.use_real_alloc_delta = false;
+            eng.mock_non_cache_metal = cap - eng.cache_bytes() - (l256.total - l128.total) + 32 * KiB;
+            eng.drop_recordings_calls = 0;
+            eng.fail_drop_recordings_on_call = 2;
+            bool threw_headroom = false;
+            try {
+                eng.call_ensure_deferred_mmq(200);
+            } catch (const std::runtime_error&) {
+                threw_headroom = true;
+            }
+            eng.fail_drop_recordings_on_call = 0;
+            require(threw_headroom, "8k: headroom-shrink failure during regrow must propagate");
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() == p128 &&
+                        eng.deferred_mmq_cap_rows() == 128 && eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l128) && eng.held_xq_ptr() == nullptr &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l128.total,
+                    "8k: headroom-shrink failure must leave previous 128-row buffer & pointers intact with 0 leak");
+
+            // Recovery & full bucket ladder pointer/mqx_bytes_ verification: 128 -> 256 -> 512 -> 1024 -> release -> 128 -> release
+            eng.mock_non_cache_metal = 0;
+            eng.call_ensure_deferred_mmq(200);
+            require(eng.deferred_mmq_cap_rows() == 256 && eng.deferred_mmq_cur_bytes() == l256.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l256) &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l256.total,
+                    "8k: retry after headroom failure recovers cleanly to 256-row layout");
+            eng.call_ensure_deferred_mmq(400);
+            require(eng.deferred_mmq_cap_rows() == 512 && eng.deferred_mmq_cur_bytes() == l512.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l512) &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l512.total,
+                    "8k: 256 -> 512 regrow matches exact 512-row layout & mqx_bytes_");
+            eng.call_ensure_deferred_mmq(900);
+            require(eng.deferred_mmq_cap_rows() == kRows && eng.deferred_mmq_cur_bytes() == l1024.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l1024) &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l1024.total,
+                    "8k: 512 -> 1024 regrow matches exact full layout & mqx_bytes_");
+            eng.call_release_deferred_mmq();
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.deferred_mmq_ptrs_cleared() && eng.deferred_mmq_cap_rows() == 0 &&
+                        eng.deferred_mmq_cur_bytes() == 0 && eng.mqx_bytes_val() == l1024.mqx_bytes &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8k: release clears all pointers, restores full mqx_bytes_, and returns to dev_base");
+            eng.call_ensure_mqx(64);
+            require(eng.deferred_mmq_cap_rows() == 128 && eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l128) &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l128.total,
+                    "8k: re-materialize after release restores exact 128-row layout & mqx_bytes_");
+            eng.call_release_deferred_mmq();
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.mqx_bytes_val() == l1024.mqx_bytes && eng.tracked_dev_bytes() == dev_base,
+                    "8k: final release returns cleanly to dev_base");
+        }
+
+        // (h) take_prompt() proactive headroom uses sized target & delta bytes (avoids unnecessary evictions)
+        {
+            constexpr int kRows = 1024;
+            constexpr int kUsed = 2;
+            constexpr int64_t kEmbd = 64;
+            constexpr int64_t kFfExp = 64;
+            constexpr int64_t kQMax = 128;
+            const auto l128 = Engine::compute_metal_moe_mmq_layout(128, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l256 = Engine::compute_metal_moe_mmq_layout(256, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l1024 = Engine::compute_metal_moe_mmq_layout(kRows, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+
+            MetalEndReadTestEngine eng;
+            eng.setup_scratch_shrink_fixture(/*prompt_rows=*/kRows, 16 * GiB, /*max_read_rows=*/kRows);
+            eng.set_short_read_no_stage_max(0);
+            eng.set_scratch_sized_regrow_env(0);  // keep scratch at 31 few rows for take_prompt(20)
+            eng.set_mmq_sized_alloc_env(1);
+            eng.end_read(/*allow_refill=*/false);  // shrinks scratch to 31 rows
+            eng.setup_sized_deferred_mmq_fixture(kRows, kUsed, kEmbd, kFfExp, kQMax,
+                                                 /*custom_moe=*/false, /*mixed_tiles=*/true, /*has_mqx=*/true);
+            eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+            eng.populate_slab(0, {0, 1});
+            eng.populate_slab(0, {2, 3});
+            const size_t cap = eng.small_ram_cap();
+            const size_t slabs_before = eng.slab_count();
+            const size_t cache_before = eng.cache_bytes();
+            require(cap != SIZE_MAX && slabs_before == 2, "8h: 16 GiB cap and 2 slabs ready");
+
+            // Keep scratch at few (31 rows) and test take_prompt(20) (in 17..31 -> no scratch regrow, MMQ only!):
+            // Leave headroom strictly between l128.total and l1024.total so sized MMQ fits with 0 evictions!
+            const size_t room_above_128 = l128.total + 64 * KiB;
+            require(room_above_128 < l1024.total, "8h: 128-row + 64 KiB must be strictly below 1024-row total");
+            eng.use_real_alloc_delta = false;
+            eng.mock_non_cache_metal = cap - cache_before - room_above_128;
+            eng.set_prompt_shrink(/*active=*/false, 0);
+
+            eng.call_take_prompt(20);
+            void* const tp128 = eng.deferred_mmq_base();
+            require(!eng.deferred_mmq_flag() && tp128 != nullptr &&
+                        eng.deferred_mmq_cap_rows() == 128 &&
+                        eng.deferred_mmq_cur_bytes() == l128.total,
+                    "8h: take_prompt(20) with mmq_sized_alloc=1 materializes 128-row MMQ");
+            require(eng.slab_count() == slabs_before && eng.cache_bytes() == cache_before,
+                    "8h: take_prompt(20) sized MMQ fits in headroom with 0 slab evictions (vs full 1024 evicting)");
+
+            // Repeat take_prompt(25) stays inside 128-row bucket with 0 realloc and 0 evictions.
+            eng.call_take_prompt(25);
+            require(eng.deferred_mmq_base() == tp128 && eng.deferred_mmq_cap_rows() == 128 &&
+                        eng.slab_count() == slabs_before,
+                    "8h: take_prompt(25) reuses 128-row MMQ with 0 evictions");
+
+            // Tighten headroom so delta (l256 - l128) exceeds remaining room by 32 KiB and verify take_prompt(200)
+            // triggers proactive shrink and upgrades 128 -> 256 cleanly (with scratch also regrown).
+            eng.set_scratch_sized_regrow_env(1);
+            eng.mock_non_cache_metal = cap - cache_before - (l256.total - l128.total) + 32 * KiB;
+            eng.call_take_prompt(200);
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_cap_rows() == 256 &&
+                        eng.deferred_mmq_cur_bytes() == l256.total &&
+                        eng.mqx_bytes_val() == l256.mqx_bytes,
+                    "8h: take_prompt(200) upgrades MMQ 128 -> 256 cleanly");
+            require(eng.slab_count() < slabs_before && eng.cache_bytes() < cache_before,
+                    "8h: take_prompt(200) proactively shrinks cache when delta exceeds cap");
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.deferred_mmq_cap_rows() == 0,
+                    "8h: end_read() releases 256-row MMQ cleanly");
+
+            // Contrast under identical room_above_128 with Default-OFF (0): full 1024-row MMQ evicts slabs!
+            eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+            eng.populate_slab(0, {0, 1});
+            eng.populate_slab(0, {2, 3});
+            const size_t off_slabs_before = eng.slab_count();
+            const size_t off_cache_before = eng.cache_bytes();
+            eng.set_mmq_sized_alloc_env(0);
+            eng.mock_non_cache_metal = cap - off_cache_before - room_above_128;
+            eng.call_take_prompt(20);
+            require(eng.deferred_mmq_cap_rows() == kRows && eng.deferred_mmq_cur_bytes() == l1024.total,
+                    "8h: Default-OFF take_prompt(20) allocates full 1024-row MMQ");
+            require(eng.slab_count() < off_slabs_before && eng.cache_bytes() < off_cache_before,
+                    "8h: Default-OFF take_prompt(20) evicts slabs under identical headroom");
+            eng.end_read(/*allow_refill=*/false);
+        }
+
+        // (j) 6-slot (has_mqx=false) sized materialize + eager (total==0) no-op guard
+        {
+            constexpr int kRows = 1024;
+            const auto l128_6 = Engine::compute_metal_moe_mmq_layout(128, 2, 64, 64, 128, false, true, false);
+            MetalEndReadTestEngine eng;
+            eng.setup_temp_stage_fixture(256 * KiB, 16 * GiB, /*env_mode=*/0);
+            int dummy_mqx = 77;
+            eng.set_mqx_resident_for_test(&dummy_mqx, 9999);
+            eng.setup_sized_deferred_mmq_fixture(kRows, 2, 64, 64, 128,
+                                                 /*custom_moe=*/false, /*mixed_tiles=*/true, /*has_mqx=*/false);
+            eng.set_mmq_sized_alloc_env(1);
+            const uint64_t dev_base = eng.tracked_dev_bytes();
+
+            eng.call_ensure_mqx(64);
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.mqx_ptr() == &dummy_mqx && eng.mqx_bytes_val() == 9999,
+                    "8j: 6-slot ensure_metal_mqx_buffer(64) is a no-op and leaves resident mqx_ untouched");
+
+            eng.call_ensure_deferred_mmq(64);
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr &&
+                        eng.deferred_mmq_cap_rows() == 128 &&
+                        eng.deferred_mmq_cur_bytes() == l128_6.total &&
+                        eng.mqx_ptr() == &dummy_mqx && eng.mqx_bytes_val() == 9999 &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l128_6.total,
+                    "8j: 6-slot sized materialize allocates 128-row MoE MMQ without touching resident mqx_");
+            eng.call_release_deferred_mmq();
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.mqx_ptr() == &dummy_mqx && eng.mqx_bytes_val() == 9999 &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8j: 6-slot release preserves resident mqx_ and frees back to dev_base");
+            eng.set_mqx_resident_for_test(nullptr);
+
+            // Eager mode (metal_moe_mmq_total_ == 0) with mmq_sized_alloc=1 must be a total no-op
+            eng.setup_deferred_mmq_fixture(0, /*has_mqx=*/false);
+            eng.set_mmq_sized_alloc_env(1);
+            eng.call_ensure_deferred_mmq(64);
+            eng.call_ensure_mqx(64);
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.deferred_mmq_cap_rows() == 0 && eng.tracked_dev_bytes() == dev_base,
+                    "8j: eager mode (total==0) with mmq_sized_alloc=1 is an instant no-op");
+        }
+    }
+
     std::printf("  [PASS] test_metal_temp_stage_reclaim_and_reseed\n");
 }
 #endif
@@ -4823,68 +6382,68 @@ int main() {
         constexpr uint64_t GiB = uint64_t(1) << 30;
         constexpr size_t kLegacyRead = size_t(2048) << 20;
 
-        // 8a. compute_metal_read_bytes_cap: auto proportional scaling (Apple9/older: RAM/64; Apple10: RAM/32) + floor/ceiling clamp + explicit overrides
+        // 8a. compute_metal_read_bytes_cap: auto proportional scaling (default RAM/64; wide-read RAM/32) + floor/ceiling clamp + explicit overrides
         for (const char* auto_v : {static_cast<const char*>(nullptr), "", "auto", "AUTO", "Auto"}) {
-            // Default (is_apple10 = false): Apple9 and older keep total_ram / 64
+            // Default (allow_wide_read = false): standard Metal tiers keep total_ram / 64
             require(Engine::compute_metal_read_bytes_cap(auto_v, 0) == kLegacyRead,
-                    "auto with unknown total RAM keeps legacy 2048 MiB (Apple9/older)");
+                    "auto with unknown total RAM keeps legacy 2048 MiB (allow_wide_read=false)");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 2 * GiB) == 64 * MiB,
-                    "auto clamps tiny RAM to 64 MiB floor (Apple9/older)");
+                    "auto clamps tiny RAM to 64 MiB floor (allow_wide_read=false)");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 8 * GiB) == 128 * MiB,
-                    "auto on 8 GiB Apple9/older -> 128 MiB");
+                    "auto on 8 GiB allow_wide_read=false -> 128 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 16 * GiB) == 256 * MiB,
-                    "auto on 16 GiB Apple9/older -> 256 MiB");
+                    "auto on 16 GiB allow_wide_read=false -> 256 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 24 * GiB) == 384 * MiB,
-                    "auto on 24 GiB Apple9/older -> 384 MiB");
+                    "auto on 24 GiB allow_wide_read=false -> 384 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 32 * GiB) == 512 * MiB,
-                    "auto on 32 GiB Apple9/older -> 512 MiB");
+                    "auto on 32 GiB allow_wide_read=false -> 512 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 64 * GiB) == 1024 * MiB,
-                    "auto on 64 GiB Apple9/older -> 1024 MiB");
+                    "auto on 64 GiB allow_wide_read=false -> 1024 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 128 * GiB) == kLegacyRead,
-                    "auto on 128 GiB Apple9/older -> 2048 MiB");
+                    "auto on 128 GiB allow_wide_read=false -> 2048 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 256 * GiB) == kLegacyRead,
-                    "auto on 256 GiB Apple9/older clamps to 2048 MiB");
+                    "auto on 256 GiB allow_wide_read=false clamps to 2048 MiB");
 
-            // Apple10 (is_apple10 = true): widens auto cap to total_ram / 32
+            // Wide-read (allow_wide_read = true, Apple10 high-RAM >= 64 GiB under autotune): widens auto cap to total_ram / 32
             require(Engine::compute_metal_read_bytes_cap(auto_v, 0, kLegacyRead, true) == kLegacyRead,
-                    "auto with unknown total RAM keeps legacy 2048 MiB (Apple10)");
+                    "auto with unknown total RAM keeps legacy 2048 MiB (allow_wide_read=true)");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 2 * GiB, kLegacyRead, true) == 64 * MiB,
-                    "auto clamps tiny RAM to 64 MiB floor (Apple10)");
+                    "auto clamps tiny RAM to 64 MiB floor (allow_wide_read=true)");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 8 * GiB, kLegacyRead, true) == 256 * MiB,
-                    "auto on 8 GiB Apple10 -> 256 MiB");
+                    "auto on 8 GiB allow_wide_read=true -> 256 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 16 * GiB, kLegacyRead, true) == 512 * MiB,
-                    "auto on 16 GiB Apple10 -> 512 MiB (16K Qwen4 Layer-Outer)");
+                    "auto on 16 GiB allow_wide_read=true -> 512 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 24 * GiB, kLegacyRead, true) == 768 * MiB,
-                    "auto on 24 GiB Apple10 -> 768 MiB");
+                    "auto on 24 GiB allow_wide_read=true -> 768 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 32 * GiB, kLegacyRead, true) == 1024 * MiB,
-                    "auto on 32 GiB Apple10 -> 1024 MiB");
+                    "auto on 32 GiB allow_wide_read=true -> 1024 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 64 * GiB, kLegacyRead, true) == kLegacyRead,
-                    "auto on 64 GiB Apple10 -> 2048 MiB");
+                    "auto on 64 GiB allow_wide_read=true -> 2048 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 128 * GiB, kLegacyRead, true) == kLegacyRead,
-                    "auto on 128 GiB Apple10 -> 2048 MiB");
+                    "auto on 128 GiB allow_wide_read=true -> 2048 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 256 * GiB, kLegacyRead, true) == kLegacyRead,
-                    "auto on 256 GiB Apple10 clamps to 2048 MiB");
+                    "auto on 256 GiB allow_wide_read=true clamps to 2048 MiB");
         }
-        for (bool apple10 : {false, true}) {
-            require(Engine::compute_metal_read_bytes_cap("0", 16 * GiB, kLegacyRead, apple10) == kLegacyRead,
+        for (bool allow_wide : {false, true}) {
+            require(Engine::compute_metal_read_bytes_cap("0", 16 * GiB, kLegacyRead, allow_wide) == kLegacyRead,
                     "STRATA_METAL_MAX_READ_MIB=0 rolls back to full 2048 MiB");
-            require(Engine::compute_metal_read_bytes_cap("64", 16 * GiB, kLegacyRead, apple10) == 64 * MiB,
+            require(Engine::compute_metal_read_bytes_cap("64", 16 * GiB, kLegacyRead, allow_wide) == 64 * MiB,
                     "explicit 64 MiB cap");
-            require(Engine::compute_metal_read_bytes_cap("128", 64 * GiB, kLegacyRead, apple10) == 128 * MiB,
+            require(Engine::compute_metal_read_bytes_cap("128", 64 * GiB, kLegacyRead, allow_wide) == 128 * MiB,
                     "explicit 128 MiB cap");
-            require(Engine::compute_metal_read_bytes_cap("256", 16 * GiB, kLegacyRead, apple10) == 256 * MiB,
+            require(Engine::compute_metal_read_bytes_cap("256", 16 * GiB, kLegacyRead, allow_wide) == 256 * MiB,
                     "explicit 256 MiB cap rolls back 16 GiB to 8K");
-            require(Engine::compute_metal_read_bytes_cap("512", 16 * GiB, kLegacyRead, apple10) == 512 * MiB,
+            require(Engine::compute_metal_read_bytes_cap("512", 16 * GiB, kLegacyRead, allow_wide) == 512 * MiB,
                     "explicit 512 MiB cap");
-            require(Engine::compute_metal_read_bytes_cap("1024", 16 * GiB, kLegacyRead, apple10) == 1024 * MiB,
+            require(Engine::compute_metal_read_bytes_cap("1024", 16 * GiB, kLegacyRead, allow_wide) == 1024 * MiB,
                     "explicit 1024 MiB cap enables 32K FP32 Layer-Outer on 16 GiB");
-            require(Engine::compute_metal_read_bytes_cap("2048", 16 * GiB, kLegacyRead, apple10) == 2048 * MiB,
+            require(Engine::compute_metal_read_bytes_cap("2048", 16 * GiB, kLegacyRead, allow_wide) == 2048 * MiB,
                     "explicit 2048 MiB cap");
             for (const char* bad_cap :
                  {"32", "4096", "-1", "abc", "256m", " 128", "+128", "00", "99999999999999999999999"}) {
                 bool threw = false;
                 try {
-                    (void) Engine::compute_metal_read_bytes_cap(bad_cap, 16 * GiB, kLegacyRead, apple10);
+                    (void) Engine::compute_metal_read_bytes_cap(bad_cap, 16 * GiB, kLegacyRead, allow_wide);
                 } catch (const std::runtime_error&) {
                     threw = true;
                 }
@@ -5070,6 +6629,7 @@ int main() {
     test_metal_cover_budget_shrink();
     test_metal_prepare_prompt_kv();
     test_metal_end_read_reclaim();
+    test_metal_aimd_uma_engine();
 
     // 9. Engine::parse_metal_basinkv_qsa_prefill_env (default OFF / opt-in on Metal)
     {
@@ -5198,6 +6758,70 @@ int main() {
         require(!Engine::prefer_metal_agg_over_mpp(8192, 64 * GiB, true, true, true), "explicit STRATA_METAL_MOE_MPP -> false");
         require(!Engine::prefer_metal_agg_over_mpp(8192, 64 * GiB, true, false, false), "autotune=0 disables auto agg switch");
 
+        // 9c-2. prefer_metal_agg_over_mpp_layers
+        for (bool req_all : {false, true}) {
+            for (bool saw : {false, true}) {
+                for (bool all_a10 : {false, true}) {
+                    for (bool any_a10 : {false, true}) {
+                        for (bool any_planar : {false, true}) {
+                            require(!Engine::prefer_metal_agg_over_mpp_layers(false, req_all, saw, all_a10, any_a10,
+                                                                              any_planar),
+                                    "want_agg_long=false -> false in all cases");
+                        }
+                    }
+                }
+            }
+        }
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, false, true, false, true),
+                "default: mixed MoE layers -> false");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, false, true, true, true),
+                "default: all A10 MoE layers -> false");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, false, true, false, false),
+                "default: no A10 MoE layers -> true");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, false, false, true, false),
+                "default: zero MoE layers -> true");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, false, true, false, true, true),
+                "default with planar_q6_n8: mixed MoE layers unchanged -> false");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, false, true, true, true, true),
+                "default with planar_q6_n8: all A10 MoE layers unchanged -> false");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, false, true, false, false, true),
+                "default with planar_q6_n8: no A10 MoE layers unchanged -> true");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, false, false, true, false, true),
+                "default with planar_q6_n8: zero MoE layers unchanged -> true");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, true, true, false, true),
+                "require_all_a10: mixed MoE layers keep agg -> true");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, true, true, true),
+                "require_all_a10: all A10 MoE layers disable agg -> false");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, true, true, false, false),
+                "require_all_a10: no A10 MoE layers keep agg -> true");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, true, false, true, false),
+                "require_all_a10: zero MoE layers keep agg -> true");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, true, false, true, true),
+                "require_all_a10 with planar_q6_n8: mixed MoE layers disable agg -> false");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, true, true, true, true),
+                "require_all_a10 with planar_q6_n8: all A10 MoE layers disable agg -> false");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, true, false, false, true),
+                "require_all_a10 with planar_q6_n8: no A10 MoE layers disable agg -> false");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, false, true, false, true),
+                "require_all_a10 with planar_q6_n8: zero MoE layers disable agg -> false");
+        // Unconditional agg ban when any MoE layer holds Tile*K_N16 weights (even mixed-quant or require_all_a10=false).
+        for (bool want_agg : {false, true}) {
+            for (bool req_all : {false, true}) {
+                for (bool saw : {false, true}) {
+                    for (bool all_a10 : {false, true}) {
+                        for (bool any_a10 : {false, true}) {
+                            for (bool any_q6 : {false, true}) {
+                                require(!Engine::prefer_metal_agg_over_mpp_layers(
+                                            want_agg, req_all, saw, all_a10, any_a10, any_q6,
+                                            /*any_planar_moe_n16=*/true),
+                                        "any_planar_moe_n16=true must disable Metal agg unconditionally");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 9d. effective_metal_agg_window
         require(Engine::effective_metal_agg_window(8192, true, true, 64 * GiB, true, true) == 8192,
                 "explicit env 8192 wins on 64 GiB Apple10");
@@ -5223,6 +6847,30 @@ int main() {
                 "non-Apple10 (M4) stays 8192");
         require(Engine::effective_metal_agg_window(8192, false, true, 64 * GiB, true, false) == 8192,
                 "autotune=0 disables auto window upgrade");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 12288) == 12288,
+                "tier_agg_window=12288 activates on 24 GiB when !all_cached");
+        require(Engine::effective_metal_agg_window(8192, false, true, 24 * GiB, false, true, 12288) == 12288,
+                "tier_agg_window=12288 activates on 24 GiB when all_cached");
+        require(Engine::effective_metal_agg_window(8192, true, false, 24 * GiB, false, true, 12288) == 8192,
+                "explicit env 8192 overrides tier_agg_window=12288");
+        require(Engine::effective_metal_agg_window(8192, true, true, 24 * GiB, false, true, 12288) == 8192,
+                "explicit env 8192 overrides tier_agg_window=12288 when all_cached");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, false, 12288) == 8192,
+                "autotune=0 rolls back tier_agg_window=12288 to 8192");
+        require(Engine::effective_metal_agg_window(8192, false, true, 64 * GiB, true, true, 12288) == 32768,
+                "64 GiB Apple10 all_cached keeps 32768 precedence over tier_agg_window");
+        require(Engine::effective_metal_agg_window(8192, false, true, 32 * GiB, true, true, 12288) == 16384,
+                "32 GiB Apple10 all_cached keeps 16384 precedence over tier_agg_window");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 0) == 8192,
+                "tier_agg_window=0 keeps configured_window 8192");
+        require(Engine::effective_metal_agg_window(8192, false, true, 24 * GiB, false, true, 0) == 8192,
+                "tier_agg_window=0 keeps configured_window 8192 when all_cached");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 2048) == 8192,
+                "tier_agg_window < 4096 is ignored");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 40960) == 8192,
+                "tier_agg_window > 32768 is ignored");
+        require(Engine::effective_metal_agg_window(8192, false, false, 24 * GiB, false, true, 10000) == 8192,
+                "unaligned tier_agg_window is ignored");
 
         // 9e. default_metal_moe_dq_min_rows
         require(Engine::default_metal_moe_dq_min_rows(0, true, true, 64 * GiB, true, true, 16384) == 0,

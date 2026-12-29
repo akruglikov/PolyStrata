@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -103,6 +105,11 @@ namespace detail {
 
 inline size_t bulk_pin_sat_add(size_t a, size_t b) noexcept {
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    return a > kMax - b ? kMax : a + b;
+}
+
+inline uint64_t bulk_pin_sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
     return a > kMax - b ? kMax : a + b;
 }
 
@@ -401,7 +408,9 @@ inline void coalesce_bulk_pin_runs(const int32_t* experts, int m, size_t stride,
 
 inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t avail_ram_bytes,
                                             bool ple_direct, bool is_windows,
-                                            uint64_t override_mib = 0) noexcept {
+                                            uint64_t override_mib = 0,
+                                            uint64_t host_min_free_bytes = 0,
+                                            uint64_t outside_bytes = 0) noexcept {
     constexpr uint64_t kMaxSizeT = (uint64_t) std::numeric_limits<size_t>::max();
     if (override_mib > 0) {
         const uint64_t max_mib = kMaxSizeT >> 20;
@@ -412,15 +421,30 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
         constexpr uint64_t kWinHardCap = uint64_t(8704) << 20;   // 8.5 GiB: keep >= 1.5 GiB headroom below 10 GiB WDDM cliff
         const uint64_t pct27 = (total_ram_bytes / 100) * 27 + ((total_ram_bytes % 100) * 27) / 100;
         uint64_t cap = std::min<uint64_t>(kWinHardCap, pct27);
-        const uint64_t reserve = ple_direct ? (uint64_t(4) << 30) : (uint64_t(6) << 30);
+        const uint64_t base_reserve = ple_direct ? (uint64_t(4) << 30) : (uint64_t(6) << 30);
+        constexpr uint64_t kWinConvVisionReserve = uint64_t(3584) << 20;   // 3.5 GiB: conv/prefix + Vision/transient
+        const uint64_t floor_reserve =
+            host_min_free_bytes > 0 ? detail::bulk_pin_sat_add_u64(host_min_free_bytes, kWinConvVisionReserve) : 0;
+        const uint64_t reserve = std::max<uint64_t>(base_reserve, floor_reserve);
+        const bool apply_total_fallback = (host_min_free_bytes > 0) || (total_ram_bytes > (uint64_t(8) << 30));
         if (avail_ram_bytes > 0) {
             const uint64_t avail_headroom = avail_ram_bytes > reserve ? (avail_ram_bytes - reserve) : 0;
             cap = std::min<uint64_t>(cap, avail_headroom);
-        } else {
-            constexpr uint64_t kEightGiB = uint64_t(8) << 30;
-            if (total_ram_bytes > kEightGiB) {
-                const uint64_t total_headroom = total_ram_bytes > reserve ? (total_ram_bytes - reserve) : 0;
-                cap = std::min<uint64_t>(cap, total_headroom);
+        } else if (apply_total_fallback) {
+            const uint64_t total_headroom = total_ram_bytes > reserve ? (total_ram_bytes - reserve) : 0;
+            cap = std::min<uint64_t>(cap, total_headroom);
+        }
+        if (outside_bytes > 0 && outside_bytes > cap) {
+            constexpr uint64_t kWinPartialWsReserve = uint64_t(2048) << 20;   // 2.0 GiB for active unpinned cold WS
+            const uint64_t partial_reserve = detail::bulk_pin_sat_add_u64(reserve, kWinPartialWsReserve);
+            if (avail_ram_bytes > 0) {
+                const uint64_t partial_headroom =
+                    avail_ram_bytes > partial_reserve ? (avail_ram_bytes - partial_reserve) : 0;
+                cap = std::min<uint64_t>(cap, partial_headroom);
+            } else if (apply_total_fallback) {
+                const uint64_t total_partial =
+                    total_ram_bytes > partial_reserve ? (total_ram_bytes - partial_reserve) : 0;
+                cap = std::min<uint64_t>(cap, total_partial);
             }
         }
         return (size_t) std::min<uint64_t>(cap, kMaxSizeT);
@@ -439,9 +463,21 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
 }
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+inline bool bulk_pin_mirror_explicit_env_on() noexcept {
+    const char* v = std::getenv("STRATA_POLY_BULK_PIN_MIRROR");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 inline bool bulk_pin_mirror_enabled() noexcept {
     const char* v = std::getenv("STRATA_POLY_BULK_PIN_MIRROR");
-    return v && v[0] == '1' && v[1] == '\0';
+    if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const char* m = std::getenv("STRATA_POLY_MIRROR");
+    if (m != nullptr && m[0] != '\0') return false;
+    return cuda_detail::active_cuda_tier_defaults().bulk_pin_mirror;
+#else
+    return false;
+#endif
 }
 
 inline uint64_t bulk_pin_mirror_cap_mib_env() noexcept {
@@ -455,14 +491,15 @@ inline uint64_t bulk_pin_mirror_cap_mib_env() noexcept {
 }
 
 inline size_t bulk_pin_mirror_cap_bytes(uint64_t total_ram_bytes, uint64_t avail_ram_bytes,
-                                        bool ple_direct) noexcept {
+                                        bool ple_direct, uint64_t host_min_free_bytes = 0,
+                                        uint64_t outside_bytes = 0) noexcept {
 #ifdef _WIN32
     constexpr bool kIsWin = true;
 #else
     constexpr bool kIsWin = false;
 #endif
     return bulk_pin_mirror_cap_bytes_for(total_ram_bytes, avail_ram_bytes, ple_direct, kIsWin,
-                                         bulk_pin_mirror_cap_mib_env());
+                                         bulk_pin_mirror_cap_mib_env(), host_min_free_bytes, outside_bytes);
 }
 #endif
 

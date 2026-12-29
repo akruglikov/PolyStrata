@@ -11,7 +11,10 @@
 // vary within normal FP rounding tolerance depending on concurrent decode scheduling.
 // See engine/metal/poly_tests/prefill_chunk_parity.cpp for verified state/KV/logits bounds.
 
+#include "cuda_hw_topo.hpp"
+
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -22,6 +25,7 @@ namespace strata::poly {
 #if defined(STRATA_GPU_METAL)
 namespace metal_detail {
 bool metal_prefill_a10_enabled() noexcept;
+int metal_batch_prefill_chunk_burst() noexcept;
 }  // namespace metal_detail
 #endif
 
@@ -45,7 +49,11 @@ struct PrefillSliceConfig {
     int64_t batch_prefill_chunk = -1;       // STRATA_POLY_BATCH_PREFILL_CHUNK (-1=auto, 0=legacy 512, >0=mult of 64)
     double batch_decode_cap_ms = 40.0;      // STRATA_POLY_BATCH_DECODE_CAP_MS (cap inside between() when chunk > 512)
     double decode_gap_ms = 0.0;             // STRATA_POLY_PREFILL_DECODE_GAP_MS (0=off; >0 clamped [20, 10000])
+    int64_t partial_writing_chunk = 0;      // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; >0 clamped [1024, 8192] mult of 64)
+    bool interleave_fair = false;           // STRATA_POLY_BATCH_INTERLEAVE_FAIR=1 (default 0: opt-in)
     bool auto_large_writing_chunk = false;  // Apple10 STRATA_METAL_PREFILL_A10=1 auto writing chunk (up to 2048)
+    int64_t auto_burst_writing_chunk = 0;   // Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = off)
+    int64_t bg_prefill_chunk = 0;           // STRATA_POLY_BG_PREFILL_CHUNK (0=off; >0 clamped [128, 4096] mult of 64)
 
     static int64_t round_down_64(int64_t v) { return (v / 64) * 64; }
 
@@ -112,8 +120,29 @@ struct PrefillSliceConfig {
             const double x = std::strtod(v, &end);
             if (end != v && std::isfinite(x) && x > 0.0) c.decode_gap_ms = std::clamp(x, 20.0, 10000.0);
         }
+        if (const char* v = std::getenv("STRATA_POLY_PARTIAL_WRITING_CHUNK"); v && *v) {
+            char* end = nullptr;
+            const long long x = std::strtoll(v, &end, 10);
+            if (end != v && x > 0) c.partial_writing_chunk = clamp_chunk_64(x, 1024, 8192);
+        }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        else {
+            const int def_chunk = cuda_detail::active_cuda_tier_defaults().partial_writing_chunk;
+            if (def_chunk > 0) c.partial_writing_chunk = clamp_chunk_64(def_chunk, 1024, 8192);
+        }
+#endif
+        c.interleave_fair = env_truthy("STRATA_POLY_BATCH_INTERLEAVE_FAIR", false);
+        if (const char* v = std::getenv("STRATA_POLY_BG_PREFILL_CHUNK"); v && *v) {
+            char* end = nullptr;
+            errno = 0;
+            const long long x = std::strtoll(v, &end, 10);
+            if (errno != ERANGE && end != v && *end == '\0' && x > 0) c.bg_prefill_chunk = clamp_chunk_64(x, 128, 4096);
+        }
 #if defined(STRATA_GPU_METAL)
         c.auto_large_writing_chunk = metal_detail::metal_prefill_a10_enabled();
+        c.auto_burst_writing_chunk =
+            c.auto_large_writing_chunk ? metal_detail::metal_batch_prefill_chunk_burst() : 0;
 #endif
         return c;
     }
@@ -123,6 +152,11 @@ class PrefillSliceController {
 public:
     static constexpr int64_t kLegacyWritingChunk = 512;
     static constexpr int64_t kAutoA10WritingChunk = 2048;
+    static constexpr int64_t kMinPartialWritingChunk = 1024;
+    static constexpr int64_t kMaxPartialWritingChunk = 8192;
+    static constexpr double kFairWorkThresholdMs = 15.0;
+    static constexpr double kFairNoPreemptMaxMs = 150.0;
+    static constexpr int64_t kFairNoPreemptMaxToks = 4096;
 
     explicit PrefillSliceController(PrefillSliceConfig cfg = {}) : cfg_(cfg) {
         cfg_.min_chunk = PrefillSliceConfig::clamp_chunk_64(cfg_.min_chunk, 64, 512);
@@ -132,28 +166,76 @@ public:
         if (cfg_.batch_prefill_chunk > 0) {
             cfg_.batch_prefill_chunk = std::max<int64_t>(64, PrefillSliceConfig::round_down_64(cfg_.batch_prefill_chunk));
         }
+        cfg_.auto_burst_writing_chunk =
+            (cfg_.auto_burst_writing_chunk > 0)
+                ? std::max<int64_t>(64, PrefillSliceConfig::round_down_64(cfg_.auto_burst_writing_chunk))
+                : 0;
         cfg_.batch_decode_cap_ms = std::clamp(cfg_.batch_decode_cap_ms, 0.0, 10000.0);
         cfg_.decode_gap_ms = (cfg_.decode_gap_ms > 0.0 && std::isfinite(cfg_.decode_gap_ms))
                                  ? std::clamp(cfg_.decode_gap_ms, 20.0, 10000.0)
                                  : 0.0;
+        cfg_.partial_writing_chunk =
+            (cfg_.partial_writing_chunk > 0)
+                ? PrefillSliceConfig::clamp_chunk_64(cfg_.partial_writing_chunk, kMinPartialWritingChunk,
+                                                     kMaxPartialWritingChunk)
+                : 0;
+        cfg_.bg_prefill_chunk =
+            (cfg_.bg_prefill_chunk > 0)
+                ? PrefillSliceConfig::clamp_chunk_64(cfg_.bg_prefill_chunk, 128, 4096)
+                : 0;
         cur_chunk_ = PrefillSliceConfig::clamp_chunk_64(128, cfg_.min_chunk, cfg_.max_chunk);
     }
 
     bool enabled() const { return cfg_.enabled; }
     bool active(bool all_cached) const { return cfg_.enabled && all_cached; }
     bool gap_active(bool all_cached) const { return !cfg_.enabled && cfg_.decode_gap_ms > 0.0 && all_cached; }
+    bool partial_writing_active(bool all_cached, bool is_dense) const {
+        return !all_cached && !is_dense && cfg_.partial_writing_chunk > 0;
+    }
     const PrefillSliceConfig& config() const { return cfg_; }
     double ewma_chunk_ms() const { return ewma_chunk_ms_; }
     int64_t current_chunk() const { return cur_chunk_; }
 
+    // Number of engine.read() calls per piece while decoding on a partial-cache MoE model
+    // (opt-in STRATA_POLY_PARTIAL_WRITING_CHUNK). Values > prompt_batch (e.g. 2048/4096 for
+    // --prompt-batch 1024) yield >= 2 calls so Engine::read() enters layer-major mode instead of
+    // re-streaming cold routed experts per 512-token slice; values <= prompt_batch yield 1 call
+    // and enlarge the single eval() slice up to prompt_batch.
+    int64_t partial_piece_calls(int64_t max_rows, int default_piece_calls, int64_t max_read = 0) const {
+        if (cfg_.partial_writing_chunk <= 0 || max_rows <= 0) return 1;
+        int64_t cap = std::max<int64_t>(1, default_piece_calls);
+        if (max_read > 0) {
+            cap = std::min<int64_t>(cap, std::max<int64_t>(1, max_read / max_rows));
+        }
+        const int64_t need = (cfg_.partial_writing_chunk + max_rows - 1) / max_rows;
+        return std::min<int64_t>(cap, std::max<int64_t>(1, need));
+    }
+
+    // Effective piece_max_tokens when partial_writing_active() is true, bounded by engine.max_read()
+    // and partial_piece_calls(...) * max_rows.
+    int64_t partial_writing_tokens(int64_t max_rows, int64_t max_read, int default_piece_calls) const {
+        if (cfg_.partial_writing_chunk <= 0 || max_rows <= 0) {
+            return std::min<int64_t>(max_rows, kLegacyWritingChunk);
+        }
+        const int64_t calls = partial_piece_calls(max_rows, default_piece_calls, max_read);
+        int64_t lim = calls * max_rows;
+        if (max_read > 0) lim = std::min<int64_t>(lim, max_read);
+        if (lim < 64) return std::max<int64_t>(1, lim);
+        return std::min<int64_t>(cfg_.partial_writing_chunk, PrefillSliceConfig::round_down_64(lim));
+    }
+
     // Effective non-adaptive writing chunk when STRATA_POLY_MIXED_BATCH=0.
     // Returns exact legacy min(max_rows, 512) whenever !all_cached, non-Apple10 default, or explicitly 0/512.
-    int64_t writing_chunk(int64_t max_rows, bool all_cached) const {
+    int64_t writing_chunk(int64_t max_rows, bool all_cached, bool prefill_burst = false) const {
         const int64_t legacy = std::min<int64_t>(max_rows, kLegacyWritingChunk);
         if (!all_cached || max_rows < 64) return legacy;
         if (cfg_.batch_prefill_chunk == 0) return legacy;
         if (cfg_.batch_prefill_chunk > 0) {
             return PrefillSliceConfig::clamp_chunk_64(cfg_.batch_prefill_chunk, 64, max_rows);
+        }
+        if (prefill_burst && cfg_.auto_burst_writing_chunk > 0) {
+            return PrefillSliceConfig::clamp_chunk_64(
+                std::min<int64_t>(max_rows, cfg_.auto_burst_writing_chunk), 64, max_rows);
         }
         if (cfg_.auto_large_writing_chunk) {
             return std::min<int64_t>(max_rows, kAutoA10WritingChunk);
@@ -166,8 +248,8 @@ public:
     //   1) !writing: 0 (full kPiece * max_rows solo prefill).
     //   2) MIXED_BATCH=1 && all_cached: adaptive [min_chunk, min(max_rows, max_chunk)] (<= 512).
     //   3) decode_gap_ms > 0 && all_cached: conservative 512 before first sample, then [64, max_rows].
-    //   4) Otherwise: writing_chunk(max_rows, all_cached) (exact min(max_rows, 512) on legacy/!all_cached).
-    int64_t next_chunk(int64_t max_rows, bool writing, bool all_cached) const {
+    //   4) Otherwise: writing_chunk(max_rows, all_cached, prefill_burst) (exact min(max_rows, 512) on legacy/!all_cached).
+    int64_t next_chunk(int64_t max_rows, bool writing, bool all_cached, bool prefill_burst = false) const {
         if (!writing) return 0;
         if (gap_active(all_cached) && max_rows >= 64) {
             if (samples_ == 0) {
@@ -175,7 +257,7 @@ public:
             }
             return PrefillSliceConfig::clamp_chunk_64(cur_gap_chunk_, 64, max_rows);
         }
-        if (!active(all_cached) || max_rows < 64) return writing_chunk(max_rows, all_cached);
+        if (!active(all_cached) || max_rows < 64) return writing_chunk(max_rows, all_cached, prefill_burst);
         const int64_t eff_max = PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.max_chunk), 64, 512);
         const int64_t eff_min = std::min(eff_max, cfg_.min_chunk);
         return PrefillSliceConfig::clamp_chunk_64(cur_chunk_, eff_min, eff_max);
@@ -302,6 +384,63 @@ public:
         }
         if (steps_done == 0) return true;
         return elapsed_ms + pad < decode_budget_ms(piece_ms, all_cached);
+    }
+
+    bool interleave_fair_enabled() const noexcept { return cfg_.interleave_fair; }
+    bool bg_slice_active(bool is_bg) const noexcept { return is_bg && cfg_.bg_prefill_chunk > 0; }
+    int64_t bg_chunk_tokens(int64_t max_rows) const noexcept {
+        if (cfg_.bg_prefill_chunk <= 0 || max_rows <= 0) return 0;
+        return PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.bg_prefill_chunk), 64, max_rows);
+    }
+
+    // Whether a no_preempt prefill request may keep skipping between-piece decode preemption.
+    // Default (interleave_fair=false): legacy 4096-token cap only.
+    // Opt-in (interleave_fair=true): also enforces a 150 ms wall-clock prefill cap (fail-closed on non-finite).
+    bool allow_no_preempt_piece(bool req_no_preempt, int64_t done_unread,
+                                double elapsed_no_preempt_ms) const noexcept {
+        if (!cfg_.interleave_fair) {
+            return req_no_preempt && done_unread < kFairNoPreemptMaxToks;
+        }
+        return req_no_preempt && done_unread < kFairNoPreemptMaxToks &&
+               std::isfinite(elapsed_no_preempt_ms) && elapsed_no_preempt_ms < kFairNoPreemptMaxMs;
+    }
+
+    // Whether between() should run decode steps for active slots on this chunk boundary.
+    bool should_run_between_decode(bool req_no_preempt, int64_t done_total,
+                                   double elapsed_no_preempt_ms) const noexcept {
+        return !allow_no_preempt_piece(req_no_preempt, done_total, elapsed_no_preempt_ms);
+    }
+
+    // Max tokens per prefill piece while a no_preempt request is active alongside decoding slots.
+    // Default (interleave_fair=false): legacy 4096 - done_unread in one span.
+    // Opt-in (interleave_fair=true): slice at <= min(max_rows, 512) so between() checks the
+    // 150 ms wall-clock budget mid-prompt rather than after up to 4096 tokens finish.
+    int64_t no_preempt_piece_tokens(int64_t done_unread, int64_t max_rows) const noexcept {
+        const int64_t rem = std::max<int64_t>(0, kFairNoPreemptMaxToks - done_unread);
+        if (!cfg_.interleave_fair) return rem;
+        const int64_t cap = std::min<int64_t>(std::max<int64_t>(1, max_rows), kLegacyWritingChunk);
+        return std::min<int64_t>(rem, cap);
+    }
+
+    // Whether between() should execute one guaranteed decode step before honoring BYIELD so active
+    // decode slots do not stall across repeated prefill yields.
+    bool need_step_before_byield(bool is_writing, double piece_ms) const noexcept {
+        if (!cfg_.interleave_fair) return false;
+        return is_writing && std::isfinite(piece_ms) && piece_ms >= kFairWorkThresholdMs;
+    }
+
+    // Whether the main loop should execute one guaranteed decode step before popping the next queued
+    // command or waiting co_due after heavy non-ahead BGEN work.
+    bool need_step_before_next_cmd(bool is_writing, bool prev_bgen_had_heavy_work) const noexcept {
+        if (!cfg_.interleave_fair) return false;
+        return is_writing && prev_bgen_had_heavy_work;
+    }
+
+    // Classifies whether a completed BGEN performed heavy work while active decode slots waited.
+    // BCOK pre-read follower handoffs (ahead=true) are always exempt so wave coalescing stays zero-delay.
+    bool is_heavy_bgen_work(bool ahead, double bgen_gpu_ms) const noexcept {
+        return cfg_.interleave_fair && !ahead && std::isfinite(bgen_gpu_ms) &&
+               bgen_gpu_ms >= kFairWorkThresholdMs;
     }
 
     int64_t byield_min_remaining(int64_t piece_lim, bool all_cached) const {

@@ -59,13 +59,15 @@ public:
 
     explicit MemoryEngine(bool balanced = true, bool whole = false,
                           size_t key_row_bytes = 8, size_t val_row_bytes = 4,
-                          bool with_draft = false, bool with_kv_cow = false)
+                          bool with_draft = false, bool with_kv_cow = false,
+                          int batch = 0)
         : key_row_bytes_(key_row_bytes), val_row_bytes_(val_row_bytes),
           with_draft_(with_draft), with_kv_cow_(with_kv_cow) {
         opt_.metal_balanced = balanced;
         opt_.kv_grow = !whole;
         opt_.max_context = 12288;
         opt_.gpu_experts = false;
+        opt_.batch = batch;
         draft_ = with_draft;
         g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
         state_n_ = 4;
@@ -74,6 +76,10 @@ public:
         layers_.resize(1);
         alloc_caches(); cover(1); seqs_.resize(1);
     }
+    void set_batch_for_test(int b) { opt_.batch = b; }
+    int64_t test_kv_grow() const { return kv_grow(); }
+    int64_t test_kv_ahead() const { return kv_ahead(); }
+    int64_t test_kv_rows_for(int64_t end) const { return kv_rows_for(end); }
     void grow(int64_t rows) { cover(rows); }
     size_t test_trim_card_kv(int64_t end) { return trim_card_kv(end); }
     size_t test_release_card_kv() { return release_card_kv(); }
@@ -618,6 +624,7 @@ public:
     const std::vector<int64_t>& test_use() const { return use_; }
     const std::vector<float>& test_recent() const { return recent_; }
     static bool test_metal_gpu_embed_enabled() noexcept { return metal_gpu_embed_enabled(); }
+    static int test_metal_small_n_mmvq_max_no() noexcept { return metal_small_n_mmvq_max_no(); }
     void set_cache_bias(float b) { opt_.cache_bias = b; }
     bool test_picks_like_alone() const { return picks_like_alone(); }
     bool card_cache_bias() const override { return supports_card_cache_bias; }
@@ -3630,10 +3637,18 @@ int main() {
                     else unsetenv(key);
                 }
             };
-            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE"), g_chunk("STRATA_METAL_BELL_CHUNK");
+            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE"),
+                g_chunk("STRATA_METAL_BELL_CHUNK"), g_step_bell("STRATA_METAL_STEP_BELL");
+            struct TopoAutotuneGuard {
+                ~TopoAutotuneGuard() {
+                    strata::poly::metal_detail::set_hw_topo_override_for_test(nullptr);
+                    strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                }
+            } g_topo_at;
             unsetenv("STRATA_METAL_BELL");
             unsetenv("STRATA_METAL_BELL_FORCE");
             unsetenv("STRATA_METAL_BELL_CHUNK");
+            unsetenv("STRATA_METAL_STEP_BELL");
 
             auto vec_exact = [](const std::vector<float>& a, const std::vector<float>& b) {
                 if (a.size() != b.size()) return false;
@@ -3655,8 +3670,10 @@ int main() {
 
             StepBellEngine eng;
             // 0) Verify in_step_ Metal Doorbell gating without STRATA_METAL_BELL_FORCE=1 (< 12 workers vs >= 12 vs defer):
+            //    Force autotune=0 first to check legacy baseline gating on any Mac (including apple9-m4-16g).
+            strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
             require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
-                    "in_step_ bell_on(2) must be false when defer_rank < 0 and workers < 12 without FORCE=1");
+                    "in_step_ bell_on(2) must be false when defer_rank < 0, workers < 12, and autotune=0 without FORCE=1");
             require(eng.test_in_step_bell_on(2, /*defer_rank=*/0),
                     "in_step_ bell_on(2) must be true when defer_rank >= 0, !tail_by_rows(), and metal_bell_defer_ok()");
             eng.tail_by_rows_flag = true;
@@ -3677,6 +3694,94 @@ int main() {
             setenv("STRATA_METAL_BELL", "0", 1);
             require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
                     "STRATA_METAL_BELL=0 must still override STRATA_METAL_BELL_FORCE=1 during in_step_");
+
+            // 0b) Tier-default step_bell on apple9-m4-16g (autotune=1) vs rollback and apple9-m3-24g zero-extrapolation:
+            {
+                namespace md = strata::poly::metal_detail;
+                unsetenv("STRATA_METAL_BELL");
+                unsetenv("STRATA_METAL_BELL_FORCE");
+                unsetenv("STRATA_METAL_STEP_BELL");
+                constexpr uint64_t kGiB = uint64_t(1) << 30;
+                md::MetalHwTopo m4_16g{};
+                m4_16g.is_apple10 = false;
+                m4_16g.gpu_gen = 16;
+                m4_16g.gpu_cores = 10;
+                m4_16g.host_ram_bytes = 16 * kGiB;
+                md::MetalHwTopo m3_24g{};
+                m3_24g.is_apple10 = false;
+                m3_24g.gpu_gen = 15;
+                m3_24g.gpu_cores = 10;
+                m3_24g.host_ram_bytes = 24 * kGiB;
+
+                md::set_hw_topo_override_for_test(&m4_16g);
+                md::set_metal_autotune_override_for_test(1);
+                require(eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "m4_16g tier default step_bell must enable non-deferred in_step_ bell_on(2) for < 12 workers");
+                eng.tail_by_rows_flag = true;
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/0),
+                        "m4_16g tier default step_bell must still exclude deferred step() when tail_by_rows() is true");
+                eng.tail_by_rows_flag = false;
+                eng.bell_defer_ok_flag = false;
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/0),
+                        "m4_16g tier default step_bell must still exclude deferred step() when metal_bell_defer_ok() is false");
+                eng.bell_defer_ok_flag = true;
+                setenv("STRATA_METAL_STEP_BELL", "0", 1);
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "STRATA_METAL_STEP_BELL=0 must roll back m4_16g step_bell default");
+                unsetenv("STRATA_METAL_STEP_BELL");
+                md::set_metal_autotune_override_for_test(0);
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "autotune=0 must roll back m4_16g step_bell default");
+
+                md::MetalHwTopo m3_pro_14c_24g{};
+                m3_pro_14c_24g.is_apple10 = false;
+                m3_pro_14c_24g.gpu_gen = 15;
+                m3_pro_14c_24g.gpu_cores = 14;
+                m3_pro_14c_24g.host_ram_bytes = 24 * kGiB;
+
+                md::set_hw_topo_override_for_test(&m3_24g);
+                md::set_metal_autotune_override_for_test(1);
+                require(eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "m3_24g tier default step_bell must enable non-deferred in_step_ bell_on(2) for < 12 workers");
+                setenv("STRATA_METAL_STEP_BELL", "0", 1);
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "STRATA_METAL_STEP_BELL=0 must roll back m3_24g step_bell default");
+                unsetenv("STRATA_METAL_STEP_BELL");
+                md::set_metal_autotune_override_for_test(0);
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "autotune=0 must roll back m3_24g step_bell default");
+
+                md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
+                md::set_metal_autotune_override_for_test(1);
+                require(eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "m3_pro_14c_24g (apple9-stream-base) enables step_bell when STRATA_METAL_STEP_BELL is unset");
+
+                // Negative boundaries: apple9-base (>16c/>24G), Apple8 (M2), and Apple11 keep step_bell OFF.
+                md::MetalHwTopo m4_pro_20c_48g{};
+                m4_pro_20c_48g.is_apple10 = false;
+                m4_pro_20c_48g.gpu_gen = 16;
+                m4_pro_20c_48g.gpu_cores = 20;
+                m4_pro_20c_48g.host_ram_bytes = 48 * kGiB;
+                md::MetalHwTopo m2_10c_24g{};
+                m2_10c_24g.is_apple10 = false;
+                m2_10c_24g.gpu_gen = 14;
+                m2_10c_24g.gpu_cores = 10;
+                m2_10c_24g.host_ram_bytes = 24 * kGiB;
+                md::MetalHwTopo m6_12c_24g{};
+                m6_12c_24g.is_apple10 = true;
+                m6_12c_24g.is_apple11 = true;
+                m6_12c_24g.gpu_gen = 18;
+                m6_12c_24g.gpu_cores = 12;
+                m6_12c_24g.host_ram_bytes = 24 * kGiB;
+                for (const md::MetalHwTopo* off_t : {&m4_pro_20c_48g, &m2_10c_24g, &m6_12c_24g}) {
+                    md::set_hw_topo_override_for_test(off_t);
+                    require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                            "non-streaming / Apple8 / Apple11 must keep step_bell OFF when STRATA_METAL_STEP_BELL is unset");
+                }
+
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+            }
 
             // Synchronous CPU references (STRATA_METAL_BELL=0) for defer_rank=-1 and defer_rank=1.
             unsetenv("STRATA_METAL_BELL_FORCE");
@@ -5487,6 +5592,8 @@ int main() {
 
                 MetalHwTopo a10_64{};
                 a10_64.is_apple10 = true;
+                a10_64.is_apple11 = false;
+                a10_64.gpu_gen = 17;
                 a10_64.gpu_cores = 40;
                 a10_64.host_ram_bytes = 64 * kGiB;
                 strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_64);
@@ -5538,15 +5645,50 @@ int main() {
                 require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 1024,
                         "resolve_metal_prompt_batch: Apple9 128 GiB must keep 1024");
 
-                // Dynamic hw_topo tracking: Engine::metal_gpu_embed_enabled() must not latch is_apple10.
-                const char* gpu_embed_env = std::getenv("STRATA_METAL_GPU_EMBED");
-                if (!gpu_embed_env || !*gpu_embed_env) {
-                    strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_64);
-                    require(MemoryEngine::test_metal_gpu_embed_enabled(),
-                            "metal_gpu_embed_enabled: expected true under Apple10 hw_topo override");
-                    strata::poly::metal_detail::set_hw_topo_override_for_test(&a9_128);
-                    require(!MemoryEngine::test_metal_gpu_embed_enabled(),
-                            "metal_gpu_embed_enabled: expected false under Apple9 hw_topo override");
+                // Sealed Apple10 gen17 gates: Engine::metal_small_n_mmvq_max_no(), Engine::metal_gpu_embed_enabled(),
+                // Qwen4::metal_gpu_ple_enabled(), Qwen4::metal_df2_fuse_next_enabled() across Apple10 gen17,
+                // Apple11 (baseline), Apple9, and STRATA_METAL_AUTOTUNE=0 rollback.
+                {
+                    MetalHwTopo a11_24{};
+                    a11_24.is_apple10 = true;
+                    a11_24.is_apple11 = true;
+                    a11_24.gpu_gen = 18;
+                    a11_24.gpu_cores = 12;
+                    a11_24.host_ram_bytes = 24 * kGiB;
+
+                    const bool prev_opt = strata::gpu::metal::optimize();
+                    strata::gpu::metal::set_optimize(true);
+
+                    const auto env_unset = [](const char* name) noexcept {
+                        const char* v = std::getenv(name);
+                        return !v || !*v;
+                    };
+                    auto check_engine_qwen4_gates = [&](const MetalHwTopo& t, int at_mode, bool expect_on,
+                                                        const char* tag) {
+                        strata::poly::metal_detail::set_hw_topo_override_for_test(&t);
+                        strata::poly::metal_detail::set_metal_autotune_override_for_test(at_mode);
+                        if (env_unset("STRATA_METAL_SMALL_N_MMVQ")) {
+                            require(MemoryEngine::test_metal_small_n_mmvq_max_no() == (expect_on ? 4096 : 0), tag);
+                        }
+                        if (env_unset("STRATA_METAL_GPU_EMBED")) {
+                            require(MemoryEngine::test_metal_gpu_embed_enabled() == expect_on, tag);
+                        }
+                        if (env_unset("STRATA_METAL_GPU_PLE")) {
+                            require(strata::poly::Qwen4::metal_gpu_ple_enabled() == expect_on, tag);
+                        }
+                        if (env_unset("STRATA_METAL_DF2_FUSE_NEXT")) {
+                            require(strata::poly::Qwen4::metal_df2_fuse_next_enabled() == expect_on, tag);
+                        }
+                    };
+
+                    check_engine_qwen4_gates(a10_64, 1, true,  "engine/qwen4 gates: Apple10 gen17 autotune=1 -> ON");
+                    check_engine_qwen4_gates(a11_24, 1, false, "engine/qwen4 gates: Apple11 autotune=1 -> OFF");
+                    check_engine_qwen4_gates(a9_128, 1, false, "engine/qwen4 gates: Apple9 autotune=1 -> OFF");
+                    check_engine_qwen4_gates(a10_64, 0, false, "engine/qwen4 gates: Apple10 gen17 autotune=0 -> OFF");
+
+                    strata::gpu::metal::set_optimize(prev_opt);
+                    strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                    strata::poly::metal_detail::set_hw_topo_override_for_test(nullptr);
                 }
             }
         }
@@ -6542,6 +6684,420 @@ int main() {
                                     cow_rel.kv_cow_total_prefix_bytes() == 0 &&
                                     cow_rel.test_kv_cow_pfx_ptr(0) == nullptr,
                                 "11c: releasing final seq ref must free PfxSlab bytes completely");
+                    }
+
+                    // 11d. STRATA_METAL_KV_COW_SFX_GROW parser edge cases + 1024 -> 2048 -> 4096 suffix growth
+                    //      + keep_live + trim_card_kv + rollback to 0.
+                    {
+                        using strata::poly::Engine;
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env(nullptr) == 0, "11d: null -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("") == 0, "11d: empty -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("  \t\r\n ") == 0, "11d: whitespace -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("0") == 0, "11d: 0 -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env(" 000 ") == 0, "11d: 000 -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("off") == 0, "11d: off -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env(" FALSE ") == 0, "11d: FALSE -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("No") == 0, "11d: No -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("1") == 1024, "11d: 1 -> 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env(" on ") == 1024, "11d: on -> 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("\tTRUE\n") == 1024, "11d: TRUE -> 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("yes") == 1024, "11d: yes -> 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("2") == 256, "11d: 2 clamps to 256");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("255") == 256, "11d: 255 clamps to 256");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("256") == 256, "11d: 256 -> 256");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("257") == 320, "11d: 257 rounds up to 320");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("1000") == 1024, "11d: 1000 rounds up to 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env(" 1024\t") == 1024, "11d: 1024 -> 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("2048") == 2048, "11d: 2048 -> 2048");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("4095") == 4096, "11d: 4095 -> 4096");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("4096") == 4096, "11d: 4096 -> 4096");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("8192") == 4096, "11d: 8192 clamps to 4096");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("-256") == 0, "11d: negative -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("+1024") == 0, "11d: plus sign -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("1024x") == 0, "11d: trailing junk -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("1024 512") == 0, "11d: embedded space -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("1024.5") == 0, "11d: float -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("bogus") == 0, "11d: bogus -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("9999999999999999999999999999") == 0,
+                                "11d: overflow -> 0");
+
+                        struct SfxGrowGuard {
+                            ~SfxGrowGuard() { Engine::set_metal_kv_cow_sfx_grow_for_test(-1); }
+                        } sfx_grow_guard;
+
+                        if (!std::getenv("STRATA_METAL_KV_COW_SFX_GROW")) {
+                            Engine::set_metal_kv_cow_sfx_grow_for_test(-1);
+                            require(Engine::metal_kv_cow_sfx_grow_step() == 0,
+                                    "11d: default env step must be 0 (OFF)");
+                        }
+                        Engine::set_metal_kv_cow_sfx_grow_for_test(300);
+                        require(Engine::metal_kv_cow_sfx_grow_step() == 320,
+                                "11d: override 300 must round up to 320");
+                        Engine::set_metal_kv_cow_sfx_grow_for_test(1024);
+                        require(Engine::metal_kv_cow_sfx_grow_step() == 1024,
+                                "11d: override 1024 must return 1024");
+
+                        // 1) Suffix growth across 1024 -> 2048 -> 4096 rows preserving live suffix bytes.
+                        {
+                            MemoryEngine cow_sfx(/*balanced=*/true, /*whole=*/false,
+                                                 /*key_row_bytes=*/64, /*val_row_bytes=*/16,
+                                                 /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_sfx.grow(64);
+                            cow_sfx.set_position(64);
+                            const uint64_t sid = cow_sfx.capture_kv_cow_prefix(64, 64, nullptr);
+                            require(sid != 0 && cow_sfx.covered() == 64 && cow_sfx.test_buf_cap(0) == 0,
+                                    "11d: capture_kv_cow_prefix must leave empty suffix at 64");
+
+                            // 1 suffix token -> allocates 1024 rows (instead of 4096).
+                            cow_sfx.grow(65);
+                            require(cow_sfx.covered() == 64 + 1024 &&
+                                        cow_sfx.test_buf_cap(0) == 1024 * 64 &&
+                                        cow_sfx.test_buf_cap(1) == (1024 / 4) * 16,
+                                    "11d: initial CoW suffix growth must allocate 1024 rows");
+
+                            // Projected growth check at boundary pos = 64 + 1023.
+                            cow_sfx.set_position(64 + 1023);
+                            const int seq0[1] = {0};
+                            const int32_t no_guess[1] = {-1};
+                            const int32_t one_guess[1] = {7};
+                            require(cow_sfx.test_projected_step_kv_bytes(seq0, 1, no_guess) == 0,
+                                    "11d: end == 64+1024 must project 0 bytes");
+                            require(cow_sfx.test_projected_step_kv_bytes(seq0, 1, one_guess) == 2048 * 64,
+                                    "11d: crossing 1024 must project 2048-row sequential peak");
+
+                            // Paint all 1024 rows, then grow past 1024 -> 2048 rows.
+                            auto* sfx_p1 = static_cast<uint8_t*>(g::host_view(cow_sfx.test_buf_ptr(0)));
+                            require(sfx_p1 != nullptr, "11d: 1024-row suffix host_view");
+                            for (size_t r = 0; r < 1024; ++r) {
+                                std::memset(sfx_p1 + r * 64, int((r * 7 + 11) & 0xFF), 64);
+                            }
+                            cow_sfx.grow(64 + 1025);
+                            require(cow_sfx.covered() == 64 + 2048 &&
+                                        cow_sfx.test_buf_cap(0) == 2048 * 64 &&
+                                        cow_sfx.test_buf_cap(1) == (2048 / 4) * 16,
+                                    "11d: second CoW suffix growth must step 1024 -> 2048 rows");
+                            auto* sfx_p2 = static_cast<uint8_t*>(g::host_view(cow_sfx.test_buf_ptr(0)));
+                            require(sfx_p2 != nullptr, "11d: 2048-row suffix host_view");
+                            for (size_t r = 0; r < 1024; ++r) {
+                                const uint8_t want = uint8_t((r * 7 + 11) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b) {
+                                    require(sfx_p2[r * 64 + b] == want,
+                                            "11d: 1024 -> 2048 growth must preserve suffix rows byte-for-byte");
+                                }
+                            }
+
+                            // Grow to 3500 suffix rows (3500 + ahead 256 -> 4096 rows).
+                            cow_sfx.grow(64 + 3500);
+                            require(cow_sfx.covered() == 64 + 4096 &&
+                                        cow_sfx.test_buf_cap(0) == 4096 * 64 &&
+                                        cow_sfx.test_buf_cap(1) == (4096 / 4) * 16,
+                                    "11d: third CoW suffix growth must step to 4096 rows");
+                            cow_sfx.release_kv_cow_prefix(sid);
+                        }
+
+                        // 2) capture_kv_cow_prefix_keep_live(64) with 36 live suffix rows allocates 1024 rows.
+                        {
+                            MemoryEngine cow_live(/*balanced=*/true, /*whole=*/false,
+                                                  /*key_row_bytes=*/64, /*val_row_bytes=*/16,
+                                                  /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_live.grow(100);
+                            cow_live.set_position(100);
+                            auto* k_all = static_cast<uint8_t*>(g::host_view(cow_live.test_buf_ptr(0)));
+                            require(k_all != nullptr, "11d: keep_live host_view");
+                            for (size_t r = 64; r < 100; ++r) {
+                                std::memset(k_all + r * 64, int((r * 13 + 3) & 0xFF), 64);
+                            }
+                            const uint64_t sid = cow_live.capture_kv_cow_prefix_keep_live(64);
+                            require(sid != 0 && cow_live.kv_cow_bound_id() == sid &&
+                                        cow_live.kv_cow_bound_len() == 64 &&
+                                        cow_live.covered() == 64 + 1024 &&
+                                        cow_live.test_buf_cap(0) == 1024 * 64 &&
+                                        cow_live.test_buf_cap(1) == (1024 / 4) * 16,
+                                    "11d: capture_kv_cow_prefix_keep_live must size live suffix to 1024 rows");
+                            auto* sfx_live = static_cast<uint8_t*>(g::host_view(cow_live.test_buf_ptr(0)));
+                            require(sfx_live != nullptr, "11d: keep_live suffix host_view");
+                            for (size_t r = 0; r < 36; ++r) {
+                                const uint8_t want = uint8_t(((64 + r) * 13 + 3) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b) {
+                                    require(sfx_live[r * 64 + b] == want,
+                                            "11d: keep_live must copy live suffix rows byte-for-byte");
+                                }
+                            }
+                            cow_live.release_kv_cow_prefix(sid);
+                        }
+
+                        // 3) trim_card_kv() shrinks oversized suffix down to 1024 rows under SFX_GROW=1024.
+                        {
+                            MemoryEngine cow_trim1k(/*balanced=*/true, /*whole=*/false,
+                                                    /*key_row_bytes=*/16384, /*val_row_bytes=*/16,
+                                                    /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_trim1k.grow(64);
+                            cow_trim1k.set_position(64);
+                            const uint64_t sid = cow_trim1k.capture_kv_cow_prefix(64, 64, nullptr);
+                            require(sid != 0, "11d: trim1k capture");
+                            cow_trim1k.grow(64 + 3500);  // -> 4096 suffix rows (64 MiB)
+                            require(cow_trim1k.covered() == 64 + 4096, "11d: trim1k grew to 4096 suffix rows");
+                            require(cow_trim1k.test_trim_card_kv(64 + 16) == 0,
+                                    "11d: trim1k turn 1 hysteresis must keep 4096 rows");
+                            const size_t freed = cow_trim1k.test_trim_card_kv(64 + 16);
+                            require(freed >= (size_t(48) << 20) && cow_trim1k.covered() == 64 + 1024 &&
+                                        cow_trim1k.test_buf_cap(0) == 1024 * 16384,
+                                    "11d: trim1k turn 2 must shrink CoW suffix 4096 -> 1024 rows");
+                            cow_trim1k.release_kv_cow_prefix(sid);
+                        }
+
+                        // 4) Rollback to 0 restores exact baseline kKvGrow=4096 suffix allocation.
+                        Engine::set_metal_kv_cow_sfx_grow_for_test(0);
+                        require(Engine::metal_kv_cow_sfx_grow_step() == 0, "11d: rollback override 0");
+                        {
+                            MemoryEngine cow_rb(/*balanced=*/true, /*whole=*/false,
+                                                /*key_row_bytes=*/64, /*val_row_bytes=*/16,
+                                                /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_rb.grow(64);
+                            cow_rb.set_position(64);
+                            const uint64_t sid = cow_rb.capture_kv_cow_prefix(64, 64, nullptr);
+                            require(sid != 0, "11d: rollback capture");
+                            cow_rb.grow(65);
+                            require(cow_rb.covered() == 64 + 4096 &&
+                                        cow_rb.test_buf_cap(0) == 4096 * 64 &&
+                                        cow_rb.test_buf_cap(1) == (4096 / 4) * 16,
+                                    "11d: rollback to 0 must restore baseline 4096-row suffix allocation");
+                            cow_rb.release_kv_cow_prefix(sid);
+                        }
+                    }
+
+                    // 11e. Hierarchical promotion in capture_kv_cow_prefix_keep_live(at > kv_cow_pfx_len_):
+                    //      capture at 64 -> grow & paint suffix [64, 160) -> rollback check -> promote to 128 ->
+                    //      verify merged prefix bytes [0, 64) + [64, 128), preserved live suffix [128, 160),
+                    //      fail-closed for at <= 128, and zero leaked slab bytes across SFX_GROW=0 and 1024.
+                    {
+                        using strata::poly::Engine;
+                        struct SfxGrowGuard11e {
+                            ~SfxGrowGuard11e() { Engine::set_metal_kv_cow_sfx_grow_for_test(-1); }
+                        } sfx_grow_guard;
+
+                        for (const int64_t sfx_step : {int64_t(0), int64_t(1024)}) {
+                            Engine::set_metal_kv_cow_sfx_grow_for_test(sfx_step);
+                            const int64_t want_sfx_rows = (sfx_step == 1024) ? 1024 : 4096;
+
+                            MemoryEngine cow_prom(/*balanced=*/true, /*whole=*/false,
+                                                  /*key_row_bytes=*/64, /*val_row_bytes=*/16,
+                                                  /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_prom.grow(64);
+                            cow_prom.set_position(64);
+                            auto* k0 = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(0)));
+                            auto* v0 = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(1)));
+                            require(k0 != nullptr && v0 != nullptr, "11e: initial buffer host_views");
+                            for (size_t r = 0; r < 64; ++r) {
+                                std::memset(k0 + r * 64, int((r * 5 + 7) & 0xFF), 64);
+                            }
+                            for (size_t blk = 0; blk < 16; ++blk) {
+                                std::memset(v0 + blk * 16, int((blk * 11 + 3) & 0xFF), 16);
+                            }
+
+                            const uint64_t sid1 = cow_prom.capture_kv_cow_prefix_keep_live(64);
+                            require(sid1 != 0 && cow_prom.kv_cow_bound_id() == sid1 &&
+                                        cow_prom.kv_cow_bound_len() == 64 && cow_prom.has_kv_cow_prefix(sid1),
+                                    "11e: initial keep_live capture at 64");
+                            const size_t sid1_bytes = cow_prom.kv_cow_prefix_bytes(sid1);
+                            require(sid1_bytes > 0 && cow_prom.kv_cow_total_prefix_bytes() == sid1_bytes,
+                                    "11e: sid1 live bytes tracked");
+
+                            cow_prom.grow(160);
+                            cow_prom.set_position(160);
+                            const size_t want_sid2_bytes = size_t(128) * 64 + size_t(128 / 4) * 16;
+                            require(cow_prom.supports_kv_cow_promote(),
+                                    "11e: Metal KV CoW engine must report supports_kv_cow_promote() == true");
+                            require(cow_prom.kv_cow_capture_bytes() ==
+                                        sid1_bytes + cow_prom.test_buf_cap(0) + cow_prom.test_buf_cap(1),
+                                    "11e: kv_cow_capture_bytes(-1) must include bound prefix bytes + suffix capacity");
+                            require(cow_prom.kv_cow_capture_bytes(128) == want_sid2_bytes,
+                                    "11e: kv_cow_capture_bytes(128) must equal exact promoted prefix bytes");
+
+                            // Paint suffix [64, 160) (96 rows of key, 24 blocks of value).
+                            auto* sfx_k = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(0)));
+                            auto* sfx_v = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(1)));
+                            require(sfx_k != nullptr && sfx_v != nullptr, "11e: suffix host_views");
+                            for (size_t r = 0; r < 96; ++r) {
+                                std::memset(sfx_k + r * 64, int(((64 + r) * 13 + 19) & 0xFF), 64);
+                            }
+                            for (size_t blk = 0; blk < 24; ++blk) {
+                                std::memset(sfx_v + blk * 16, int(((16 + blk) * 17 + 29) & 0xFF), 16);
+                            }
+
+                            // Injected alloc_caches() failure must roll back cleanly leaving sid1 & suffix intact.
+                            cow_prom.fail_rebind = true;
+                            require(cow_prom.capture_kv_cow_prefix_keep_live(128) == 0,
+                                    "11e: injected rebind failure must return 0");
+                            require(cow_prom.kv_cow_bound_id() == sid1 && cow_prom.kv_cow_bound_len() == 64 &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == sid1_bytes &&
+                                        cow_prom.pos() == 160,
+                                    "11e: failed promotion rollback must preserve sid1 and live state");
+
+                            // Promote 64 -> 128 preserving live suffix [128, 160).
+                            const uint64_t sid2 = cow_prom.capture_kv_cow_prefix_keep_live(128);
+                            require(sid2 != 0 && sid2 != sid1 && cow_prom.kv_cow_bound_id() == sid2 &&
+                                        cow_prom.kv_cow_bound_len() == 128 && cow_prom.has_kv_cow_prefix(sid2) &&
+                                        cow_prom.pos() == 160,
+                                    "11e: hierarchical promotion to 128 must succeed and preserve pos=160");
+                            require(cow_prom.kv_cow_prefix_bytes(sid2) == want_sid2_bytes &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == sid1_bytes + want_sid2_bytes,
+                                    "11e: sid2 prefix bytes and total live bytes accounted");
+                            require(cow_prom.test_buf_cap(0) == size_t(want_sfx_rows) * 64 &&
+                                        cow_prom.test_buf_cap(1) == size_t(want_sfx_rows / 4) * 16,
+                                    "11e: promoted live suffix capacity must respect SFX_GROW");
+
+                            // Verify merged sid2 prefix bytes: [0, 64) from sid1 + [64, 128) from suffix.
+                            auto* pfx2_k = static_cast<const uint8_t*>(g::host_view(cow_prom.test_kv_cow_pfx_ptr(0)));
+                            auto* pfx2_v = static_cast<const uint8_t*>(g::host_view(cow_prom.test_kv_cow_pfx_ptr(1)));
+                            require(pfx2_k != nullptr && pfx2_v != nullptr, "11e: sid2 prefix host_views");
+                            for (size_t r = 0; r < 64; ++r) {
+                                const uint8_t want = uint8_t((r * 5 + 7) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b)
+                                    require(pfx2_k[r * 64 + b] == want, "11e: sid2 key [0, 64) mismatch");
+                            }
+                            for (size_t r = 64; r < 128; ++r) {
+                                const uint8_t want = uint8_t((r * 13 + 19) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b)
+                                    require(pfx2_k[r * 64 + b] == want, "11e: sid2 key [64, 128) mismatch");
+                            }
+                            for (size_t blk = 0; blk < 16; ++blk) {
+                                const uint8_t want = uint8_t((blk * 11 + 3) & 0xFF);
+                                for (size_t b = 0; b < 16; ++b)
+                                    require(pfx2_v[blk * 16 + b] == want, "11e: sid2 val [0, 16) mismatch");
+                            }
+                            for (size_t blk = 16; blk < 32; ++blk) {
+                                const uint8_t want = uint8_t((blk * 17 + 29) & 0xFF);
+                                for (size_t b = 0; b < 16; ++b)
+                                    require(pfx2_v[blk * 16 + b] == want, "11e: sid2 val [16, 32) mismatch");
+                            }
+
+                            // Verify preserved live suffix [128, 160) (32 key rows, 8 value blocks).
+                            auto* sfx2_k = static_cast<const uint8_t*>(g::host_view(cow_prom.test_buf_ptr(0)));
+                            auto* sfx2_v = static_cast<const uint8_t*>(g::host_view(cow_prom.test_buf_ptr(1)));
+                            require(sfx2_k != nullptr && sfx2_v != nullptr, "11e: post-promote suffix host_views");
+                            for (size_t r = 0; r < 32; ++r) {
+                                const uint8_t want = uint8_t(((128 + r) * 13 + 19) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b)
+                                    require(sfx2_k[r * 64 + b] == want, "11e: live suffix key [128, 160) mismatch");
+                            }
+                            for (size_t blk = 0; blk < 8; ++blk) {
+                                const uint8_t want = uint8_t(((32 + blk) * 17 + 29) & 0xFF);
+                                for (size_t b = 0; b < 16; ++b)
+                                    require(sfx2_v[blk * 16 + b] == want, "11e: live suffix val [128, 160) mismatch");
+                            }
+
+                            // at <= 128 must fail closed cleanly.
+                            require(cow_prom.capture_kv_cow_prefix_keep_live(128) == 0 &&
+                                        cow_prom.capture_kv_cow_prefix_keep_live(124) == 0 &&
+                                        cow_prom.capture_kv_cow_prefix_keep_live(64) == 0 &&
+                                        cow_prom.kv_cow_bound_id() == sid2 &&
+                                        cow_prom.kv_cow_bound_len() == 128,
+                                    "11e: at <= kv_cow_pfx_len_ must return 0");
+
+                            // Releasing sid1 drops its final cache_ref (seq_ref already dropped to 0 on promote).
+                            cow_prom.release_kv_cow_prefix(sid1);
+                            require(!cow_prom.has_kv_cow_prefix(sid1) &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == want_sid2_bytes,
+                                    "11e: releasing sid1 must free sid1 immediately");
+
+                            // Releasing sid2 + dropping final seq_ref via release_card_kv frees all slab bytes to 0.
+                            cow_prom.release_kv_cow_prefix(sid2);
+                            cow_prom.set_position(0);
+                            (void) cow_prom.test_release_card_kv();
+                            require(!cow_prom.has_kv_cow_prefix(sid2) &&
+                                        cow_prom.kv_cow_bound_id() == 0 &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == 0,
+                                    "11e: releasing sid1 and sid2 must bring kv_cow_live_bytes back to 0");
+                        }
+                    }
+
+                    // 11f. STRATA_METAL_BATCH_KV_GROW parser edge cases, Default-OFF, solo/batch gating,
+                    //      kv_grow()/kv_ahead()/kv_rows_for(), and real buffer allocation shrinking.
+                    {
+                        using strata::poly::Engine;
+                        require(Engine::parse_metal_batch_kv_grow_env(nullptr) == 0, "11f: null -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("") == 0, "11f: empty -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("0") == 0, "11f: 0 -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("255") == 0, "11f: 255 -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("256") == 256, "11f: 256 -> 256");
+                        require(Engine::parse_metal_batch_kv_grow_env("257") == 512, "11f: 257 -> 512");
+                        require(Engine::parse_metal_batch_kv_grow_env("512") == 512, "11f: 512 -> 512");
+                        require(Engine::parse_metal_batch_kv_grow_env("1000") == 1024, "11f: 1000 -> 1024");
+                        require(Engine::parse_metal_batch_kv_grow_env("1024") == 1024, "11f: 1024 -> 1024");
+                        require(Engine::parse_metal_batch_kv_grow_env("4096") == 4096, "11f: 4096 -> 4096");
+                        require(Engine::parse_metal_batch_kv_grow_env("4097") == 0, "11f: 4097 -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("-256") == 0, "11f: -256 -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("+1024") == 0, "11f: +1024 -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env(" 1024") == 0, "11f: leading space -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("1024 ") == 0, "11f: trailing space -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("1024x") == 0, "11f: trailing junk -> 0");
+                        require(Engine::parse_metal_batch_kv_grow_env("99999999999999999999999999") == 0,
+                                "11f: overflow -> 0");
+
+                        struct BatchKvGrowGuard {
+                            ~BatchKvGrowGuard() {
+                                Engine::set_metal_batch_kv_grow_for_test(-1);
+                                strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                            }
+                        } batch_kv_grow_guard;
+
+                        if (!std::getenv("STRATA_METAL_BATCH_KV_GROW")) {
+                            Engine::set_metal_batch_kv_grow_for_test(-1);
+                            require(Engine::metal_batch_kv_grow_step() == 0,
+                                    "11f: default 0-env must stay OFF (0)");
+                            strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+                            require(Engine::metal_batch_kv_grow_step() == 0,
+                                    "11f: AUTOTUNE=0 with unset env must stay OFF (0)");
+                            strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                        }
+
+                        Engine::set_metal_batch_kv_grow_for_test(1);
+                        require(Engine::metal_batch_kv_grow_step() == 256, "11f: override 1 clamps to 256");
+                        Engine::set_metal_batch_kv_grow_for_test(257);
+                        require(Engine::metal_batch_kv_grow_step() == 512, "11f: override 257 rounds to 512");
+                        Engine::set_metal_batch_kv_grow_for_test(8192);
+                        require(Engine::metal_batch_kv_grow_step() == 4096, "11f: override 8192 clamps to 4096");
+
+                        MemoryEngine e_kv(/*balanced=*/true, /*whole=*/false);
+                        // Solo (opt_.batch == 0): stays 4096/1024 even when override=1024.
+                        Engine::set_metal_batch_kv_grow_for_test(1024);
+                        e_kv.set_batch_for_test(0);
+                        require(e_kv.test_kv_grow() == 4096 && e_kv.test_kv_ahead() == 1024 &&
+                                    e_kv.test_kv_rows_for(200) == 4096,
+                                "11f: solo (batch==0) must stay 4096/1024 even with override=1024");
+
+                        // Batch (opt_.batch == 4): override=0 -> 4096/1024; 1024 -> 1024/256; 512 -> 512/128.
+                        e_kv.set_batch_for_test(4);
+                        Engine::set_metal_batch_kv_grow_for_test(0);
+                        require(e_kv.test_kv_grow() == 4096 && e_kv.test_kv_ahead() == 1024 &&
+                                    e_kv.test_kv_rows_for(200) == 4096,
+                                "11f: batch==4 override=0 must stay 4096/1024 (kv_rows_for(200)==4096)");
+
+                        Engine::set_metal_batch_kv_grow_for_test(1024);
+                        require(e_kv.test_kv_grow() == 1024 && e_kv.test_kv_ahead() == 256 &&
+                                    e_kv.test_kv_rows_for(200) == 1024,
+                                "11f: batch==4 override=1024 must yield 1024/256 (kv_rows_for(200)==1024, 4x shrink)");
+
+                        Engine::set_metal_batch_kv_grow_for_test(512);
+                        require(e_kv.test_kv_grow() == 512 && e_kv.test_kv_ahead() == 128 &&
+                                    e_kv.test_kv_rows_for(200) == 512,
+                                "11f: batch==4 override=512 must yield 512/128 (kv_rows_for(200)==512, 8x shrink)");
+
+                        // Real Metal buffer allocation check with batch==4 and override=512 vs 0.
+                        {
+                            Engine::set_metal_batch_kv_grow_for_test(512);
+                            MemoryEngine e_small(/*balanced=*/true, /*whole=*/false,
+                                                 /*key_row_bytes=*/16, /*val_row_bytes=*/8,
+                                                 /*with_draft=*/false, /*with_kv_cow=*/false,
+                                                 /*batch=*/4);
+                            e_small.grow(200);
+                            require(e_small.covered() == 512 && e_small.capacity() == 512 * 16,
+                                    "11f: batch==4 override=512 real cover(200) must allocate 512 rows");
+                            e_small.grow(513);
+                            require(e_small.covered() == 1024 && e_small.capacity() == 1024 * 16,
+                                    "11f: batch==4 override=512 real cover(513) must grow to 1024 rows");
+                        }
                     }
                 }
             }

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import ctypes
 import http.server
 import io
 import json
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import zlib
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -96,6 +98,12 @@ class MockGateState:
         self.draft_accepted = 42
         self.draft_total = 50
         self.emit_fallback_lines: list[str] = []
+
+        # Concurrent agent soak controls
+        self.concurrent_content_delay_s = 0.003
+        self.concurrent_fail_seed = False
+        self.concurrent_fail_cancel_retry = False
+        self.concurrent_cache_miss = False
 
     def append_engine_log(self, line: str) -> None:
         if not self.engine_log:
@@ -412,6 +420,71 @@ def _make_mock_handler(state: MockGateState):
                     prompt_tokens=80,
                     cached_tokens=0,
                     reasoning_tokens=0,
+                )
+                return
+
+            # Concurrent agent soak: post-cancel retry on room history
+            if "Post-cancel retry" in last_user:
+                if state.concurrent_fail_cancel_retry:
+                    self._send_json(500, {"error": "slot wedged after concurrent cancel"})
+                    return
+                self._stream_openai_reply(
+                    content_chunks=["Retry ", "confirmed ", "ok."],
+                    reasoning_chunks=[],
+                    prompt_tokens=8200,
+                    cached_tokens=0 if state.concurrent_cache_miss else 7800,
+                    reasoning_tokens=0,
+                    content_delay_s=state.concurrent_content_delay_s,
+                )
+                return
+
+            # Concurrent agent soak: cold intruder
+            if "UNRELATED COLD INTRUDER" in sys_txt:
+                self._stream_openai_reply(
+                    content_chunks=["Intruder ", "summary ", "done."],
+                    reasoning_chunks=[],
+                    prompt_tokens=4096,
+                    cached_tokens=0,
+                    reasoning_tokens=0,
+                    content_delay_s=state.concurrent_content_delay_s,
+                )
+                return
+
+            # Concurrent agent soak: side title
+            if last_user.startswith("Side title #"):
+                self._stream_openai_reply(
+                    content_chunks=["Room ", "Status ", "Check"],
+                    reasoning_chunks=[],
+                    prompt_tokens=48,
+                    cached_tokens=0,
+                    reasoning_tokens=0,
+                    content_delay_s=state.concurrent_content_delay_s,
+                )
+                return
+
+            # Concurrent agent soak: seed and room waves
+            if "SHARED CODEBASE CONTEXT FOR CONCURRENT AGENT SESSIONS" in sys_txt:
+                if last_user.startswith("Seed warmup:"):
+                    if state.concurrent_fail_seed:
+                        self._send_json(500, {"error": "seed warmup backend error"})
+                        return
+                    self._stream_openai_reply(
+                        content_chunks=["Seed ", "context ", "loaded."],
+                        reasoning_chunks=[],
+                        prompt_tokens=8192,
+                        cached_tokens=0,
+                        reasoning_tokens=0,
+                        content_delay_s=state.concurrent_content_delay_s,
+                    )
+                    return
+                cached = 0 if state.concurrent_cache_miss else 7800
+                self._stream_openai_reply(
+                    content_chunks=["Wave ", "room ", "reply ", "ok."],
+                    reasoning_chunks=[],
+                    prompt_tokens=8250,
+                    cached_tokens=cached,
+                    reasoning_tokens=0,
+                    content_delay_s=state.concurrent_content_delay_s,
                 )
                 return
 
@@ -1459,6 +1532,529 @@ class BenchAgentUxGateTests(unittest.TestCase):
             ]
             self.assertFalse(gate.validate_responses_sse(inc_events)["valid"])
             self.assertTrue(gate.validate_responses_sse(inc_events, allow_incomplete=True)["valid"])
+
+    def test_18_win32_handle_count_rss_and_sample_resources(self) -> None:
+        fake_handle = 0x00000123456789AB  # 64-bit handle (> 32-bit range)
+
+        # Invalid or out-of-DWORD-range PIDs return None cleanly on win32 without calling OpenProcess or subprocess.
+        def fake_open_must_not_run(*_args: Any) -> int:
+            raise AssertionError("OpenProcess must not be called for invalid/out-of-range PID")
+
+        fake_k32_guard = types.SimpleNamespace(OpenProcess=fake_open_must_not_run)
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_guard), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not spawn subprocess")),
+        ):
+            for bad_pid in (None, 0, -5, 0x1_0000_0000):
+                self.assertIsNone(gate.count_open_fds(bad_pid))
+                self.assertIsNone(gate.get_process_rss_mib(bad_pid))
+
+        # 1) count_open_fds on win32: success + CloseHandle called + argtypes/restype checked
+        closed_handles: list[int] = []
+        opened_calls: list[tuple[int, int, int]] = []
+
+        def fake_open_ok(access: int, inherit: int, pid: int) -> int:
+            opened_calls.append((access, inherit, pid))
+            return fake_handle
+
+        def fake_close(handle: int) -> int:
+            closed_handles.append(handle)
+            return 1
+
+        def fake_get_handles_ok(handle: int, count_ref: Any) -> int:
+            self.assertEqual(handle, fake_handle)
+            count_ref._obj.value = 317
+            return 1
+
+        fake_k32_ok = types.SimpleNamespace(
+            OpenProcess=fake_open_ok,
+            CloseHandle=fake_close,
+            GetProcessHandleCount=fake_get_handles_ok,
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_ok), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call lsof")),
+        ):
+            self.assertEqual(gate.count_open_fds(4321), 317)
+        self.assertEqual(opened_calls, [(0x1000, 0, 4321)])
+        self.assertEqual(closed_handles, [fake_handle])
+        self.assertEqual(fake_open_ok.argtypes, [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32])
+        self.assertEqual(fake_open_ok.restype, ctypes.c_void_p)
+        self.assertEqual(fake_close.argtypes, [ctypes.c_void_p])
+        self.assertEqual(fake_close.restype, ctypes.c_int)
+        self.assertEqual(fake_get_handles_ok.argtypes, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])
+        self.assertEqual(fake_get_handles_ok.restype, ctypes.c_int)
+
+        # 2) count_open_fds on win32: OpenProcess failure -> None, no CloseHandle, no lsof
+        closed_open_fail: list[int] = []
+
+        def fake_open_fail(access: int, inherit: int, pid: int) -> int:
+            return 0
+
+        def fake_close_unused(handle: int) -> int:
+            closed_open_fail.append(handle)
+            return 1
+
+        fake_k32_open_fail = types.SimpleNamespace(
+            OpenProcess=fake_open_fail,
+            CloseHandle=fake_close_unused,
+            GetProcessHandleCount=fake_get_handles_ok,
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_open_fail), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call lsof")),
+        ):
+            self.assertIsNone(gate.count_open_fds(4321))
+        self.assertEqual(closed_open_fail, [])
+
+        # 3) count_open_fds on win32: GetProcessHandleCount failure -> None, CloseHandle STILL called
+        closed_hc_fail: list[int] = []
+
+        def fake_close_hc_fail(handle: int) -> int:
+            closed_hc_fail.append(handle)
+            return 1
+
+        def fake_get_handles_fail(handle: int, count_ref: Any) -> int:
+            return 0
+
+        fake_k32_hc_fail = types.SimpleNamespace(
+            OpenProcess=fake_open_ok,
+            CloseHandle=fake_close_hc_fail,
+            GetProcessHandleCount=fake_get_handles_fail,
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_hc_fail), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call lsof")),
+        ):
+            self.assertIsNone(gate.count_open_fds(4321))
+        self.assertEqual(closed_hc_fail, [fake_handle])
+
+        # 4) get_process_rss_mib on win32: K32GetProcessMemoryInfo success (>4 GiB) + CloseHandle + argtypes/restype
+        closed_rss_ok: list[int] = []
+
+        def fake_close_rss_ok(handle: int) -> int:
+            closed_rss_ok.append(handle)
+            return 1
+
+        def fake_mem_info_ok(handle: int, pmc_ref: Any, cb: int) -> int:
+            self.assertEqual(handle, fake_handle)
+            pmc = pmc_ref._obj
+            self.assertEqual(cb, ctypes.sizeof(gate._Win32ProcessMemoryCounters))
+            self.assertEqual(pmc.cb, cb)
+            # 5120.5 MiB -> tests >4 GiB 64-bit c_size_t
+            pmc.WorkingSetSize = int(5120.5 * 1024 * 1024)
+            return 1
+
+        fake_k32_rss_ok = types.SimpleNamespace(
+            OpenProcess=fake_open_ok,
+            CloseHandle=fake_close_rss_ok,
+            K32GetProcessMemoryInfo=fake_mem_info_ok,
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_rss_ok), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call ps")),
+        ):
+            self.assertEqual(gate.get_process_rss_mib(9001), 5120.5)
+        self.assertEqual(closed_rss_ok, [fake_handle])
+        self.assertEqual(
+            fake_mem_info_ok.argtypes,
+            [ctypes.c_void_p, ctypes.POINTER(gate._Win32ProcessMemoryCounters), ctypes.c_uint32],
+        )
+        self.assertEqual(fake_mem_info_ok.restype, ctypes.c_int)
+
+        # 5) get_process_rss_mib on win32: psapi.GetProcessMemoryInfo fallback + failure closes handle without calling ps
+        closed_rss_psapi: list[int] = []
+
+        def fake_close_psapi(handle: int) -> int:
+            closed_rss_psapi.append(handle)
+            return 1
+
+        def fake_psapi_mem_ok(handle: int, pmc_ref: Any, cb: int) -> int:
+            pmc_ref._obj.WorkingSetSize = 256 * 1024 * 1024 + 524288  # 256.5 MiB
+            return 1
+
+        fake_windll_psapi = types.SimpleNamespace(
+            kernel32=types.SimpleNamespace(OpenProcess=fake_open_ok, CloseHandle=fake_close_psapi),
+            psapi=types.SimpleNamespace(GetProcessMemoryInfo=fake_psapi_mem_ok),
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", fake_windll_psapi, create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call ps")),
+        ):
+            self.assertEqual(gate.get_process_rss_mib(9001), 256.5)
+        self.assertEqual(closed_rss_psapi, [fake_handle])
+
+        closed_rss_fail: list[int] = []
+
+        def fake_close_rss_fail(handle: int) -> int:
+            closed_rss_fail.append(handle)
+            return 1
+
+        def fake_mem_info_fail(handle: int, pmc_ref: Any, cb: int) -> int:
+            return 0
+
+        fake_k32_rss_fail = types.SimpleNamespace(
+            OpenProcess=fake_open_ok,
+            CloseHandle=fake_close_rss_fail,
+            K32GetProcessMemoryInfo=fake_mem_info_fail,
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_rss_fail), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call ps")),
+        ):
+            self.assertIsNone(gate.get_process_rss_mib(9001))
+        self.assertEqual(closed_rss_fail, [fake_handle])
+
+        # Missing windll returns None for both without calling lsof or ps.
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", None, create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not spawn subprocess")),
+        ):
+            self.assertIsNone(gate.count_open_fds(4321))
+            self.assertIsNone(gate.get_process_rss_mib(4321))
+
+        # 6) sample_resources integrates Win32 handles, RSS, and pagefile swap telemetry cleanly.
+        def fake_get_sys_info(info_ref: Any) -> None:
+            info_ref._obj.dwPageSize = 4096
+
+        def fake_enum_pf(cb: Any, ctx: Any) -> int:
+            pf_cls = gate.get_swap_used_mib.__globals__["_Win32EnumPageFileInfo"]
+            pf = pf_cls(cb=ctypes.sizeof(pf_cls), TotalSize=131072, TotalInUse=32768, PeakUsage=65536)
+            cb(ctx, ctypes.pointer(pf), "C:\\pagefile.sys")
+            return 1
+
+        def fake_winfunctype(*_sig: Any) -> Any:
+            return lambda fn: fn
+
+        combined_windll = types.SimpleNamespace(
+            kernel32=types.SimpleNamespace(
+                OpenProcess=fake_open_ok,
+                CloseHandle=fake_close_rss_ok,
+                GetProcessHandleCount=fake_get_handles_ok,
+                K32GetProcessMemoryInfo=fake_mem_info_ok,
+                GetSystemInfo=fake_get_sys_info,
+                K32EnumPageFilesW=fake_enum_pf,
+            )
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", combined_windll, create=True),
+            mock.patch.object(gate.ctypes, "WINFUNCTYPE", fake_winfunctype, create=True),
+            mock.patch.object(gate, "get_vram_used_mib", return_value=3072.0),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call lsof/ps/sysctl")),
+        ):
+            sample = gate.sample_resources(4321, 0, "win32_before")
+        self.assertEqual(sample["label"], "win32_before")
+        self.assertEqual(sample["open_fds"], 317)
+        self.assertEqual(sample["rss_mib"], 5120.5)
+        self.assertEqual(sample["swap_used_mib"], 128.0)
+        self.assertEqual(sample["vram_used_mib"], 3072.0)
+
+    def test_19_parse_suites_arg_and_opt_in_concurrent_soak(self) -> None:
+        self.assertEqual(
+            gate.ALL_SUITES,
+            (
+                "realistic_sampling",
+                "multiroom_soak",
+                "cua_multiturn_vision",
+                "protocol_anthropic",
+                "protocol_responses",
+                "slo_audit",
+            ),
+        )
+        self.assertEqual(gate.OPTIONAL_SUITES, ("concurrent_agent_soak",))
+        self.assertEqual(gate.VALID_SUITES, gate.ALL_SUITES + gate.OPTIONAL_SUITES)
+
+        # "all" remains byte-identical to ALL_SUITES.
+        self.assertEqual(gate.parse_suites_arg("all"), list(gate.ALL_SUITES))
+        self.assertEqual(gate.parse_suites_arg(" ALL "), list(gate.ALL_SUITES))
+
+        # Opt-in standalone and combined with "all", keeping slo_audit last and deduplicated.
+        self.assertEqual(gate.parse_suites_arg("concurrent_agent_soak"), ["concurrent_agent_soak"])
+        combined = gate.parse_suites_arg("all,concurrent_agent_soak")
+        self.assertEqual(
+            combined,
+            [
+                "realistic_sampling",
+                "multiroom_soak",
+                "cua_multiturn_vision",
+                "protocol_anthropic",
+                "protocol_responses",
+                "concurrent_agent_soak",
+                "slo_audit",
+            ],
+        )
+        self.assertEqual(
+            gate.parse_suites_arg("slo_audit,concurrent_agent_soak,concurrent_agent_soak"),
+            ["concurrent_agent_soak", "slo_audit"],
+        )
+
+        # Unknown suite raises ValueError listing valid suites including opt-in.
+        with self.assertRaises(ValueError) as ctx:
+            gate.parse_suites_arg("no_such_suite")
+        self.assertIn("concurrent_agent_soak", str(ctx.exception))
+
+        # CLI bounds checks reject invalid concurrent_agent_soak args.
+        for bad_args in (
+            ["--dry-run", "--suites", "concurrent_agent_soak", "--concurrent-rooms", "1"],
+            ["--dry-run", "--suites", "concurrent_agent_soak", "--concurrent-max-tokens", "8"],
+            ["--dry-run", "--suites", "concurrent_agent_soak", "--concurrent-cold-intruders", "-1"],
+            ["--dry-run", "--suites", "concurrent_agent_soak", "--concurrent-cancel-probes", "-1"],
+            ["--dry-run", "--suites", "concurrent_agent_soak", "--concurrent-max-itl-p95-ms", "0"],
+        ):
+            rc, _out, err = _run_cli(bad_args)
+            self.assertNotEqual(rc, 0, f"expected non-zero exit for {bad_args}, err={err}")
+
+    def test_20_dry_run_concurrent_agent_soak_and_additive_slo_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_single = Path(td) / "dry_conc.json"
+            out_combo = Path(td) / "dry_combo.json"
+            with mock.patch("urllib.request.urlopen", side_effect=AssertionError("network must not be called")):
+                rc1, stdout1, stderr1 = _run_cli([
+                    "--dry-run",
+                    "--suites", "concurrent_agent_soak",
+                    "--concurrent-prefix-tokens", "4096",
+                    "--concurrent-rooms", "4",
+                    "--concurrent-max-tokens", "64",
+                    "--concurrent-think-budget", "128",
+                    "--concurrent-cold-intruders", "2",
+                    "--concurrent-cancel-probes", "1",
+                    "--concurrent-max-itl-p95-ms", "250.0",
+                    "--save", str(out_single),
+                ])
+                rc2, stdout2, stderr2 = _run_cli([
+                    "--dry-run",
+                    "--suites", "all,concurrent_agent_soak",
+                    "--cua-image-size", "16",
+                    "--save", str(out_combo),
+                ])
+
+            self.assertEqual(rc1, 0, f"stdout={stdout1}\nstderr={stderr1}")
+            self.assertEqual(rc2, 0, f"stdout={stdout2}\nstderr={stderr2}")
+
+            rep1 = json.loads(out_single.read_text(encoding="utf-8"))
+            self.assertEqual(rep1["overall_status"], "PASS")
+            self.assertEqual(rep1["suites_requested"], ["concurrent_agent_soak"])
+            plan1 = rep1["suites"]["concurrent_agent_soak"]["plan"]
+            self.assertEqual(plan1["concurrent_prefix_tokens"], 4096)
+            self.assertEqual(plan1["concurrent_rooms"], 4)
+            self.assertEqual(plan1["concurrent_max_tokens"], 64)
+            self.assertEqual(plan1["concurrent_think_budget"], 128)
+            self.assertEqual(plan1["concurrent_cold_intruders"], 2)
+            self.assertEqual(plan1["concurrent_cancel_probes"], 1)
+            self.assertEqual(plan1["concurrent_max_itl_p95_ms"], 250.0)
+            self.assertEqual(plan1["waves"], ["seed", "burst", "mixed_collision", "warm_resume"])
+            for k in ("ttft_ms_p95", "itl_p50_ms", "itl_p95_ms"):
+                self.assertIn(k, rep1["slo"])
+
+            rep2 = json.loads(out_combo.read_text(encoding="utf-8"))
+            self.assertEqual(rep2["overall_status"], "PASS")
+            self.assertEqual(rep2["suites_requested"][-1], "slo_audit")
+            self.assertIn("concurrent_agent_soak", rep2["suites"])
+            self.assertIn("plan", rep2["suites"]["concurrent_agent_soak"])
+            for k in ("ttft_ms_p95", "itl_p50_ms", "itl_p95_ms"):
+                self.assertIn(k, rep2["slo"])
+
+    def test_21_concurrent_agent_soak_end_to_end_and_slo_rollup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng_log = Path(td) / "engine.log"
+            eng_log.write_text("", encoding="utf-8")
+            report_path = Path(td) / "conc_report.json"
+            state = MockGateState(engine_log=eng_log)
+
+            with (
+                mock.patch.object(gate, "count_open_fds", return_value=32),
+                mock.patch.object(gate, "get_process_rss_mib", return_value=640.0),
+                mock.patch.object(gate, "get_swap_used_mib", return_value=64.0),
+                mock.patch.object(gate, "get_vram_used_mib", return_value=8192.0),
+                run_mock_server(state) as url,
+            ):
+                rc, stdout, stderr = _run_cli([
+                    "--url", url,
+                    "--api-key", "unit-key",
+                    "--engine-log", str(eng_log),
+                    "--server-pid", str(os.getpid()),
+                    "--suites", "concurrent_agent_soak,slo_audit",
+                    "--concurrent-prefix-tokens", "256",
+                    "--concurrent-rooms", "4",
+                    "--concurrent-max-tokens", "32",
+                    "--concurrent-think-budget", "64",
+                    "--concurrent-cold-intruders", "1",
+                    "--concurrent-cancel-probes", "1",
+                    "--cancel-settle-s", "0.01",
+                    "--save", str(report_path),
+                ])
+
+            self.assertEqual(rc, 0, f"stdout={stdout}\nstderr={stderr}")
+            rep = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep["overall_status"], "PASS")
+            self.assertEqual(rep["failed_suites"], [])
+            conc = rep["suites"]["concurrent_agent_soak"]
+            self.assertEqual(conc["status"], "PASS")
+            self.assertEqual(rep["suites"]["slo_audit"]["status"], "PASS")
+
+            # Compactness: internal _-prefixed keys stripped from saved report.
+            self.assertFalse([k for k in conc if k.startswith("_")])
+
+            # All 3 waves populated + seed.
+            waves = conc["waves"]
+            self.assertTrue(waves["seed"]["ok"])
+            for wname in ("burst", "mixed_collision", "warm_resume"):
+                w = waves[wname]
+                self.assertEqual(w["ok_count"], w["total"], wname)
+                self.assertGreater(w["total"], 0, wname)
+                self.assertGreater(w["agg_decode_tps"], 0.0, wname)
+                for mkey in (
+                    "ttft_p50_ms",
+                    "ttft_p95_ms",
+                    "ttft_max_ms",
+                    "itl_p50_ms",
+                    "itl_p95_ms",
+                    "itl_max_ms",
+                ):
+                    self.assertIsNotNone(w[mkey], f"{wname}.{mkey}")
+                self.assertEqual(w["cache_hit_pct"], 100.0, wname)
+
+            # Wave 2 sub-workloads passed.
+            w2 = waves["mixed_collision"]
+            self.assertTrue(w2["cold_intruders"]["passed"])
+            self.assertEqual(w2["cold_intruders"]["ok_count"], 1)
+            self.assertTrue(w2["side_titles"]["passed"])
+            self.assertEqual(w2["side_titles"]["ok_count"], 2)
+            self.assertTrue(w2["cancel_retries"]["passed"])
+            self.assertEqual(w2["cancel_retries"]["ok_count"], 1)
+            self.assertTrue(w2["cancel_retries"]["results"][0]["probe"]["non_empty"])
+
+            # Suite-level metrics & returning cache retention.
+            self.assertGreater(conc["agg_decode_tps"], 0.0)
+            for mkey in ("ttft_p50_ms", "ttft_p95_ms", "itl_p50_ms", "itl_p95_ms", "itl_max_ms"):
+                self.assertIsNotNone(conc[mkey], mkey)
+            self.assertEqual(conc["returning_visits"], 4)
+            self.assertEqual(conc["returning_cache_hits"], 4)
+
+            # Top-level resources pulled from concurrent_agent_soak when multiroom_soak absent.
+            self.assertEqual([s["label"] for s in rep["resources"]["samples"]], ["before", "mid", "after"])
+            self.assertEqual(rep["resources"]["fd_delta"], 0)
+
+            # SLO rollup includes new tail-latency percentiles and cache hit pct.
+            slo = rep["slo"]
+            self.assertIsNotNone(slo["ttft_ms_p95"])
+            self.assertIsNotNone(slo["itl_p50_ms"])
+            self.assertIsNotNone(slo["itl_p95_ms"])
+            self.assertEqual(slo["cached_tokens_hit_pct"], 100.0)
+
+            # Verify reasoning_budget_tokens was passed on room turns and omitted on seed/side titles.
+            chat_bodies = [r["body"] for r in state.requests if r["path"] == "/v1/chat/completions"]
+            room_bodies = [
+                b for b in chat_bodies
+                if "Concurrent room " in _extract_chat_text([b["messages"][-1]])
+            ]
+            seed_bodies = [
+                b for b in chat_bodies
+                if _extract_chat_text([b["messages"][-1]]).startswith("Seed warmup:")
+            ]
+            self.assertGreaterEqual(len(room_bodies), 12)
+            self.assertTrue(all(b.get("reasoning_budget_tokens") == 64 for b in room_bodies))
+            self.assertEqual(len(seed_bodies), 1)
+            self.assertNotIn("reasoning_budget_tokens", seed_bodies[0])
+
+    def test_22_concurrent_agent_soak_negative_and_zero_probe_edge_cases(self) -> None:
+        # (a) Exceeding --concurrent-max-itl-p95-ms fails cleanly with exit 2.
+        state_itl = MockGateState()
+        state_itl.concurrent_content_delay_s = 0.025
+        with run_mock_server(state_itl) as url:
+            rc_itl, out_itl, _ = _run_cli([
+                "--url", url,
+                "--api-key", "unit-key",
+                "--suites", "concurrent_agent_soak",
+                "--concurrent-prefix-tokens", "256",
+                "--concurrent-rooms", "2",
+                "--concurrent-max-tokens", "32",
+                "--concurrent-cold-intruders", "0",
+                "--concurrent-cancel-probes", "0",
+                "--concurrent-max-itl-p95-ms", "10.0",
+            ])
+        self.assertEqual(rc_itl, 2, out_itl)
+        self.assertIn("itl_p95_ms=", out_itl)
+        self.assertIn("--concurrent-max-itl-p95-ms", out_itl)
+
+        # (b) Post-cancel retry HTTP 500 fails cleanly with exit 2.
+        state_retry = MockGateState()
+        state_retry.concurrent_fail_cancel_retry = True
+        with tempfile.TemporaryDirectory() as td:
+            rep_retry_path = Path(td) / "retry_fail.json"
+            with run_mock_server(state_retry) as url:
+                rc_retry, out_retry, _ = _run_cli([
+                    "--url", url,
+                    "--api-key", "unit-key",
+                    "--suites", "concurrent_agent_soak",
+                    "--concurrent-prefix-tokens", "256",
+                    "--concurrent-rooms", "2",
+                    "--concurrent-max-tokens", "32",
+                    "--concurrent-cold-intruders", "0",
+                    "--concurrent-cancel-probes", "1",
+                    "--cancel-settle-s", "0.01",
+                    "--save", str(rep_retry_path),
+                ])
+            self.assertEqual(rc_retry, 2, out_retry)
+            self.assertIn("cancel probe", out_retry)
+            rep_retry = json.loads(rep_retry_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep_retry["overall_status"], "FAIL")
+            self.assertFalse(rep_retry["suites"]["concurrent_agent_soak"]["waves"]["mixed_collision"]["cancel_retries"]["passed"])
+
+        # (c) cold_intruders=0 & cancel_probes=0 edge case passes cleanly.
+        state_zero = MockGateState()
+        with tempfile.TemporaryDirectory() as td:
+            rep_zero_path = Path(td) / "zero_probes.json"
+            with run_mock_server(state_zero) as url:
+                rc_zero, out_zero, _ = _run_cli([
+                    "--url", url,
+                    "--api-key", "unit-key",
+                    "--suites", "concurrent_agent_soak",
+                    "--concurrent-prefix-tokens", "256",
+                    "--concurrent-rooms", "2",
+                    "--concurrent-max-tokens", "32",
+                    "--concurrent-cold-intruders", "0",
+                    "--concurrent-cancel-probes", "0",
+                    "--save", str(rep_zero_path),
+                ])
+            self.assertEqual(rc_zero, 0, out_zero)
+            rep_zero = json.loads(rep_zero_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep_zero["overall_status"], "PASS")
+            w2_zero = rep_zero["suites"]["concurrent_agent_soak"]["waves"]["mixed_collision"]
+            self.assertEqual(w2_zero["cold_intruders"]["total"], 0)
+            self.assertTrue(w2_zero["cold_intruders"]["passed"])
+            self.assertEqual(w2_zero["cancel_retries"]["total"], 0)
+            self.assertTrue(w2_zero["cancel_retries"]["passed"])
+
+        # (d) Seed failure returns FAIL cleanly without crashing.
+        state_seed = MockGateState()
+        state_seed.concurrent_fail_seed = True
+        with tempfile.TemporaryDirectory() as td:
+            rep_seed_path = Path(td) / "seed_fail.json"
+            with run_mock_server(state_seed) as url:
+                rc_seed, out_seed, _ = _run_cli([
+                    "--url", url,
+                    "--api-key", "unit-key",
+                    "--suites", "concurrent_agent_soak",
+                    "--concurrent-prefix-tokens", "256",
+                    "--concurrent-rooms", "2",
+                    "--concurrent-max-tokens", "32",
+                    "--save", str(rep_seed_path),
+                ])
+            self.assertEqual(rc_seed, 2, out_seed)
+            self.assertIn("seed warmup failed", out_seed)
+            rep_seed = json.loads(rep_seed_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep_seed["overall_status"], "FAIL")
+            self.assertFalse(rep_seed["suites"]["concurrent_agent_soak"]["waves"]["seed"]["ok"])
 
 
 if __name__ == "__main__":

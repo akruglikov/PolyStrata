@@ -4,7 +4,10 @@
 #include "cpu_experts.hpp"
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
+#include "moe_mpp.hpp"
 #include "nemochonk_metal.hpp"
+#include "phase_prof.hpp"
+#include "quantized.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "repack.hpp"
 #include "router_a10.hpp"
@@ -577,20 +580,25 @@ void Nemochonk::metal_on_loaded() {
         L.fixed = true;
     }
     nemochonk_metal::warm_pipelines();
-    if (metal_dense_a10_enabled()) warm_dense_a10_pipelines();
+    if (metal_dense_a10_enabled() || metal_dense_simt_k8_standalone_enabled()) warm_dense_a10_pipelines();
     if (metal_router_a10_enabled()) warm_router_a10_pipelines();
 
     // 0-extra-byte in-place TileQ8_0_K8 repack for all eligible Q8_0 dense matrices & output.weight (128-bit coalesced!).
     if (opt_.metal_optimize && !metal_planar_q8_k8_explicit_off() &&
         metal_planar_q8_k8_env_allowed(opt_.metal_optimize, !opt_.dense_requant.empty(), false) &&
-        metal_planar_q8_k8_mode() >= kPlanarQ8K8Dense) {
+        metal_planar_q8_k8_mode() >= kPlanarQ8K8Dense &&
+        (metal_dense_a10_enabled() || metal_dense_simt_k8_standalone_enabled() ||
+         metal_planar_q8_k8_explicit_on())) {
         sync_st("nemo q8_k8 pre-repack");
         int n_k8 = 0;
         size_t k8_bytes = 0;
         // When Apple10 INT8 dense prefill is active (default on apple10-64g+), Mmq::mul uses 1 B/weight
         // w_i8 <= 64 MiB so 3072x12288 dense FFN matrices (36 MiB INT8) repack cleanly to TileQ8_0_K8 too!
         const bool i8_prefill_safe = metal_detail::hw_topo().is_apple10 &&
+                                     metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
+                                     metal_detail::coop_k4() &&
                                      metal_detail::metal_tier_defaults_now().prefill_a10 &&
+                                     (metal_dense_a10_enabled() || metal_dense_simt_k8_standalone_enabled()) &&
                                      !std::getenv("STRATA_METAL_PREFILL_A10") &&
                                      !std::getenv("STRATA_METAL_DENSE_I8");
         const uint64_t dq_bpe = i8_prefill_safe ? 1ULL : 2ULL;
@@ -644,8 +652,8 @@ void Nemochonk::metal_on_loaded() {
                 repack_grp({&L.sh_down});
             }
         }
-        // Also repack output.weight (only ever runs n <= 16 decode/verify/draft_step) and draft d_proj_!
-        if (!next_ && can_k8(output_, false)) {
+        // Also repack output.weight (skip >64 MiB FP16 when INT8 prefill is unavailable) and draft d_proj_!
+        if (!next_ && can_k8(output_, /*check_dq_cap=*/!i8_prefill_safe)) {
             const size_t hb = do_k8(output_);
             ms_->output_k8_ptr = output_.p;
             ms_->output_k8_bytes = hb;
@@ -657,7 +665,8 @@ void Nemochonk::metal_on_loaded() {
         }
         sync_st("nemo q8_k8 post-repack");
         if (n_k8 > 0) {
-            std::fprintf(stderr, "strata-poly: Nemochonk Metal 4: repacked %d Q8_0 matrices -> TileQ8_0_K8 (%.1f MiB, 0 extra B)\n",
+            std::fprintf(stderr, "strata-poly: Nemochonk %s: repacked %d Q8_0 matrices -> TileQ8_0_K8 (%.1f MiB, 0 extra B)\n",
+                         nemochonk_metal::mpp_ready() ? "Metal 4" : "Metal",
                          n_k8, double(k8_bytes) / 1048576.0);
         }
     }
@@ -679,7 +688,8 @@ void Nemochonk::metal_on_loaded() {
             ms_->head_screen_is_k8 = is_k8;
             nemochonk_metal::pack_head_2bit_q8(output_.p, ms_->head_screen, n_embd_, nr_head, is_k8, st_);
             sync_st("nemo head 2bit pack");
-            std::fprintf(stderr, "strata-poly: Nemochonk Metal 4: 2-bit shortlist LM head ready (%d rows, %.1f MiB, %s rescore)\n",
+            std::fprintf(stderr, "strata-poly: Nemochonk %s: 2-bit shortlist LM head ready (%d rows, %.1f MiB, %s rescore)\n",
+                         nemochonk_metal::mpp_ready() ? "Metal 4" : "Metal",
                          nr_head, double(sb) / 1048576.0, is_k8 ? "TileQ8_0_K8" : "Q8_0");
         }
     }
@@ -694,9 +704,11 @@ void Nemochonk::metal_on_loaded() {
         if (il < ms_->down_tile256.size() && ms_->down_tile256[il]) ++n_t256_layers;
     }
     if (n_tiled_layers > 0) {
-        std::fprintf(stderr, "strata-poly: Nemochonk Metal 4: exact zero-skipping MXFP4 %s + tile16-up active on %d MoE layers (mpp=%s)\n",
+        const bool has_mpp = nemochonk_metal::mpp_ready();
+        std::fprintf(stderr, "strata-poly: Nemochonk %s: exact zero-skipping MXFP4 %s + tile16-up active on %d MoE layers (mpp=%s)\n",
+                     has_mpp ? "Metal 4" : "Metal",
                      (n_t256_layers == n_tiled_layers) ? "tile256" : "tile32",
-                     n_tiled_layers, nemochonk_metal::mpp_ready() ? "yes" : "no");
+                     n_tiled_layers, has_mpp ? "yes" : "no");
     }
 
     // Warm token_embd pages into unified memory when running all-cached on big-RAM Apple Silicon (prevents NAS page faults!)
@@ -1181,7 +1193,14 @@ void Nemochonk::metal_lin_group(const void* mats_ptr, int count, int ni,
                 to_half(xr, ms_->xh_hid, ni, ni, c, st_);
                 float* ys1[1] = {mats[i].y + (size_t) r0 * (size_t) w.n_out};
                 if (!metal_dense_a10_mul_many_f16(8, ws1, ms_->xh_hid, ys1, no1, 1, ni, c, st_)) {
-                    throw std::runtime_error("nemochonk metal: big TileQ8_0_K8 chunk dispatch failed");
+                    if (xq != nullptr) {
+                        planar_q8_k8_mmvq(
+                            w.p,
+                            static_cast<const uint8_t*>(xq) + size_t(r0) * kernels::native_q8_1_bytes(ni),
+                            ys1[0], ni, w.n_out, c, st_);
+                    } else {
+                        throw std::runtime_error("nemochonk metal: big TileQ8_0_K8 chunk dispatch failed");
+                    }
                 }
                 r0 += c;
             }
@@ -1393,14 +1412,14 @@ void Nemochonk::metal_moe_ffn(const Block& B, int il, int n) {
 
         // Wave A: L.sh_up (xn_ -> h_) || route_group (rl_ -> route_ids/route_w/moe_grp)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_ok);
+            MetalParallelScope par(*this, par_ok);
             metal_lin_group(sh_u, 1, n_embd_, xn_, use_a10 ? ms_->xh_main : nullptr, sh_u_q8 ? xq_ : nullptr, n);
             nemochonk_metal::route_group(rl_, fp(B.probs_b_dev), ms_->route_ids, ms_->route_w,
                                          ms_->moe_grp, n, n_expert_, n_used_, w_norm_, kMinWeightSum, w_scale_, st_);
         }
         // Wave B: sqrelu_clamp (h_ -> xh_hid/xq_hid) || moe_up_sqrelu_mxfp4 (latent_in_ -> mid_f32, nz_mask)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_ok);
+            MetalParallelScope par(*this, par_ok);
             nemochonk_metal::sqrelu_clamp(h_, h_, sh_h, sh_q8, n * n_ff_shexp_, 16.0f, st_);
             nemochonk_metal::moe_up_sqrelu_mxfp4(
                 slot_tab, ms_->moe_grp, latent_in_, ms_->mid_f32, ms_->nz_mask,
@@ -1408,7 +1427,7 @@ void Nemochonk::metal_moe_ffn(const Block& B, int il, int n) {
         }
         // Wave C: L.sh_down (h_/xh_hid -> fo_) || moe_down_mxfp4_sparse (mid_f32/nz_mask -> exp_out)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_ok);
+            MetalParallelScope par(*this, par_ok);
             metal_lin_group(sh_d, 1, n_ff_shexp_, h_, sh_h, sh_q8, n);
             nemochonk_metal::moe_down_mxfp4_sparse(
                 slot_tab, ms_->moe_grp, ms_->mid_f32, ms_->nz_mask, ms_->exp_out,
@@ -1441,6 +1460,7 @@ void Nemochonk::metal_moe_ffn(const Block& B, int il, int n) {
         for (int t0 = 0; t0 < n; t0 += chunk_rows) {
             const int c = std::min(chunk_rows, n - t0);
             const int c_routes = c * n_used_;
+            ProfNExpertScope prof_moe_scope(n_expert_, n_used_, c);
             const float* rl_c = rl_ + (size_t) t0 * (size_t) n_expert_;
             const float* lat_c = latent_in_ + (size_t) t0 * (size_t) latent_;
             float* out_c = latent_out_ + (size_t) t0 * (size_t) latent_;
@@ -1694,7 +1714,7 @@ void Nemochonk::metal_layer_head(Layer& L, int il, int n) {
         const bool use_r_a10 = use_a10 && L.gate_inp.scale == 1.0f &&
                                metal_router_a10_fits((int) L.gate_inp.type, n_embd_, n_expert_, n);
         if (use_a10) {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
+            MetalParallelScope par(*this, true);
             if (use_r_a10) {
                 if (!metal_router_a10_shgate(L.gate_inp.p, L.gate_inp.type == kTypeBF16, nullptr,
                                              ms_->xh_short, shortcut_, rl_, nullptr, n_embd_, n_expert_, n, st_)) {
@@ -1935,7 +1955,7 @@ bool Nemochonk::metal_try_mtp_chain_draft(int32_t token, int i, float* prob, int
                     n_embd_, 1, rms_eps_, st_);
 
                 if (use_r_a10 && use_xh) {
-                    gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
+                    MetalParallelScope par(*this, true);
                     if (!metal_router_a10_shgate(L.gate_inp.p, L.gate_inp.type == kTypeBF16, nullptr,
                                                  ms_->xh_short, shortcut_, rl_, nullptr, n_embd_, n_expert_, 1, st_)) {
                         lin(L.gate_inp, shortcut_, rl_, 1);
@@ -2040,7 +2060,7 @@ void Nemochonk::metal_draft_step(int32_t token, int i) {
     const bool use_r_a10 = L.gate_inp.scale == 1.0f &&
                            metal_router_a10_fits((int) L.gate_inp.type, n_embd_, n_expert_, 1);
     if (use_r_a10 && use_xh_d) {
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
+        MetalParallelScope par(*this, true);
         if (!metal_router_a10_shgate(L.gate_inp.p, L.gate_inp.type == kTypeBF16, nullptr,
                                      ms_->xh_short, shortcut_, rl_, nullptr, n_embd_, n_expert_, 1, st_)) {
             lin(L.gate_inp, shortcut_, rl_, 1);

@@ -41,6 +41,7 @@ import base64
 import hashlib
 import hmac
 import inspect
+import ipaddress
 import itertools
 import codecs
 import json
@@ -78,6 +79,8 @@ CVEC_STATE = {"loaded": False, "enabled": True}
 
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+from serve import trace_env_audit  # noqa: E402
+from serve.trace_env_audit import find_unknown_strata_envs  # noqa: E402, F401
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
     anthropic_collect,
 )
@@ -181,13 +184,20 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
 from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, file split)
     end_token_ids,
 )
+from serve.server_parts import vision_preencode
 from serve.server_parts.vision_shm import (
+    MAX_PREFETCH_SHM_BYTES,
+    MAX_PREFETCH_SHM_IMAGES,
     VisionMetaRef,
     VisionMixedRef,
     VisionShmEntry,
     VisionShmIn,
     VisionShmRef,
+    is_valid_shm_name,
     next_shm_name,
+    parse_vision_shm_url,
+    read_input_shm_bytes,
+    read_input_shm_url,
     read_sve1_single_header,
     shm_available,
     shm_enabled,
@@ -216,12 +226,15 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     ModelBusy,
     PAGE_CSP,
     PARALLEL_MAX,
+    PRIORITY_BACKGROUND,
+    PRIORITY_FOREGROUND,
     QueueCancelled,
     QueueWaitExpired,
     SPLIT_MAX_LANES,
     ServerStopping,
     SessionRefused,
     TRANSIENT_START_MARKS,
+    VALID_PRIORITIES,
     VisionNoRoom,
     _BTRACE,
     _POOL_CORES_OK,
@@ -235,6 +248,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     btrace,
     card_note,
     card_roles_lines,
+    configure_poly_state_arena_env,
     conversation_cache_view,
     conversation_slots,
     cpu_isa_words,
@@ -271,8 +285,13 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     parse_batch_window_sample,
     parse_engine_stage_line,
     parse_hip_devices,
+    parse_request_priority,
     parse_stage_in_flight_sample,
     pick_hip_devices,
+    poly_state_arena_args,
+    poly_state_arena_opted_in,
+    poly_state_arena_policy,
+    poly_state_arena_status,
     pool_cores_args,
     profile_shape,
     read_engine_stage_log,
@@ -366,6 +385,35 @@ try:
     from serve import _fast_stream as _FAST_STREAM_MOD
 except ImportError:
     _FAST_STREAM_MOD = None
+
+try:
+    from serve.turn_precommit import (
+        PrecommitContext,
+        ServiceTurnPrecommitBackend,
+        TurnPrecommitConfig,
+        TurnPrecommitScheduler,
+        add_proactive_turn_precommit_arg,
+        parse_proactive_turn_precommit,
+    )
+except ImportError:
+    try:
+        from .turn_precommit import (
+            PrecommitContext,
+            ServiceTurnPrecommitBackend,
+            TurnPrecommitConfig,
+            TurnPrecommitScheduler,
+            add_proactive_turn_precommit_arg,
+            parse_proactive_turn_precommit,
+        )
+    except ImportError:
+        from turn_precommit import (
+            PrecommitContext,
+            ServiceTurnPrecommitBackend,
+            TurnPrecommitConfig,
+            TurnPrecommitScheduler,
+            add_proactive_turn_precommit_arg,
+            parse_proactive_turn_precommit,
+        )
 
 
 _RAW_SSE_BATCH = object()
@@ -571,14 +619,46 @@ _PREFIX_TOK_CACHE_ANCHOR_TOKS = 8
 _PREFIX_TOK_CACHE_MIN_MARGIN_CHARS = 128
 _PREFIX_TOK_CACHE_PE_GAP_CHARS = 1024
 _PREFIX_TOK_CACHE_INFLIGHT_WAIT_S = 0.5
+_PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD = 2
+_PREFIX_TOK_CACHE_SIBLING_GROW_CHARS = 2048
+_PREFIX_TOK_CACHE_GOOD_TAIL_CHARS = 4096
+
+
+def _should_skip_sibling_put(
+    hit_meta: tuple[int, int, bool] | None,
+    prompt_len: int,
+    text_bytes: int,
+    cache_bytes: int,
+    same_head_count: int,
+) -> bool:
+    if hit_meta is None:
+        return False
+    reused_chars, base_len, base_indexed = hit_meta
+    if not (base_indexed and reused_chars * 4 >= prompt_len * 3):
+        return False
+    if prompt_len <= base_len + 16384 and cache_bytes + text_bytes > _PREFIX_TOK_CACHE_MAX_BYTES:
+        return True
+    if (prompt_len <= base_len + _PREFIX_TOK_CACHE_SIBLING_GROW_CHARS
+            and (prompt_len - reused_chars) <= _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS
+            and same_head_count >= _PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD):
+        return True
+    return False
 
 
 def _shared_prefix_tok_cache_enabled() -> bool:
-    """Opt-in STRATA_SHARED_PREFIX_TOK_CACHE toggle (default off; 1/true/on/yes enables)."""
+    """STRATA_SHARED_PREFIX_TOK_CACHE toggle (default on; 0/false/off/no disables)."""
     raw = os.environ.get("STRATA_SHARED_PREFIX_TOK_CACHE")
     if raw is None or raw.strip() == "":
-        return False
-    return raw.strip().lower() in ("1", "true", "on", "yes")
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no")
+
+
+def _shared_prefix_lockfree_hit_enabled() -> bool:
+    """STRATA_SHARED_PREFIX_LOCKFREE_HIT toggle (default on; 0/false/off/no disables)."""
+    raw = os.environ.get("STRATA_SHARED_PREFIX_LOCKFREE_HIT")
+    if raw is None or raw.strip() == "":
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no")
 
 
 def _lcp_chars(a: str, b: str) -> int:
@@ -712,6 +792,9 @@ def _tok_has_special_near(tok, prompt: str, lo: int, hi: int) -> bool:
     hi = min(len(prompt), hi)
     if lo >= hi:
         return False
+    has_sp = getattr(tok, "has_special_in_range", None)
+    if has_sp is not None:
+        return has_sp(prompt, lo, hi)
     sp_re = getattr(tok, "_special_re", None)
     if sp_re is not None:
         return sp_re.search(prompt, lo, hi) is not None
@@ -796,9 +879,22 @@ class _SharedPrefixTokEntry:
         self.index_lock = threading.Lock()
 
 
-def _ensure_entry_byte_index(tok, entry: _SharedPrefixTokEntry) -> tuple[array.array | None, bytes | None, bool]:
+def _ensure_entry_byte_index(
+    tok, entry: _SharedPrefixTokEntry, cancel=None
+) -> tuple[array.array | None, bytes | None, bool]:
     """Lazily build exact cumulative UTF-8 byte offsets once per reused cached entry (never holds `_prompt_cache_lock`)."""
-    with entry.index_lock:
+    lock = entry.index_lock
+    if cancel is not None:
+        if cancel.is_set():
+            raise ClientGone()
+        while not lock.acquire(timeout=0.05):
+            if cancel.is_set():
+                raise ClientGone()
+    else:
+        lock.acquire()
+    try:
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
         if entry.offset_checked:
             return entry.cum_bytes, entry.utf8_bytes, entry.is_ascii
         tb = getattr(tok, "token_bytes", None)
@@ -818,11 +914,13 @@ def _ensure_entry_byte_index(tok, entry: _SharedPrefixTokEntry) -> tuple[array.a
                 cum_bytes = None
                 utf8_bytes = None
                 is_ascii = False
-        entry.cum_bytes = cum_bytes
         entry.utf8_bytes = utf8_bytes
         entry.is_ascii = is_ascii
+        entry.cum_bytes = cum_bytes
         entry.offset_checked = True
         return cum_bytes, utf8_bytes, is_ascii
+    finally:
+        lock.release()
 
 
 def _freeze_val(v):
@@ -897,6 +995,8 @@ from strata_control import gpu_roles  # noqa: E402
 from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
+from serve import decision as decision_api
+from serve import decision_calibration as decision_cal
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import (  # noqa: E402
@@ -2247,8 +2347,13 @@ def poly_basinkv_args(cfg: dict, args: list[str]) -> list[str]:
     """Optional strata-poly BasinKV sparse KV-cache flags from run config (strictly opt-in; off by default)."""
     if cfg.get("basinkv") is not True:
         return []
+
+    def _has_flag(flag: str) -> bool:
+        prefix = flag + "="
+        return any(x == flag or (isinstance(x, str) and x.startswith(prefix)) for x in args)
+
     out: list[str] = []
-    if "--basinkv" not in args and "--kv-sparse" not in args:
+    if not _has_flag("--basinkv") and not _has_flag("--kv-sparse"):
         out.append("--basinkv")
     specs = (
         ("basinkv_resident", "--basinkv-resident"),
@@ -2260,8 +2365,25 @@ def poly_basinkv_args(cfg: dict, args: list[str]) -> list[str]:
     )
     for key, flag in specs:
         val = cfg.get(key)
-        if val is not None and flag not in args:
+        if val is not None and not _has_flag(flag):
             out += [flag, str(val)]
+    hotq = cfg.get("basinkv_hot_quant")
+    if isinstance(hotq, str) and hotq.strip().lower() in ("fp16", "q8_0") and not _has_flag("--basinkv-hot-quant"):
+        out += ["--basinkv-hot-quant", hotq.strip().lower()]
+    if cfg.get("basinkv_qsa") is True and not _has_flag("--basinkv-qsa"):
+        out.append("--basinkv-qsa")
+    if not _has_flag("--basinkv-pool-mib") and not _has_flag("--basinkv-paged"):
+        pool = cfg.get("basinkv_pool_mib")
+        if isinstance(pool, int) and not isinstance(pool, bool) and 0 <= pool <= 999_999_999_999:
+            out += ["--basinkv-pool-mib", str(pool)]
+        elif isinstance(pool, str):
+            s = pool.strip().lower()
+            if s == "auto":
+                out += ["--basinkv-pool-mib", "auto"]
+            elif s in ("0", "off", "none"):
+                out += ["--basinkv-pool-mib", "0"]
+            elif s.isascii() and s.isdigit() and 1 <= len(s) <= 12:
+                out += ["--basinkv-pool-mib", str(int(s))]
     return out
 
 
@@ -2717,6 +2839,25 @@ def _env_lookup(key: str, env: dict | None = None) -> str | None:
     return os.environ.get(key)
 
 
+def _parse_tri_bool_env(key: str, env: dict | None = None) -> bool | None:
+    """Tri-state env parser: unset/empty -> None; 1/true/yes/on -> True; any other non-empty -> False."""
+    raw = _env_lookup(key, env)
+    if raw is None:
+        return None
+    s = raw.strip().lower()
+    if not s:
+        return None
+    return s in ("1", "true", "yes", "on")
+
+
+def _cuda_autotune_off(env: dict | None = None) -> bool:
+    """True when STRATA_CUDA_AUTOTUNE explicitly disables CUDA hardware-tier auto-promotion."""
+    raw = _env_lookup("STRATA_CUDA_AUTOTUNE", env)
+    if raw is None:
+        return False
+    return raw.strip().lower() in ("0", "false", "no", "off")
+
+
 def parse_exact_top_k(raw) -> bool | None:
     """Validate optional boolean `exact_top_k` run-config setting (None = unset)."""
     if raw is None:
@@ -2776,9 +2917,34 @@ def native_think_budget_enabled() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def native_think_budget_tail_max() -> int:
+    """Opt-in fixed cap (tokens) for engine-native soft-bias tail window (0 = legacy pure-ratio)."""
+    raw = os.environ.get("STRATA_NATIVE_THINK_BUDGET_TAIL_MAX", "").strip()
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return 0
+    stripped = raw.lstrip("0")
+    if not stripped:
+        return 0
+    if len(stripped) > 10:
+        return _THINK_BUDGET_INT32_MAX
+    return min(int(stripped), _THINK_BUDGET_INT32_MAX)
+
+
 def clean_stop_drain_enabled() -> bool:
     """Opt-in switch for solo Clean-Stop zero-overshoot drain on continuation cuts (default off)."""
     raw = os.environ.get("STRATA_CLEAN_STOP_DRAIN", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def server_parallel_startup_enabled() -> bool:
+    """Overlap tokenizer load with engine startup and launch non-elastic Vision asynchronously after READY (default on)."""
+    raw = os.environ.get("STRATA_SERVER_PARALLEL_STARTUP", "").strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+def startup_prof_enabled() -> bool:
+    """Opt-in startup timing breakdown printed to stderr (STRATA_STARTUP_PROF=1)."""
+    raw = os.environ.get("STRATA_STARTUP_PROF", "").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
 
@@ -3051,6 +3217,7 @@ class StrataEngine:
         self.terminal_stage_sample: dict | None = None
         self.trace_events: collections.deque = collections.deque(maxlen=4096)
         self._trace_lock = threading.Lock()
+        self.dispatch_summary: dict | None = None
         self.binary_trace_events = "--trace-events" in args
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
@@ -3341,6 +3508,8 @@ class StrataEngine:
         self.slot_gs = gs if groups > 1 and groups_run > 1 and not self.info.get("slot_read") else 0
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
+        self.slot_priority: list[str | None] = [None] * self.batch
+        self.slot_preemptable: list[bool] = [False] * self.batch
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
         # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
         # (its flag leaked) and would keep every later request waiting for a slot that nothing will free.
@@ -3366,6 +3535,8 @@ class StrataEngine:
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         self._solo_live = None
+        self._solo_priority: str | None = None
+        self._ctl_priority: str | None = None
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -3375,17 +3546,25 @@ class StrataEngine:
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.ctl_waiters = 0                        # exclusive-control waiters (e.g. GCOMP) that should wake solo GEN
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
+            self._fg_admitting = 0                      # foreground requests awaiting a free batch slot
+            self._fg_preempt_slots: set[int] = set()    # active background slots selected to yield for foreground
             self._tokenizing_reqs = 0                   # HTTP requests actively tokenizing before entering _take_control()
             self._tokenizing_tokens: dict = {}          # token -> (prefix_sig, est_tokens)
             self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
+            self._bg_arrivals = collections.deque(maxlen=64)   # background-priority arrival times kept separate from foreground burst tracking
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
             # cvec batch gate: cvec is one device-wide flag, so requests with different values must not decode at
             # the same time. A batch is one cvec value; another value waits until this batch has fully ended.
             self.cvec_gate: dict[int, list] = {}         # gen -> [active value (0|1|None), active request count]
             self._cvec_next_id = 0                      # monotonic request ids (never reused: no id() aliasing)
+        else:
+            with self.slot_cv:
+                pre = self.__dict__.get("_fg_preempt_slots")
+                if pre is not None:
+                    pre.clear()
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
@@ -3489,6 +3668,8 @@ class StrataEngine:
                         self.binary_trace_events = True
                         with self._trace_lock:
                             self.trace_events.append(ev)
+                            if ev.get("kind") == "dispatch_summary":
+                                self.dispatch_summary = ev
                 except (ValueError, TypeError):
                     pass
                 continue
@@ -3694,7 +3875,9 @@ class StrataEngine:
     # Process-local capability flags must come strictly from the restarted process's own INFO line,
     # never carried forward from a predecessor binary across restart().
     _RESTART_FRESH_INFO_KEYS = frozenset((
-        "ephemeral_prefill", "ephemeral_transactional", "all_cached", "think_budget", "probe_prefix",
+        "ephemeral_prefill", "ephemeral_transactional", "prefill_commit_end",
+        "all_cached", "think_budget", "probe_prefix", "coalesce_warm_unread_auto",
+        "bco_multi_wave_auto", "bco_max_rows",
     ))
 
     @staticmethod
@@ -3865,11 +4048,13 @@ class StrataEngine:
                     self.ctl_waiters = max(0, getattr(self, "ctl_waiters", 0) - 1)
                     slot_cv.notify_all()
 
-    def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
+    def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None,
+             vision_return: bool = False) -> dict:
         with self._exclusive_control():
-            return self._vram(reserve_mib, timeout, device)
+            return self._vram(reserve_mib, timeout, device, vision_return=vision_return)
 
-    def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
+    def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None,
+              vision_return: bool = False) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
         started with.  -> the engine's figures (expert_slots, expert_cache_mib, vram_free_mib, ...); raises ValueError
@@ -3879,6 +4064,8 @@ class StrataEngine:
         if device is not None and reserve_mib is None:   # per-GPU (#533): a device only makes sense with an explicit reserve.
             raise ValueError("VRAM with a device needs an explicit reserve_mib")
         cmd = "VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}" + (f" {int(device)}" if device is not None else ""))
+        if vision_return and device is None:
+            cmd += " vision-return"
         proc, lines = self.proc, self.lines
         proc.stdin.write(cmd + "\n")
         proc.stdin.flush()
@@ -4308,6 +4495,12 @@ class StrataEngine:
         sb = tb.get("soft_bias")
         if isinstance(sb, (int, float)) and not isinstance(sb, bool) and math.isfinite(float(sb)):
             parts.append(f" think_soft_bias={float(sb):.6g}")
+        tail_max = tb.get("soft_tail_max")
+        if isinstance(tail_max, int) and not isinstance(tail_max, bool) and tail_max >= 0:
+            if tail_max > 0:
+                parts.append(f" think_soft_tail_max={min(int(tail_max), _THINK_BUDGET_INT32_MAX)}")
+            elif native_think_budget_tail_max() > 0:
+                parts.append(" think_soft_tail_max=0")
         elapsed = tb.get("elapsed")
         if isinstance(elapsed, int) and not isinstance(elapsed, bool) and elapsed > 0:
             parts.append(f" think_elapsed={min(int(elapsed), _THINK_BUDGET_INT32_MAX)}")
@@ -4380,6 +4573,21 @@ class StrataEngine:
         if not valid:
             return ""
         return " extra_marks=" + ",".join(str(p) for p in valid)
+
+    _REQ_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+    def req_id_key(self, cancel) -> str:
+        """`req_id=ID`: stable request correlation ID for TTRACE v2. Emitted only when the engine
+        advertised `req_id=1` in INFO, and never to Hy4 or split engines."""
+        info = getattr(self, "info", None)
+        if (getattr(self, "hy4_engine", False) or getattr(self, "split_engine", False)
+                or not isinstance(info, dict)
+                or info.get("req_id") != 1):
+            return ""
+        raw = getattr(cancel, "_strata_request_id", None) if cancel is not None else None
+        if not isinstance(raw, str) or not self._REQ_ID_RE.fullmatch(raw):
+            return ""
+        return f" req_id={raw}"
 
     def _send(self, text: str, proc0=None):
         btrace("send>", text[:60])
@@ -4483,11 +4691,14 @@ class StrataEngine:
         admission's slot) stay with this exchange - nobody else is given them - until the engine confirms, so what it
         still prints can not reach a later request.  The engine silent for QUARANTINE_S more: it is ended.  (Only after a STOP or
         BSTOP, and only for silence: a generation that is still producing lines is never cut off.)"""
-        busy = releasing = claims = active_decode = paused_slots = None
+        busy = releasing = claims = active_decode = paused_slots = slot_prio = slot_pre = preempt_slots = None
         if slot is not None:
             busy, releasing, claims = self.slot_busy, self.slot_releasing, self.slot_claims
             active_decode = self.__dict__.get("active_decode_slots")
             paused_slots = self.__dict__.get("slot_paused")
+            slot_prio = self.__dict__.get("slot_priority")
+            slot_pre = self.__dict__.get("slot_preemptable")
+            preempt_slots = self.__dict__.get("_fg_preempt_slots")
             if self.gen != born or slot >= len(busy):   # #5657: restart() moves gen before its objects
                 slot = None
             else:
@@ -4496,6 +4707,8 @@ class StrataEngine:
                     claims.discard(slot)
                     if paused_slots is not None:
                         paused_slots.discard(slot)
+                    if preempt_slots is not None:
+                        preempt_slots.discard(slot)
 
         def run():
             handed_done = False
@@ -4511,6 +4724,12 @@ class StrataEngine:
                     else:
                         with self.slot_cv:
                             busy[slot] = False
+                            if slot_prio is not None and slot < len(slot_prio):
+                                slot_prio[slot] = None
+                            if slot_pre is not None and slot < len(slot_pre):
+                                slot_pre[slot] = False
+                            if preempt_slots is not None:
+                                preempt_slots.discard(slot)
                             releasing.discard(slot)
                             if active_decode is not None:
                                 active_decode.discard(slot)
@@ -4581,6 +4800,9 @@ class StrataEngine:
                 raise self._engine_died()
             if not line.startswith(("PP ", "INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
+            if line.startswith("DS ") and getattr(cancel, "_strata_decision", None) is not None:
+                cancel._strata_decision.accept(line)
+                continue
             if line.startswith("T "):
                 cur_phase = "decode"
                 if tracker is not None:
@@ -4640,6 +4862,13 @@ class StrataEngine:
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
                     send_stop()
                     stopped = True
+                elif (
+                    on_quiet is not None
+                    and cur_phase != "decode"
+                    and getattr(self, "_ctl_priority", None) == PRIORITY_BACKGROUND
+                    and self._foreground_waiting()
+                ):
+                    on_quiet()
                 yield None
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
@@ -4820,6 +5049,9 @@ class StrataEngine:
         releasing, claims = self.slot_releasing, self.slot_claims
         active_decode = self.__dict__.get("active_decode_slots")
         paused_slots = self.__dict__.get("slot_paused")
+        slot_prio = self.__dict__.get("slot_priority")
+        slot_pre = self.__dict__.get("slot_preemptable")
+        preempt_slots = self.__dict__.get("_fg_preempt_slots")
         if self.gen != born:     # #5657: a restart came in since the check above (its number moves before its objects
             if done is not None: # do): these sets may be the NEW engine's, whose request holds this slot number now
                 done()
@@ -4831,6 +5063,8 @@ class StrataEngine:
             claims.discard(slot)
             if paused_slots is not None:
                 paused_slots.discard(slot)
+            if preempt_slots is not None:
+                preempt_slots.discard(slot)
 
         def wait():
             end = time.monotonic() + self.QUARANTINE_S      # no-progress limit: every line of the slot starts it again
@@ -4876,6 +5110,12 @@ class StrataEngine:
                 elif held_ep is not None and slot < len(held_ep):
                     held_ep[slot] = -1
                 busy[slot] = False
+                if slot_prio is not None and slot < len(slot_prio):
+                    slot_prio[slot] = None
+                if slot_pre is not None and slot < len(slot_pre):
+                    slot_pre[slot] = False
+                if preempt_slots is not None:
+                    preempt_slots.discard(slot)
                 if active_prompts is not None and slot < len(active_prompts):
                     active_prompts[slot] = []
                 releasing.discard(slot)
@@ -4892,13 +5132,114 @@ class StrataEngine:
                 done()
         threading.Thread(target=wait, daemon=True).start()
 
-    def _claim_slot(self, slot: int) -> None:
+    @staticmethod
+    def _request_priority(cancel) -> str:
+        raw = getattr(cancel, "_strata_priority", None)
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in VALID_PRIORITIES:
+                return norm
+        return PRIORITY_FOREGROUND
+
+    @staticmethod
+    def _entry_priority(entry) -> str:
+        if len(entry) > 5 and entry[5] in VALID_PRIORITIES:
+            return entry[5]
+        if len(entry) > 4:
+            return StrataEngine._request_priority(entry[4])
+        return PRIORITY_FOREGROUND
+
+    def _foreground_waiting_locked(self, exclude_entry=None, *, include_admitting: bool = True) -> bool:
+        """True when a non-cancelled foreground request is waiting for control or a slot (caller holds slot_cv)."""
+        if include_admitting and getattr(self, "_fg_admitting", 0) > 0:
+            return True
+        for e in getattr(self, "wait_lens", ()):
+            if e is exclude_entry:
+                continue
+            if len(e) > 4 and e[4] is not None and callable(getattr(e[4], "is_set", None)) and e[4].is_set():
+                continue
+            if StrataEngine._entry_priority(e) == PRIORITY_FOREGROUND:
+                return True
+        return False
+
+    def _foreground_waiting(self) -> bool:
+        cv = self.__dict__.get("slot_cv")
+        if cv is None:
+            return False
+        with cv:
+            return self._foreground_waiting_locked()
+
+    def _free_batch_slots_locked(self) -> int:
+        """Number of batch slots currently free and unowned (caller holds slot_cv)."""
+        if not getattr(self, "batch", 0):
+            return 0
+        busy = getattr(self, "slot_busy", ())
+        claims = getattr(self, "slot_claims", ())
+        releasing = getattr(self, "slot_releasing", ())
+        return sum(
+            1 for b in range(self.batch)
+            if b < len(busy) and not busy[b] and b not in claims and b not in releasing
+        )
+
+    def _request_bg_preemption_locked(self) -> int | None:
+        """Pick an active background slot to yield for a waiting foreground request (caller holds slot_cv)."""
+        fg_need = int(getattr(self, "_fg_admitting", 0) or 0)
+        if fg_need <= 0 or not getattr(self, "batch", 0):
+            return None
+        preempt_slots = self.__dict__.setdefault("_fg_preempt_slots", set())
+        slot_prio = self.__dict__.get("slot_priority") or ()
+        slot_pre = self.__dict__.get("slot_preemptable") or ()
+        for b in list(preempt_slots):
+            if (b < 0 or b >= len(self.slot_busy) or not self.slot_busy[b]
+                    or b not in self.slot_claims or b in self.slot_releasing
+                    or b >= len(slot_prio) or slot_prio[b] != PRIORITY_BACKGROUND
+                    or b >= len(slot_pre) or not bool(slot_pre[b])):
+                preempt_slots.discard(b)
+        deficit = fg_need - self._free_batch_slots_locked()
+        if deficit <= 0 or len(preempt_slots) >= deficit:
+            return None
+        paused = self.__dict__.get("slot_paused") or ()
+        candidates = []
+        for b in range(self.batch):
+            if not self.slot_busy[b] or b not in self.slot_claims or b in self.slot_releasing:
+                continue
+            if b in preempt_slots:
+                continue
+            if b >= len(slot_prio) or slot_prio[b] != PRIORITY_BACKGROUND:
+                continue
+            if b >= len(slot_pre) or not bool(slot_pre[b]):
+                continue
+            is_paused = b in paused
+            live = self.slot_live[b] if b < len(self.slot_live) else None
+            state = live.get("state") if isinstance(live, dict) else None
+            state_rank = 0 if is_paused else (1 if state == "reading" else 2)
+            gen_n = int(live.get("generated") or 0) if isinstance(live, dict) else 0
+            started_t = float(live.get("started") or 0.0) if isinstance(live, dict) else 0.0
+            candidates.append((state_rank, gen_n, -started_t, b))
+        if not candidates:
+            return None
+        candidates.sort()
+        chosen = candidates[0][3]
+        preempt_slots.add(chosen)
+        self.slot_cv.notify_all()
+        return chosen
+
+    def _claim_slot(self, slot: int, priority: str | None = None, *, preemptable: bool = False) -> None:
         """A request takes `slot` (the caller holds slot_cv).  Its earlier sighting as ownerless is dropped: kept, the
         next moment it looked ownerless (a hand-over) counted from that old sighting, and the reaper freed a slot in use
         at once instead of after ORPHAN_SLOT_S."""
         self.slot_busy[slot] = True
         self.slot_claims.add(slot)
         self._orphan_seen.pop(slot, None)
+        slot_prio = self.__dict__.get("slot_priority")
+        if slot_prio is not None and slot < len(slot_prio):
+            slot_prio[slot] = priority
+        slot_pre = self.__dict__.get("slot_preemptable")
+        if slot_pre is not None and slot < len(slot_pre):
+            slot_pre[slot] = bool(preemptable) and (priority == PRIORITY_BACKGROUND)
+        preempt_slots = self.__dict__.get("_fg_preempt_slots")
+        if preempt_slots is not None:
+            preempt_slots.discard(slot)
         active_prompts = self.__dict__.get("slot_active_prompt")
         if active_prompts is not None and slot < len(active_prompts):
             active_prompts[slot] = []
@@ -4919,9 +5260,18 @@ class StrataEngine:
         parked = self.__dict__.setdefault("slot_parked", set())
         active_decode = self.__dict__.get("active_decode_slots")
         paused_slots = self.__dict__.get("slot_paused")
+        slot_prio = self.__dict__.get("slot_priority")
+        slot_pre = self.__dict__.get("slot_preemptable")
+        preempt_slots = self.__dict__.get("_fg_preempt_slots")
         delay = float(self.SLOT_PARK_S if delay_s is None else delay_s)
         with self.slot_cv:
             self.slot_claims.discard(slot)
+            if slot_prio is not None and slot < len(slot_prio):
+                slot_prio[slot] = None
+            if slot_pre is not None and slot < len(slot_pre):
+                slot_pre[slot] = False
+            if preempt_slots is not None:
+                preempt_slots.discard(slot)
             if active_decode is not None:
                 active_decode.discard(slot)
             if paused_slots is not None:
@@ -4960,12 +5310,21 @@ class StrataEngine:
         parked = self.__dict__.get("slot_parked") or ()
         active_decode = self.__dict__.get("active_decode_slots")
         paused_slots = self.__dict__.get("slot_paused")
+        slot_prio = self.__dict__.get("slot_priority")
+        slot_pre = self.__dict__.get("slot_preemptable")
+        preempt_slots = self.__dict__.get("_fg_preempt_slots")
         freed = []
         for b, busy in enumerate(self.slot_busy):
             if busy and b not in self.slot_claims and b not in self.slot_releasing and b not in parked:
                 first = self._orphan_seen.setdefault(b, now)
                 if now - first >= self.ORPHAN_SLOT_S:
                     self.slot_busy[b] = False
+                    if slot_prio is not None and b < len(slot_prio):
+                        slot_prio[b] = None
+                    if slot_pre is not None and b < len(slot_pre):
+                        slot_pre[b] = False
+                    if preempt_slots is not None:
+                        preempt_slots.discard(b)
                     if active_decode is not None:
                         active_decode.discard(b)
                     if paused_slots is not None:
@@ -4991,34 +5350,72 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _tokenizing_active_locked(self) -> int:
-        """Count non-cancelled in-flight tokenizing requests (caller holds self.slot_cv)."""
+    def _tokenizing_active_locked(self, *, lead_priority: str | None = None) -> int:
+        """Count non-cancelled in-flight tokenizing requests compatible with `lead_priority` (caller holds self.slot_cv)."""
         tokens = self.__dict__.get("_tokenizing_tokens")
         if tokens:
-            return sum(1 for t in tokens if not (callable(getattr(t, "is_set", None)) and t.is_set()))
+            n = 0
+            for t in tokens:
+                if callable(getattr(t, "is_set", None)) and t.is_set():
+                    continue
+                if lead_priority is not None:
+                    tp = self._request_priority(t)
+                    if (lead_priority == PRIORITY_BACKGROUND and tp == PRIORITY_FOREGROUND) or (
+                        lead_priority == PRIORITY_FOREGROUND and tp == PRIORITY_BACKGROUND
+                    ):
+                        continue
+                n += 1
+            return n
         return int(getattr(self, "_tokenizing_reqs", 0) or 0)
 
-    def _tokenizing_should_wait_locked(self, exclude_token, lead_prefix_sig) -> bool:
+    def _tokenizing_should_wait_locked(self, exclude_token, lead_prefix_sig, *,
+                                       allow_shared_prefix: bool = True,
+                                       non_shared_budget: int | None = None,
+                                       strict_budget: bool = False,
+                                       lead_priority: str | None = None) -> bool:
         """True if another in-flight tokenizing request could plausibly coalesce with this leader
-        (matching 4 KiB prefix signature, or short/unknown length <= COALESCE_TOKENS // 2). Caller holds slot_cv."""
+        (matching 4 KiB prefix signature when `allow_shared_prefix` is True, or short/unknown length
+        fitting the non-shared token budget). Caller holds slot_cv."""
+        if not allow_shared_prefix and non_shared_budget is not None and non_shared_budget < 32:
+            return False
         tokens = self.__dict__.get("_tokenizing_tokens")
         if not tokens:
             return int(getattr(self, "_tokenizing_reqs", 0) or 0) > 0
-        half_cap = COALESCE_TOKENS // 2
+        if non_shared_budget is None:
+            est_cap = self._coalesce_tokens_limit() // 2
+        elif strict_budget:
+            est_cap = max(0, non_shared_budget)
+        else:
+            est_cap = max(non_shared_budget, int(non_shared_budget * 1.25))
+        def _tok_prio_compat(tok) -> bool:
+            if lead_priority is None:
+                return True
+            tp = self._request_priority(tok)
+            if lead_priority == PRIORITY_BACKGROUND and tp == PRIORITY_FOREGROUND:
+                return False
+            if lead_priority == PRIORITY_FOREGROUND and tp == PRIORITY_BACKGROUND:
+                return False
+            return True
         if isinstance(tokens, dict):
             for tok, meta in tokens.items():
                 if tok is exclude_token:
                     continue
                 if callable(getattr(tok, "is_set", None)) and tok.is_set():
                     continue
+                if not _tok_prio_compat(tok):
+                    continue
                 sig, est_tokens = meta if isinstance(meta, tuple) and len(meta) == 2 else (None, None)
-                if (sig is not None and sig == lead_prefix_sig) or (est_tokens is None or est_tokens <= half_cap):
+                if allow_shared_prefix and sig is not None and sig == lead_prefix_sig:
+                    return True
+                if est_tokens is None:
+                    return True
+                if (not strict_budget or est_cap >= 32) and est_tokens <= est_cap:
                     return True
             return False
         for tok in tokens:
             if tok is exclude_token:
                 continue
-            if not (callable(getattr(tok, "is_set", None)) and tok.is_set()):
+            if not (callable(getattr(tok, "is_set", None)) and tok.is_set()) and _tok_prio_compat(tok):
                 return True
         return False
 
@@ -5098,7 +5495,31 @@ class StrataEngine:
         finally:
             self.end_tokenizing(tok)
 
-    CO_OK_PRIORITY_TTL_S = 0.25   # bounded TTL on BCOK follower ctl priority (prevents stalled-client ctl freeze)
+    CO_OK_PRIORITY_TTL_S = 0.25             # bounded TTL on BCOK follower ctl priority (prevents stalled-client ctl freeze)
+    CO_OK_PRIORITY_TTL_STABILIZE_S = 1.0    # opt-in STRATA_COALESCE_WAVE_STABILIZE=1 BCOK priority TTL for large waves
+    COALESCE_TOK_WAIT_S = 0.150             # default in-flight tokenization coalescing wait cap
+    COALESCE_TOK_WAIT_STABILIZE_S = 0.400   # opt-in STRATA_COALESCE_WAVE_STABILIZE=1 tokenization wait cap
+    COALESCE_WARM_SETTLE_IDLE_S = 0.002     # warm_unread burst-settle quiesce window when WAIT_MS=0 and >=2 waiters
+    COALESCE_WARM_SETTLE_MAX_S = 0.008      # warm_unread burst-settle total wait cap when WAIT_MS=0
+
+    @staticmethod
+    def _coalesce_wave_stabilize_enabled() -> bool:
+        """Opt-in STRATA_COALESCE_WAVE_STABILIZE toggle (default off; 1/true/on/yes enables longer
+        in-flight tokenization wait and BCOK priority TTL for high-concurrency bursts)."""
+        raw = os.environ.get("STRATA_COALESCE_WAVE_STABILIZE")
+        if raw is None or raw.strip() == "":
+            return False
+        return raw.strip().lower() in ("1", "true", "on", "yes")
+
+    @staticmethod
+    def _co_ok_priority_ttl_for(eng) -> float:
+        """Effective BCOK follower priority TTL for `eng` (honors explicit instance override)."""
+        d = getattr(eng, "__dict__", None)
+        if d is not None and "CO_OK_PRIORITY_TTL_S" in d:
+            return float(d["CO_OK_PRIORITY_TTL_S"])
+        if StrataEngine._coalesce_wave_stabilize_enabled():
+            return StrataEngine.CO_OK_PRIORITY_TTL_STABILIZE_S
+        return float(getattr(eng, "CO_OK_PRIORITY_TTL_S", StrataEngine.CO_OK_PRIORITY_TTL_S))
 
     @staticmethod
     def _coalesce_wave_size_for(eng) -> int:
@@ -5149,7 +5570,7 @@ class StrataEngine:
             if not co_ok:
                 return False, False, None
         now = time.monotonic()
-        ttl = float(getattr(eng, "CO_OK_PRIORITY_TTL_S", StrataEngine.CO_OK_PRIORITY_TTL_S))
+        ttl = StrataEngine._co_ok_priority_ttl_for(eng)
         active_priority = set()
         min_rem: float | None = None
         for b in list(co_ok):
@@ -5172,15 +5593,23 @@ class StrataEngine:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
-        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these).
+        Optional cancel hooks (`_strata_on_fg_preempt`, `_strata_holding_nonpreemptable_slot`) allow preemptable
+        background slot-holders to drop their slot for `_fg_admitting` and non-preemptable slot-holders to finish."""
+        my_priority = StrataEngine._request_priority(cancel)
+        on_fg_preempt = getattr(cancel, "_strata_on_fg_preempt", None)
+        holding_nonpreemptable_slot = bool(getattr(cancel, "_strata_holding_nonpreemptable_slot", False))
+        entry = [plen, time.monotonic(), new, prompt, cancel, my_priority]  # (length, arrival, new, prompt, cancel, priority)
         with self.slot_cv:
             end_tok_lk = getattr(self, "_end_tokenizing_locked", None)
             if end_tok_lk is not None:
                 end_tok_lk(cancel)
             self.waiting += 1
             self.wait_lens.append(entry)
-            self.arrivals.append(entry[1])
+            if my_priority == PRIORITY_BACKGROUND:
+                self.__dict__.setdefault("_bg_arrivals", collections.deque(maxlen=64)).append(entry[1])
+            else:
+                self.arrivals.append(entry[1])
             self.slot_cv.notify_all()
         beat = time.monotonic()
         tracker = getattr(cancel, "_strata_progress", None)
@@ -5196,9 +5625,32 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    has_preslot = getattr(cancel, "_strata_preslot", None) is not None
+                    fg_wait = StrataEngine._foreground_waiting_locked(
+                        self,
+                        exclude_entry=entry,
+                        include_admitting=not holding_nonpreemptable_slot,
+                    )
+                    if my_priority == PRIORITY_BACKGROUND and not has_preslot and on_fg_preempt is not None:
+                        if fg_wait or getattr(self, "_fg_admitting", 0) > 0:
+                            on_fg_preempt()
+                    bg_only_others = (
+                        my_priority == PRIORITY_FOREGROUND
+                        and self.waiting > 1
+                        and len(self.wait_lens) >= self.waiting
+                        and not StrataEngine._foreground_waiting_locked(self, exclude_entry=entry, include_admitting=False)
+                        and any(e is not entry and StrataEngine._entry_priority(e) == PRIORITY_BACKGROUND for e in self.wait_lens)
+                    )
+                    turn = (
+                        after_epoch is None
+                        or self.ctl_epoch > after_epoch
+                        or self.waiting <= 1
+                        or bg_only_others
+                    )
                     co_yield, co_mine, _ = StrataEngine._co_ok_state_locked(self, cancel)
                     if co_yield:
+                        turn = False
+                    elif my_priority == PRIORITY_BACKGROUND and fg_wait and not has_preslot:
                         turn = False
                     elif turn and new and ADMIT_SHORT_FIRST > 0 and not co_mine:
                         turn = self._admit_next() is entry
@@ -5228,9 +5680,23 @@ class StrataEngine:
                         self.ctl.release()
                         return False
                     with self.slot_cv:
+                        has_preslot = getattr(cancel, "_strata_preslot", None) is not None
                         co_yield, co_mine, _ = StrataEngine._co_ok_state_locked(self, cancel)
-                        first = True if (co_yield or not (new and ADMIT_SHORT_FIRST > 0) or co_mine) else (self._admit_next() is entry)
-                    if co_yield or not first:
+                        fg_block = (
+                            my_priority == PRIORITY_BACKGROUND
+                            and not has_preslot
+                            and StrataEngine._foreground_waiting_locked(
+                                self,
+                                exclude_entry=entry,
+                                include_admitting=not holding_nonpreemptable_slot,
+                            )
+                        )
+                        if fg_block and on_fg_preempt is not None:
+                            on_fg_preempt()
+                        first = False if (co_yield or fg_block) else (
+                            True if (not (new and ADMIT_SHORT_FIRST > 0) or co_mine) else (self._admit_next() is entry)
+                        )
+                    if co_yield or fg_block or not first:
                         self.ctl.release()
                         with self.slot_cv:
                             self.slot_cv.notify_all()
@@ -5256,9 +5722,32 @@ class StrataEngine:
                         # #4738 (PR #4738's approach): the turn was read, and the lock given up, before this wait: a
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
-                        eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                        has_preslot = getattr(cancel, "_strata_preslot", None) is not None
+                        fg_wait_now = StrataEngine._foreground_waiting_locked(
+                            self,
+                            exclude_entry=entry,
+                            include_admitting=not holding_nonpreemptable_slot,
+                        )
+                        if my_priority == PRIORITY_BACKGROUND and not has_preslot and on_fg_preempt is not None:
+                            if fg_wait_now or getattr(self, "_fg_admitting", 0) > 0:
+                                on_fg_preempt()
+                        bg_only_others_now = (
+                            my_priority == PRIORITY_FOREGROUND
+                            and self.waiting > 1
+                            and len(self.wait_lens) >= self.waiting
+                            and not StrataEngine._foreground_waiting_locked(self, exclude_entry=entry, include_admitting=False)
+                            and any(e is not entry and StrataEngine._entry_priority(e) == PRIORITY_BACKGROUND for e in self.wait_lens)
+                        )
+                        eligible = (
+                            after_epoch is None
+                            or self.ctl_epoch > after_epoch
+                            or self.waiting <= 1
+                            or bg_only_others_now
+                        )
                         co_yield, co_mine, co_wait_rem = StrataEngine._co_ok_state_locked(self, cancel)
                         if co_yield:
+                            eligible = False
+                        elif my_priority == PRIORITY_BACKGROUND and fg_wait_now and not has_preslot:
                             eligible = False
                         elif eligible and new and ADMIT_SHORT_FIRST > 0 and not co_mine:
                             eligible = self._admit_next() is entry
@@ -5286,7 +5775,10 @@ class StrataEngine:
                     rel = getattr(self, "_release_preslot_locked", None)
                     if rel is not None:
                         rel(cancel)
+                    StrataEngine._clear_warm_hash_cache(cancel)
                 if ((previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0)
+                        or my_priority == PRIORITY_FOREGROUND
+                        or self.waiting > 0
                         or StrataEngine._coalesce_wave_size_for(self) >= 2):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
@@ -5408,8 +5900,19 @@ class StrataEngine:
                 st[3] = None
             self.slot_cv.notify_all()
 
+    @staticmethod
+    def _clear_warm_hash_cache(cancel) -> None:
+        """Drop cached compact warm-unread buffers from `cancel` so large token arrays cannot linger."""
+        if cancel is None or not hasattr(cancel, "_strata_warm_hash_cache"):
+            return
+        try:
+            cancel._strata_warm_hash_cache = None
+        except AttributeError:
+            pass
+
     def _release_preslot_locked(self, cancel):
         """STRATA_COALESCE_PREFILL: release a pre-assigned slot (caller holds slot_cv)."""
+        StrataEngine._clear_warm_hash_cache(cancel)
         slot = getattr(cancel, "_strata_preslot", None)
         if slot is None:
             return
@@ -5417,10 +5920,26 @@ class StrataEngine:
         cancel._strata_preslot = None
         cancel._strata_preslot_gen = None
         cancel._strata_co = False
+        cancel._strata_warm_unread_est = None
+        cancel._strata_warm_linear_est = None
+        cancel._strata_warm_unread_epoch = None
+        try:
+            cancel._strata_has_hold = False
+        except AttributeError:
+            pass
         if preslot_gen is not None and preslot_gen != self.gen:
             return
         if 0 <= slot < len(self.slot_busy):
             self.slot_busy[slot] = False
+        slot_prio = self.__dict__.get("slot_priority")
+        if slot_prio is not None and 0 <= slot < len(slot_prio):
+            slot_prio[slot] = None
+        slot_pre = self.__dict__.get("slot_preemptable")
+        if slot_pre is not None and 0 <= slot < len(slot_pre):
+            slot_pre[slot] = False
+        preempt_slots = self.__dict__.get("_fg_preempt_slots")
+        if preempt_slots is not None:
+            preempt_slots.discard(slot)
         slot_live = getattr(self, "slot_live", None)
         if slot_live is not None and 0 <= slot < len(slot_live):
             slot_live[slot] = None
@@ -5444,21 +5963,11 @@ class StrataEngine:
 
     def _release_preslot(self, cancel):
         """STRATA_COALESCE_PREFILL: the request that was given a slot ahead of its turn left before using it."""
+        StrataEngine._clear_warm_hash_cache(cancel)
         if getattr(cancel, "_strata_preslot", None) is None:
             return
         with self.slot_cv:
             self._release_preslot_locked(cancel)
-
-    @staticmethod
-    def _lcp_len(a, b) -> int:
-        """Longest common prefix length of two token id lists (256-token slice steps for <0.05 ms at 32K)."""
-        lim = min(len(a), len(b))
-        i = 0
-        while i + 256 <= lim and a[i:i + 256] == b[i:i + 256]:
-            i += 256
-        while i < lim and a[i] == b[i]:
-            i += 1
-        return i
 
     def _coalesce_shared_prefix_enabled(self) -> bool:
         """Opt-in STRATA_COALESCE_SHARED_PREFIX toggle (default off; 1/true/on/yes enables when
@@ -5473,6 +5982,485 @@ class StrataEngine:
             return False
         return int(info.get("shared_prefix_mib") or 0) > 0 or info.get("radix_prefix") == 1
 
+    def _bco_multi_wave_auto_enabled(self) -> bool:
+        """True when the engine advertises bco_multi_wave_auto=1 with multi-slot co_read=1."""
+        info = self.info or {}
+        return (
+            self.batch > 1
+            and info.get("co_read") == 1
+            and info.get("bco_multi_wave_auto") in (1, "1", True)
+        )
+
+    def _coalesce_tokens_limit(self) -> int:
+        """Effective coalescing token cap: explicit STRATA_COALESCE_TOKENS > engine bco_max_rows (when auto) > COALESCE_TOKENS."""
+        raw = os.environ.get("STRATA_COALESCE_TOKENS")
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(256, int(raw.strip()))
+            except ValueError:
+                return COALESCE_TOKENS
+        if self._bco_multi_wave_auto_enabled():
+            try:
+                bco_max_rows = int((self.info or {}).get("bco_max_rows") or 0)
+            except (ValueError, TypeError):
+                bco_max_rows = 0
+            return max(COALESCE_TOKENS, bco_max_rows)
+        return COALESCE_TOKENS
+
+    def _coalesce_min_reqs(self) -> int:
+        """Effective coalescing minimum burst size: explicit STRATA_COALESCE_MIN_REQS > 2 (when auto) > COALESCE_MIN_REQS."""
+        raw = os.environ.get("STRATA_COALESCE_MIN_REQS")
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(2, int(raw.strip()))
+            except ValueError:
+                return COALESCE_MIN_REQS
+        if self._bco_multi_wave_auto_enabled():
+            return 2
+        return COALESCE_MIN_REQS
+
+    def _coalesce_wait_ms(self) -> int:
+        """Effective coalescing wait window (ms): explicit STRATA_COALESCE_WAIT_MS > 50 (when auto) > COALESCE_WAIT_MS."""
+        raw = os.environ.get("STRATA_COALESCE_WAIT_MS")
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(0, int(raw.strip()))
+            except ValueError:
+                return COALESCE_WAIT_MS
+        if self._bco_multi_wave_auto_enabled():
+            return 50
+        return COALESCE_WAIT_MS
+
+    def _coalesce_solo_wait_enabled(self) -> bool:
+        """STRATA_COALESCE_SOLO_WAIT toggle (default off unless the engine advertises
+        bco_multi_wave_auto=1 with batch>1 and co_read=1; explicit 1/true/on/yes enables and
+        0/false/off/no disables solo-wait before solo GEN and in-flight tokenization coalescing)."""
+        if self.batch <= 1 or self._co_n() <= 1:
+            return False
+        raw = os.environ.get("STRATA_COALESCE_SOLO_WAIT")
+        if raw is None or raw.strip() == "":
+            return self._bco_multi_wave_auto_enabled()
+        return raw.strip().lower() in ("1", "true", "on", "yes")
+
+    def _coalesce_warm_unread_enabled(self) -> bool:
+        """STRATA_COALESCE_WARM_UNREAD toggle (default off unless the engine advertises
+        coalesce_warm_unread_auto=1; explicit 1/true/on/yes enables and 0/false/off/no disables
+        when batch>1 and co_read=1)."""
+        info = self.info or {}
+        if self.batch <= 1 or info.get("co_read") != 1:
+            return False
+        raw = os.environ.get("STRATA_COALESCE_WARM_UNREAD")
+        if raw is None or raw.strip() == "":
+            return info.get("coalesce_warm_unread_auto") in (1, "1", True)
+        return raw.strip().lower() in ("1", "true", "on", "yes")
+
+    def _valid_slot_held_locked(self, slot: int):
+        """Return `self.slot_held[slot]` iff non-empty and its epoch matches `_slot_hint_epoch` (caller holds slot_cv)."""
+        slot_held = self.__dict__.get("slot_held")
+        if not slot_held or slot < 0 or slot >= len(slot_held) or not slot_held[slot]:
+            return ()
+        cur_epoch = self.__dict__.get("_slot_hint_epoch", 0)
+        held_ep = self.__dict__.get("_slot_held_epoch")
+        ep = held_ep[slot] if (held_ep is not None and slot < len(held_ep)) else None
+        if ep is not None:
+            if ep != cur_epoch:
+                return ()
+        elif cur_epoch != 0:
+            return ()
+        return slot_held[slot]
+
+    def _warm_unread_kind_from_lcp(
+        self,
+        plen: int,
+        lcp: int,
+        full_len: int,
+        *,
+        radix_prefix: bool,
+    ) -> tuple[int | None, bool]:
+        """Convert a verified `lcp` into `(warm_unread, is_linear)`, or `(None, False)` when not eligible.
+        Strict linear continuations (`lcp >= full_len - WAIT_EST_TAIL_MARGIN`) always qualify;
+        mid-sequence radix branches only qualify up to `COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD`."""
+        if lcp < self.WAIT_EST_MIN_LCP:
+            return None, False
+        unread = max(1, min(plen, plen - lcp))
+        if lcp >= full_len - self.WAIT_EST_TAIL_MARGIN:
+            return unread, True
+        if radix_prefix and unread <= self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD:
+            return unread, False
+        return None, False
+
+    def _warm_unread_from_lcp(
+        self,
+        plen: int,
+        lcp: int,
+        full_len: int,
+        *,
+        radix_prefix: bool,
+    ) -> int | None:
+        """Convert a verified `lcp` into a warm-unread estimate, or `None` when not eligible.
+        Strict linear continuations (`lcp >= full_len - WAIT_EST_TAIL_MARGIN`) always qualify;
+        mid-sequence radix branches only qualify up to `COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD`."""
+        est, _ = self._warm_unread_kind_from_lcp(plen, lcp, full_len, radix_prefix=radix_prefix)
+        return est
+
+    def _estimate_held_slot_unread_pair_locked(
+        self, prompt, held, *, radix_prefix: bool
+    ) -> tuple[int, int]:
+        """Strict BCO unread-token estimate for `prompt` reusing `held` (caller holds slot_cv),
+        returning `(est, linear_est)`. Discounts `lcp` on a true linear continuation
+        (`lcp >= len(held) - WAIT_EST_TAIL_MARGIN`), or on short mid-sequence radix branches
+        (`unread <= COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD`); longer branches conservatively
+        budget full `len(prompt)`."""
+        if not prompt:
+            return 0, 0
+        plen = len(prompt)
+        if not held or plen < self.WAIT_EST_MIN_LCP or len(held) < self.WAIT_EST_MIN_LCP or held[0] != prompt[0]:
+            return plen, plen
+        lcp = self._lcp_len_seq(held, prompt, min(len(held), plen))
+        est, is_linear = self._warm_unread_kind_from_lcp(plen, lcp, len(held), radix_prefix=radix_prefix)
+        if est is None:
+            return plen, plen
+        return est, (est if is_linear else plen)
+
+    def _estimate_held_slot_unread_locked(self, prompt, held, *, radix_prefix: bool) -> int:
+        """Strict BCO unread-token estimate for `prompt` reusing `held` (caller holds slot_cv)."""
+        est, _ = self._estimate_held_slot_unread_pair_locked(prompt, held, radix_prefix=radix_prefix)
+        return est
+
+    def _has_warm_prefix_hint_locked(self, prompt, *, cvec: int | None = None) -> bool:
+        """Fast O(slots + recent) check under `slot_cv` whether `prompt` matches any valid
+        `slot_held` or `_recent_seqs` prefix of at least `WAIT_EST_MIN_LCP` tokens (zero hashing)."""
+        min_lcp = self.WAIT_EST_MIN_LCP
+        if not prompt or len(prompt) < min_lcp:
+            return False
+        if cvec is not None:
+            prev_cvec = self.__dict__.get("_last_cvec")
+            if prev_cvec is not None and prev_cvec != (0 if cvec == 0 else 1):
+                return False
+        p0 = prompt[0]
+        slot_held = self.__dict__.get("slot_held")
+        if slot_held:
+            for b in range(len(slot_held)):
+                held = self._valid_slot_held_locked(b)
+                if held and len(held) >= min_lcp and held[0] == p0:
+                    if self._lcp_len_seq(held, prompt, min_lcp) >= min_lcp:
+                        return True
+        recent = self.__dict__.get("_recent_seqs")
+        if recent:
+            for item in recent:
+                if isinstance(item, _RecentSeqEntry):
+                    if item.seq_len >= min_lcp and item.first_tok == p0 and len(item.head_block0) >= min_lcp:
+                        if self._lcp_len_seq(item.head_block0, prompt, min_lcp) >= min_lcp:
+                            return True
+                elif isinstance(item, tuple) and len(item) == 2:
+                    seq = item[0]
+                    if seq and len(seq) >= min_lcp and seq[0] == p0:
+                        if self._lcp_len_seq(seq, prompt, min_lcp) >= min_lcp:
+                            return True
+        return False
+
+    def _lookup_warm_hash_cache(
+        self,
+        cache_obj,
+        prompt,
+        want: int,
+        need_blks: int,
+    ) -> tuple[memoryview, memoryview] | None:
+        """Atomically read and validate the single immutable `_strata_warm_hash_cache` tuple."""
+        if cache_obj is None:
+            return None
+        entry = getattr(cache_obj, "_strata_warm_hash_cache", None)
+        if entry is None:
+            return None
+        c_prompt, c_plen, c_blk, c_want, c_nblks, c_pmv, c_hashes = entry
+        if (
+            c_prompt is prompt
+            and c_plen == len(prompt)
+            and c_blk == self.LONG_RECENT_SEQ_BLOCK
+            and c_want >= want
+            and c_nblks >= need_blks
+        ):
+            return c_pmv[:want], memoryview(c_hashes)[:need_blks]
+        return None
+
+    def _warm_hash_cache_covers(self, cache_obj, prompt, want: int, need_blks: int) -> bool:
+        return self._lookup_warm_hash_cache(cache_obj, prompt, want, need_blks) is not None
+
+    def _compact_recent_bounds_locked(self) -> dict[int, tuple[int, int]]:
+        """Map `first_tok -> (max_seq_len, max_block_hashes)` across compact `_RecentSeqEntry` items (caller holds slot_cv)."""
+        recent = self.__dict__.get("_recent_seqs")
+        if not recent:
+            return {}
+        bounds: dict[int, tuple[int, int]] = {}
+        for item in recent:
+            if not isinstance(item, _RecentSeqEntry):
+                continue
+            if item.seq_len < self.WAIT_EST_MIN_LCP:
+                continue
+            ft = item.first_tok
+            nb = len(item.block_hashes)
+            prev = bounds.get(ft)
+            if prev is None:
+                bounds[ft] = (item.seq_len, nb)
+            else:
+                bounds[ft] = (
+                    item.seq_len if item.seq_len > prev[0] else prev[0],
+                    nb if nb > prev[1] else prev[1],
+                )
+        return bounds
+
+    def _get_prompt_compact_hashes(
+        self,
+        prompt,
+        max_tokens: int,
+        max_blocks: int,
+        cache_obj=None,
+    ) -> tuple[memoryview, memoryview] | None:
+        """Return `(pmv, prompt_hashes_mv)` for compact `_RecentSeqEntry` matching,
+        reusing or populating the cached buffers on `cache_obj` when provided."""
+        plen = len(prompt)
+        blk = self.LONG_RECENT_SEQ_BLOCK
+        want = min(plen, self.LONG_RECENT_SEQ_MAX_TOKENS, max_tokens)
+        if want <= 0:
+            return None
+        need_blks = min(want // blk, max(0, int(max_blocks)))
+        cached = self._lookup_warm_hash_cache(cache_obj, prompt, want, need_blks)
+        if cached is not None:
+            return cached
+        try:
+            if isinstance(prompt, array.array) and prompt.typecode == "i":
+                pmv = memoryview(prompt)[:want]
+            else:
+                pmv = memoryview(array.array("i", prompt[:want]))
+        except (OverflowError, TypeError):
+            return None
+        hashes = self._hash_token_blocks(pmv, blk, max_blocks=need_blks)
+        if cache_obj is not None:
+            try:
+                cache_obj._strata_warm_hash_cache = (prompt, plen, blk, want, len(hashes), pmv, hashes)
+            except AttributeError:
+                pass
+        return pmv, memoryview(hashes)
+
+    def _precompute_warm_unread_hashes(
+        self,
+        items,
+        *,
+        cvec: int | None = None,
+        skip_co_ok_slot: int | None = None,
+    ) -> None:
+        """Snapshot compact `_recent_seqs` bounds under `slot_cv`, then compute int32 arrays and
+        blake2b block hashes outside the lock and cache them on each item's `cache_obj`."""
+        todo: list[tuple[object, object, int, int]] = []
+        with self.slot_cv:
+            if skip_co_ok_slot is not None and skip_co_ok_slot in (self.__dict__.get("slot_co_ok") or ()):
+                return
+            if cvec is not None:
+                prev_cvec = self.__dict__.get("_last_cvec")
+                if prev_cvec is not None and prev_cvec != (0 if cvec == 0 else 1):
+                    return
+            bounds = self._compact_recent_bounds_locked()
+            if not bounds:
+                return
+            blk = self.LONG_RECENT_SEQ_BLOCK
+            for prompt, cache_obj in items:
+                if not prompt or cache_obj is None:
+                    continue
+                plen = len(prompt)
+                if plen < self.WAIT_EST_MIN_LCP or plen <= blk:
+                    continue
+                b = bounds.get(prompt[0])
+                if b is None:
+                    continue
+                max_seq, max_blks = b
+                want = min(plen, self.LONG_RECENT_SEQ_MAX_TOKENS, max_seq)
+                need_blks = min(want // blk, max_blks)
+                if not self._warm_hash_cache_covers(cache_obj, prompt, want, need_blks):
+                    todo.append((prompt, cache_obj, max_seq, max_blks))
+        for prompt, cache_obj, max_seq, max_blks in todo:
+            self._get_prompt_compact_hashes(prompt, max_seq, max_blks, cache_obj=cache_obj)
+
+    def _estimate_coalesce_warm_unread_pair_locked(
+        self,
+        prompt,
+        *,
+        cvec: int | None = None,
+        cand_slot: int | None = None,
+        radix_prefix: bool = False,
+        cache_obj=None,
+    ) -> tuple[int, int]:
+        """Single-pass strict BCO unread estimator under `slot_cv` returning `(best_unread, best_linear)`.
+        `best_linear` discounts only strict linear continuations (`lcp >= full_len - WAIT_EST_TAIL_MARGIN`);
+        `best_unread` also discounts short mid-sequence radix branches (`unread <= 512`) when `radix_prefix`."""
+        if not prompt:
+            return 0, 0
+        plen = len(prompt)
+        if plen < self.WAIT_EST_MIN_LCP:
+            return plen, plen
+        if cvec is not None:
+            prev_cvec = self.__dict__.get("_last_cvec")
+            if prev_cvec is not None and prev_cvec != (0 if cvec == 0 else 1):
+                return plen, plen
+        p0 = prompt[0]
+        best_unread = plen
+        best_linear = plen
+
+        def _done() -> bool:
+            return best_unread <= 1 and (not radix_prefix or best_linear <= 1)
+
+        def _should_prune(lim: int, full_len: int) -> bool:
+            min_u = max(1, plen - lim)
+            can_lin = lim >= full_len - self.WAIT_EST_TAIL_MARGIN
+            return min_u >= best_unread and (not can_lin or min_u >= best_linear)
+
+        def _record(est: int | None, is_linear: bool) -> bool:
+            nonlocal best_unread, best_linear
+            if est is None:
+                return False
+            if est < best_unread:
+                best_unread = est
+            if is_linear and est < best_linear:
+                best_linear = est
+            return _done()
+
+        if cand_slot is not None:
+            held = self._valid_slot_held_locked(cand_slot)
+            best_unread, best_linear = self._estimate_held_slot_unread_pair_locked(
+                prompt, held, radix_prefix=radix_prefix
+            )
+            if _done():
+                return best_unread, best_linear
+        else:
+            slot_held = self.__dict__.get("slot_held")
+            if slot_held:
+                for b in range(len(slot_held)):
+                    held = self._valid_slot_held_locked(b)
+                    if not held or len(held) < self.WAIT_EST_MIN_LCP or held[0] != p0:
+                        continue
+                    lim = min(plen, len(held))
+                    if lim < len(held) - self.WAIT_EST_TAIL_MARGIN and (
+                        not radix_prefix or plen - lim > self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD
+                    ):
+                        continue
+                    if _should_prune(lim, len(held)):
+                        continue
+                    est, held_lin = self._estimate_held_slot_unread_pair_locked(
+                        prompt, held, radix_prefix=radix_prefix
+                    )
+                    if est < best_unread:
+                        best_unread = est
+                    if held_lin < best_linear:
+                        best_linear = held_lin
+                    if _done():
+                        return best_unread, best_linear
+        recent = self.__dict__.get("_recent_seqs")
+        if not recent:
+            return best_unread, best_linear
+        compact_cands: list[_RecentSeqEntry] = []
+        for item in recent:
+            if isinstance(item, _RecentSeqEntry):
+                seq_len = item.seq_len
+                if seq_len < self.WAIT_EST_MIN_LCP or item.first_tok != p0:
+                    continue
+                full_len = max(seq_len, item.prompt_len)
+                lim = min(plen, seq_len)
+                if lim < full_len - self.WAIT_EST_TAIL_MARGIN and (
+                    not radix_prefix or plen - lim > self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD
+                ):
+                    continue
+                if _should_prune(lim, full_len):
+                    continue
+                hb = item.head_block0
+                hb_lim = min(len(hb), plen)
+                head_lcp = self._lcp_len_seq(hb, prompt, hb_lim)
+                if head_lcp < len(hb) or plen <= len(hb):
+                    est, is_lin = self._warm_unread_kind_from_lcp(plen, head_lcp, full_len, radix_prefix=radix_prefix)
+                    if _record(est, is_lin):
+                        return best_unread, best_linear
+                else:
+                    compact_cands.append(item)
+            elif isinstance(item, tuple) and len(item) == 2:
+                seq, seq_plen = item
+                if not seq or len(seq) < self.WAIT_EST_MIN_LCP or seq[0] != p0:
+                    continue
+                seq_len = len(seq)
+                full_len = max(
+                    seq_len,
+                    int(seq_plen) if isinstance(seq_plen, int) and not isinstance(seq_plen, bool) else 0,
+                )
+                lim = min(plen, seq_len)
+                if lim < full_len - self.WAIT_EST_TAIL_MARGIN and (
+                    not radix_prefix or plen - lim > self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD
+                ):
+                    continue
+                if _should_prune(lim, full_len):
+                    continue
+                lcp = self._lcp_len_seq(seq, prompt, lim)
+                est, is_lin = self._warm_unread_kind_from_lcp(plen, lcp, full_len, radix_prefix=radix_prefix)
+                if _record(est, is_lin):
+                    return best_unread, best_linear
+        if compact_cands:
+            blk = self.LONG_RECENT_SEQ_BLOCK
+            max_seq = max(c.seq_len for c in compact_cands)
+            max_blks = max(len(c.block_hashes) for c in compact_cands)
+            got = self._get_prompt_compact_hashes(prompt, max_seq, max_blks, cache_obj=cache_obj)
+            if got is None:
+                return best_unread, best_linear
+            pmv, prompt_hashes_mv = got
+            for cand in compact_cands:
+                full_len = max(cand.seq_len, cand.prompt_len)
+                lim = min(len(pmv), cand.seq_len)
+                if lim < full_len - self.WAIT_EST_TAIL_MARGIN and (
+                    not radix_prefix or plen - lim > self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD
+                ):
+                    continue
+                if _should_prune(lim, full_len):
+                    continue
+                matched_blocks = self._lcp_len(prompt_hashes_mv, memoryview(cand.block_hashes))
+                blk_lcp = matched_blocks * blk
+                lcp = min(blk_lcp, lim)
+                if lcp < lim:
+                    tails = (
+                        ((cand.end_tail_off, cand.end_tail), (cand.prompt_tail_off, cand.prompt_tail))
+                        if radix_prefix
+                        else ((cand.end_tail_off, cand.end_tail),)
+                    )
+                    for win_off, win_arr in tails:
+                        win_end = win_off + len(win_arr)
+                        if win_off <= blk_lcp < win_end:
+                            rel = blk_lcp - win_off
+                            avail = min(lim - blk_lcp, win_end - blk_lcp)
+                            if avail > 0:
+                                extra = self._lcp_len(
+                                    pmv[blk_lcp:blk_lcp + avail],
+                                    memoryview(win_arr)[rel:rel + avail],
+                                )
+                                if blk_lcp + extra > lcp:
+                                    lcp = blk_lcp + extra
+                est, is_lin = self._warm_unread_kind_from_lcp(plen, lcp, full_len, radix_prefix=radix_prefix)
+                if _record(est, is_lin):
+                    return best_unread, best_linear
+        return best_unread, best_linear
+
+    def _estimate_coalesce_warm_unread_locked(
+        self,
+        prompt,
+        *,
+        cvec: int | None = None,
+        cand_slot: int | None = None,
+        radix_prefix: bool = False,
+        cache_obj=None,
+    ) -> int:
+        """Strict BCO unread-token estimate under `slot_cv` using only verified linear continuations
+        (`lcp >= full_len - WAIT_EST_TAIL_MARGIN`), or short mid-sequence radix branches
+        (`unread <= COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD` when `radix_prefix`).
+        Never applies `WAIT_EST_CHECKPOINT_STEP` rounding so longer mid-sequence branches budget full `len(prompt)`."""
+        best_unread, best_linear = self._estimate_coalesce_warm_unread_pair_locked(
+            prompt, cvec=cvec, cand_slot=cand_slot, radix_prefix=radix_prefix, cache_obj=cache_obj,
+        )
+        self._last_warm_linear_unread = best_linear
+        return best_unread
+
     def _co_n(self) -> int:
         """The prompts one read takes together (STRATA_COALESCE_PREFILL).  Unset: an engine that says co_read=1
         (strata-poly) takes as many as it has batch slots: 16 chat requests of Qwen3.6 at 12 GB, each prompt read on
@@ -5482,50 +6470,91 @@ class StrataEngine:
         info = self.info or {}
         return int(info.get("batch_slots") or 0) if info.get("co_read") == 1 else 0
 
-    def _coalesce(self, cancel, lead_prompt, skip_wait: bool = False):
+    def _coalesce(self, cancel, lead_prompt, skip_wait: bool = False, lead_unread: int | None = None):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot.
         When STRATA_COALESCE_SHARED_PREFIX is active, followers sharing >= 1024 prefix tokens with `lead_prompt` are
-        budgeted against COALESCE_TOKENS by uncached suffix length instead of full prompt length."""
+        budgeted against COALESCE_TOKENS by uncached suffix length instead of full prompt length.
+        When STRATA_COALESCE_WARM_UNREAD is active, warm-resident requests are budgeted by estimated unread tokens."""
         co_n = self._co_n()
-        if co_n <= 1:
+        # Stable prefill must split at its own boundary, independent of other requests.
+        if co_n <= 1 or getattr(getattr(cancel, "_strata_decision", None), "field", None) is not None:
             return 0
-        co_tok_lim = COALESCE_TOKENS
+        lead_priority = self._request_priority(cancel)
+        if lead_priority == PRIORITY_BACKGROUND and self._foreground_waiting():
+            return 0
+        warm_unread = self._coalesce_warm_unread_enabled()
+        radix_prefix = bool((self.info or {}).get("radix_prefix")) if warm_unread else False
+        lead_radix = radix_prefix and not bool(getattr(cancel, "_strata_has_hold", False))
+        lead_cvec = getattr(cancel, "_strata_cvec", None)
+        lead_eff = len(lead_prompt)
+        lead_linear_eff = len(lead_prompt)
+        if warm_unread and lead_eff > 0:
+            if isinstance(lead_unread, int) and not isinstance(lead_unread, bool) and 0 < lead_unread <= lead_eff:
+                lead_eff = lead_unread
+                raw_lead_lin = getattr(cancel, "_strata_lead_linear_unread", None)
+                if (
+                    isinstance(raw_lead_lin, int) and not isinstance(raw_lead_lin, bool)
+                    and lead_eff <= raw_lead_lin <= len(lead_prompt)
+                ):
+                    lead_linear_eff = raw_lead_lin
+                elif (
+                    lead_radix
+                    and lead_eff < len(lead_prompt)
+                    and len(lead_prompt) > self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH
+                ):
+                    try:
+                        self._precompute_warm_unread_hashes([(lead_prompt, cancel)], cvec=lead_cvec)
+                        with self.slot_cv:
+                            est_any, est_lin = self._estimate_coalesce_warm_unread_pair_locked(
+                                lead_prompt, cvec=lead_cvec, cand_slot=None, radix_prefix=True,
+                                cache_obj=cancel,
+                            )
+                            lead_linear_eff = (
+                                max(lead_eff, min(len(lead_prompt), est_lin))
+                                if est_any < est_lin
+                                else lead_eff
+                            )
+                    finally:
+                        StrataEngine._clear_warm_hash_cache(cancel)
+                else:
+                    lead_linear_eff = lead_eff
+            else:
+                try:
+                    self._precompute_warm_unread_hashes([(lead_prompt, cancel)], cvec=lead_cvec)
+                    with self.slot_cv:
+                        self._last_warm_linear_unread = None
+                        lead_eff = self._estimate_coalesce_warm_unread_locked(
+                            lead_prompt, cvec=lead_cvec, cand_slot=None, radix_prefix=lead_radix,
+                            cache_obj=cancel,
+                        )
+                        raw_lin = self.__dict__.get("_last_warm_linear_unread")
+                        lead_linear_eff = (
+                            max(lead_eff, min(len(lead_prompt), raw_lin))
+                            if isinstance(raw_lin, int) and not isinstance(raw_lin, bool)
+                            else lead_eff
+                        )
+                finally:
+                    StrataEngine._clear_warm_hash_cache(cancel)
+        co_tok_lim = self._coalesce_tokens_limit()
+        co_wait_ms = self._coalesce_wait_ms()
+        co_min_reqs = self._coalesce_min_reqs()
         if COALESCE_DECODE_CAP > 0:
             with self.slot_cv:
                 has_active_decode = any(self.slot_busy)
             if has_active_decode:
-                co_tok_lim = min(COALESCE_TOKENS, COALESCE_DECODE_CAP)
-                if len(lead_prompt) >= COALESCE_DECODE_CAP // 2:
+                co_tok_lim = min(co_tok_lim, COALESCE_DECODE_CAP)
+                if (lead_eff if warm_unread else len(lead_prompt)) >= COALESCE_DECODE_CAP // 2:
                     return 0
         shared_sp = self._coalesce_shared_prefix_enabled()
+        solo_wait = self._coalesce_solo_wait_enabled()
         wave_n = StrataEngine._coalesce_wave_size_for(self) if shared_sp else 0
         want_followers = min(co_n - 1, wave_n - 1) if wave_n >= 2 else (co_n - 1)
         lead_prefix_sig = getattr(cancel, "_strata_prefix_sig", None)
-        lead_cvec = getattr(cancel, "_strata_cvec", None)
-        if shared_sp:
-            tok_until = time.monotonic() + 0.150
-            with self.slot_cv:
-                while (self._tokenizing_should_wait_locked(cancel, lead_prefix_sig)
-                       and len(self.wait_lens) < want_followers
-                       and not cancel.is_set()):
-                    rem_tok = tok_until - time.monotonic()
-                    if rem_tok <= 0:
-                        break
-                    self.slot_cv.wait(timeout=rem_tok)
-            if cancel.is_set():
-                return 0
-        picked = []
-        total = len(lead_prompt)
-
-        def seen() -> int:
-            now = time.monotonic()
-            with self.slot_cv:
-                return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
 
         def can_retry_preslot(rq, co_ok_slots) -> int | None:
-            if not shared_sp:
+            if not (shared_sp or warm_unread):
                 return None
             prev = getattr(rq, "_strata_preslot", None)
             if prev is None:
@@ -5537,6 +6566,239 @@ class StrataEngine:
                     and prev in self.slot_claims and prev not in co_ok_slots):
                 return prev
             return None
+
+        def avail_room_locked() -> int:
+            free_slots = sum(1 for b in self.slot_busy if not b)
+            if free_slots <= 0:
+                return 0
+            cap = self._effective_max_active_decode()
+            active_decode = self.__dict__.setdefault("active_decode_slots", set())
+            return min(free_slots, max(0, cap - len(active_decode)))
+
+        def has_non_shared_room_locked() -> bool:
+            return avail_room_locked() > 0
+
+        def _prio_compat(rq) -> bool:
+            rp = self._request_priority(rq)
+            if lead_priority == PRIORITY_BACKGROUND and rp == PRIORITY_FOREGROUND:
+                return False
+            if lead_priority == PRIORITY_FOREGROUND and rp == PRIORITY_BACKGROUND:
+                return False
+            return True
+
+        def eligible_waiters_locked() -> tuple[int, int]:
+            """Return `(new_eligible, retry_eligible)` waiters in `self.wait_lens` (caller holds slot_cv)."""
+            co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
+            new_elig = 0
+            retry_elig = 0
+            for e in self.wait_lens:
+                if len(e) <= 4:
+                    continue
+                prompt, rq = e[3], e[4]
+                if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
+                    continue
+                if not _prio_compat(rq):
+                    continue
+                if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
+                    continue
+                rq_cvec = getattr(rq, "_strata_cvec", None)
+                if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
+                    continue
+                if getattr(rq, "_strata_preslot", None) is not None:
+                    if can_retry_preslot(rq, co_ok_slots) is None:
+                        continue
+                    retry_elig += 1
+                elif getattr(rq, "_strata_co", False):
+                    continue
+                else:
+                    new_elig += 1
+            return new_elig, retry_elig
+
+        def _compat_waiter_count_locked() -> int:
+            n = 0
+            for e in self.wait_lens:
+                if len(e) <= 4:
+                    n += 1
+                    continue
+                rq = e[4]
+                if rq is None or rq is cancel or rq.is_set():
+                    continue
+                if _prio_compat(rq):
+                    n += 1
+            return n
+
+        def has_retry_preslot_locked() -> bool:
+            if not (shared_sp or warm_unread):
+                return False
+            co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
+            for e in self.wait_lens:
+                if len(e) <= 4:
+                    continue
+                prompt, rq = e[3], e[4]
+                if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
+                    continue
+                if not _prio_compat(rq):
+                    continue
+                if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
+                    continue
+                rq_cvec = getattr(rq, "_strata_cvec", None)
+                if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
+                    continue
+                if can_retry_preslot(rq, co_ok_slots) is not None:
+                    return True
+            return False
+
+        if not shared_sp:
+            with self.slot_cv:
+                if not has_non_shared_room_locked() and not has_retry_preslot_locked():
+                    return 0
+        lead_warm_prefix = max(0, len(lead_prompt) - lead_eff)
+        lead_nonshared_radix_branch = (
+            warm_unread
+            and lead_eff < lead_linear_eff
+            and len(lead_prompt) > self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH
+        )
+        # Only activate warm_tok_wait when the leader itself has a warm prefix (`lead_warm_prefix > 0`):
+        # a completely cold leader (e.g. cold 4x8K unshared) must not stall waiting on unrelated peers.
+        warm_tok_wait = warm_unread and lead_warm_prefix > 0 and (lead_eff + 32 <= co_tok_lim)
+        if shared_sp or solo_wait or warm_tok_wait:
+            tok_wait_s = (
+                StrataEngine.COALESCE_TOK_WAIT_STABILIZE_S
+                if StrataEngine._coalesce_wave_stabilize_enabled()
+                else StrataEngine.COALESCE_TOK_WAIT_S
+            )
+            tok_until = time.monotonic() + tok_wait_s
+            allow_sp_tok = shared_sp or (warm_tok_wait and lead_warm_prefix >= COALESCE_SHARED_PREFIX_MIN_LCP)
+            if solo_wait:
+                non_shared_budget = max(0, co_tok_lim - (lead_eff if warm_unread else len(lead_prompt)))
+            elif warm_tok_wait:
+                non_shared_budget = (
+                    0
+                    if lead_nonshared_radix_branch
+                    else min(max(0, co_tok_lim - lead_eff), self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH)
+                )
+            else:
+                non_shared_budget = None
+            strict_tok_budget = warm_tok_wait and not solo_wait
+            settle_idle_s = float(getattr(self, "COALESCE_WARM_SETTLE_IDLE_S", StrataEngine.COALESCE_WARM_SETTLE_IDLE_S))
+            settle_budget_left = float(getattr(self, "COALESCE_WARM_SETTLE_MAX_S", StrataEngine.COALESCE_WARM_SETTLE_MAX_S))
+            can_warm_settle = (
+                warm_tok_wait and not skip_wait and co_wait_ms == 0
+                and settle_idle_s > 0.0 and settle_budget_left > 0.0
+            )
+            settle_seen = -1
+            settle_idle_until = 0.0
+
+            def has_shared_prefix_waiter_locked() -> bool:
+                if len(lead_prompt) < COALESCE_SHARED_PREFIX_MIN_LCP:
+                    return False
+                co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
+                lp0 = lead_prompt[0]
+                for e in self.wait_lens:
+                    if len(e) <= 4:
+                        continue
+                    prompt, rq = e[3], e[4]
+                    if (
+                        prompt is None or rq is None or rq is cancel or rq.is_set()
+                        or len(prompt) < COALESCE_SHARED_PREFIX_MIN_LCP or prompt[0] != lp0
+                    ):
+                        continue
+                    if not _prio_compat(rq):
+                        continue
+                    if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
+                        continue
+                    rq_cvec = getattr(rq, "_strata_cvec", None)
+                    if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
+                        continue
+                    if getattr(rq, "_strata_preslot", None) is not None:
+                        if can_retry_preslot(rq, co_ok_slots) is None:
+                            continue
+                    elif getattr(rq, "_strata_co", False):
+                        continue
+                    if self._lcp_len_seq(lead_prompt, prompt, COALESCE_SHARED_PREFIX_MIN_LCP) >= COALESCE_SHARED_PREFIX_MIN_LCP:
+                        return True
+                return False
+
+            with self.slot_cv:
+                while not cancel.is_set():
+                    if lead_priority == PRIORITY_BACKGROUND and self._foreground_waiting_locked():
+                        return 0
+                    avail_room = avail_room_locked()
+                    if not shared_sp and avail_room <= 0:
+                        break
+                    new_elig, retry_elig = eligible_waiters_locked()
+                    cur_waiters = new_elig + retry_elig
+                    eff_want = want_followers if shared_sp else min(want_followers, avail_room + retry_elig)
+                    if cur_waiters >= eff_want:
+                        break
+                    now_t = time.monotonic()
+                    rem_tok = tok_until - now_t
+                    if rem_tok <= 0:
+                        break
+                    if self._tokenizing_should_wait_locked(
+                        cancel, lead_prefix_sig,
+                        allow_shared_prefix=allow_sp_tok,
+                        non_shared_budget=non_shared_budget,
+                        strict_budget=strict_tok_budget,
+                        lead_priority=lead_priority,
+                    ):
+                        settle_seen = -1
+                        self.slot_cv.wait(timeout=rem_tok)
+                        continue
+                    if not (
+                        can_warm_settle and avail_room > 0
+                        and cur_waiters >= 2 and settle_budget_left > 0.0
+                        and (not lead_nonshared_radix_branch or has_shared_prefix_waiter_locked())
+                    ):
+                        break
+                    if settle_seen < 0 or cur_waiters > settle_seen:
+                        settle_seen = cur_waiters
+                        settle_idle_until = now_t + settle_idle_s
+                    elif cur_waiters < settle_seen:
+                        settle_seen = cur_waiters
+                    rem_settle = min(settle_idle_until - now_t, settle_budget_left, rem_tok)
+                    if rem_settle <= 0.0:
+                        break
+                    self.slot_cv.wait(timeout=rem_settle)
+                    settle_budget_left -= max(0.0, time.monotonic() - now_t)
+                if lead_priority == PRIORITY_BACKGROUND and self._foreground_waiting_locked():
+                    return 0
+                if not shared_sp and not has_non_shared_room_locked() and not has_retry_preslot_locked():
+                    return 0
+            if cancel.is_set():
+                return 0
+        picked = []
+        total = len(lead_prompt)
+        lead_lcp_cache: dict[int, tuple[object, int]] = {}
+
+        def _lead_lcp(prompt) -> int:
+            key = id(prompt)
+            cached = lead_lcp_cache.get(key)
+            if cached is not None and cached[0] is prompt:
+                return cached[1]
+            val = self._lcp_len(lead_prompt, prompt)
+            lead_lcp_cache[key] = (prompt, val)
+            return val
+
+        def _has_incompat_waiter_locked() -> bool:
+            return any(
+                len(e) > 4 and e[4] is not None and not e[4].is_set() and not _prio_compat(e[4])
+                for e in self.wait_lens
+            )
+
+        def _prio_arrivals_locked():
+            if lead_priority == PRIORITY_BACKGROUND:
+                return self.__dict__.get("_bg_arrivals") or ()
+            return self.arrivals
+
+        def seen() -> int:
+            now = time.monotonic()
+            with self.slot_cv:
+                compat = _compat_waiter_count_locked()
+                if compat == 0 and _has_incompat_waiter_locked():
+                    return 1
+                arr = _prio_arrivals_locked()
+                return max(sum(1 for t in arr if now - t <= COALESCE_BURST_MS / 1000.0), 1 + compat)
 
         def has_shared_waiter() -> bool:
             if not shared_sp or len(lead_prompt) < COALESCE_SHARED_PREFIX_MIN_LCP:
@@ -5550,6 +6812,10 @@ class StrataEngine:
                     prompt, rq = e[3], e[4]
                     if prompt is None or rq is None or rq is cancel or rq.is_set():
                         continue
+                    if not _prio_compat(rq):
+                        continue
+                    if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
+                        continue
                     rq_cvec = getattr(rq, "_strata_cvec", None)
                     if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
                         continue
@@ -5562,25 +6828,112 @@ class StrataEngine:
                         continue
                     snap.append(prompt)
             for prompt in snap:
-                if self._lcp_len(lead_prompt, prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
+                if _lead_lcp(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
                     return True
             return False
 
         recent = seen()
-        if not skip_wait and recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+        with self.slot_cv:
+            now_probe = time.monotonic()
+            compat_now = _compat_waiter_count_locked()
+            fg_recent = sum(1 for t in _prio_arrivals_locked() if now_probe - t <= COALESCE_BURST_MS / 1000.0)
+            incompat_bg_recent = (
+                lead_priority == PRIORITY_FOREGROUND
+                and any(now_probe - t <= COALESCE_BURST_MS / 1000.0 for t in (self.__dict__.get("_bg_arrivals") or ()))
+            )
+            skip_incompat_probe = (compat_now == 0) and (
+                _has_incompat_waiter_locked() or (incompat_bg_recent and fg_recent <= 1)
+            )
+        if not skip_wait and recent < co_min_reqs and co_wait_ms > 0 and not skip_incompat_probe:
             time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
         shared_only = False
-        if recent < COALESCE_MIN_REQS:
+        if recent < co_min_reqs:
             if not has_shared_waiter():
                 return 0                             # one or two requests on this engine: a plain read, at most 10 ms lost
             shared_only = True
-        elif not skip_wait and COALESCE_WAIT_MS > 0 and len(self.wait_lens) < want_followers:
-            time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
+        elif not skip_wait and co_wait_ms > 0:
+            with self.slot_cv:
+                need_wait = _compat_waiter_count_locked() < want_followers
+            if need_wait:
+                time.sleep(co_wait_ms / 1000.0)          # the requests of a burst reach the server a few ms apart
         shared_min_lcp: int | None = None
         shared_followers_suffix = 0
         non_shared_followers = 0
+        any_non_fork_picked = False
+
+        def _check_leader_fork_safe(prompt, *, rq_has_hold: bool, lcp_val: int) -> tuple[bool, int]:
+            """Verify C++ `can_fork` / exact-duplicate eligibility against `lead_prompt`."""
+            if rq_has_hold or len(lead_prompt) < COALESCE_SHARED_PREFIX_MIN_LCP:
+                return False, 0
+            lead_lcp_f = lcp_val if shared_sp else _lead_lcp(prompt)
+            lead_resume_est = max(0, len(lead_prompt) - lead_eff)
+            if len(prompt) == len(lead_prompt) and lead_lcp_f == len(prompt):
+                # Exact duplicate matches C++ `c.ids == ids` (0 suffix read).
+                return True, 0
+            if (
+                lead_resume_est >= COALESCE_SHARED_PREFIX_MIN_LCP
+                and lead_resume_est <= lead_lcp_f
+                and lead_resume_est < len(prompt)
+                and (len(prompt) - lead_resume_est) <= self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD
+            ):
+                # Strict C++ `can_fork`: `fork_pos > 0`, `lcp >= fork_pos`, `len >= fork_pos + 1`,
+                # and actual fork suffix (`len - fork_pos`) stays bounded <= 512.
+                return True, len(prompt) - lead_resume_est
+            return False, 0
+        if warm_unread:
+            todo_hashes: list[tuple[object, object, int, int]] = []
+            with self.slot_cv:
+                bounds = self._compact_recent_bounds_locked()
+                if bounds:
+                    cur_epoch_snap = self.__dict__.get("_slot_hint_epoch", 0)
+                    prev_cvec = self.__dict__.get("_last_cvec")
+                    co_ok_slots_snap = self.__dict__.get("slot_co_ok") or ()
+                    blk = self.LONG_RECENT_SEQ_BLOCK
+                    for e in self.wait_lens:
+                        if len(e) <= 4:
+                            continue
+                        prompt, rq = e[3], e[4]
+                        if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
+                            continue
+                        if not _prio_compat(rq):
+                            continue
+                        if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
+                            continue
+                        rq_cvec = getattr(rq, "_strata_cvec", None)
+                        if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
+                            continue
+                        f_cvec = rq_cvec if rq_cvec is not None else lead_cvec
+                        if f_cvec is not None and prev_cvec is not None and prev_cvec != (0 if f_cvec == 0 else 1):
+                            continue
+                        if getattr(rq, "_strata_preslot", None) is not None:
+                            if can_retry_preslot(rq, co_ok_slots_snap) is None:
+                                continue
+                            prev_est = getattr(rq, "_strata_warm_unread_est", None)
+                            prev_ep = getattr(rq, "_strata_warm_unread_epoch", None)
+                            if (
+                                prev_ep == cur_epoch_snap
+                                and isinstance(prev_est, int) and not isinstance(prev_est, bool)
+                                and 0 < prev_est <= len(prompt)
+                            ):
+                                continue
+                        elif getattr(rq, "_strata_co", False):
+                            continue
+                        plen = len(prompt)
+                        if plen < self.WAIT_EST_MIN_LCP or plen <= blk:
+                            continue
+                        b = bounds.get(prompt[0])
+                        if b is None:
+                            continue
+                        max_seq, max_blks = b
+                        want = min(plen, self.LONG_RECENT_SEQ_MAX_TOKENS, max_seq)
+                        need_blks = min(want // blk, max_blks)
+                        if not self._warm_hash_cache_covers(rq, prompt, want, need_blks):
+                            todo_hashes.append((prompt, rq, max_seq, max_blks))
+            for prompt, rq, max_seq, max_blks in todo_hashes:
+                self._get_prompt_compact_hashes(prompt, max_seq, max_blks, cache_obj=rq)
         with self.slot_cv:
+            cur_epoch = self.__dict__.get("_slot_hint_epoch", 0)
             cap = self._effective_max_active_decode()
             active_decode = self.__dict__.setdefault("active_decode_slots", set())
             co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
@@ -5588,12 +6941,39 @@ class StrataEngine:
             decode_room = max(0, cap - len(active_decode))
             total_cap = want_followers
             new_picked = 0
+            pick_turn_cache = {}
+            pick_ref_slots: dict[int, tuple[object, int, int]] = {}
+            if shared_sp and len(lead_prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
+                pick_turn_cache[self._TURN_CACHE_REF_KEY] = (
+                    lead_prompt, len(lead_prompt), pick_ref_slots, lead_lcp_cache
+                )
+            pick_fn = self.pick_slot
+            pass_turn_cache = getattr(pick_fn, "__func__", None) is StrataEngine.pick_slot
+            if not pass_turn_cache:
+                target = getattr(pick_fn, "side_effect", None)
+                if callable(target):
+                    sig_fn = target
+                elif callable(getattr(pick_fn, "_mock_wraps", None)):
+                    sig_fn = pick_fn._mock_wraps
+                else:
+                    sig_fn = pick_fn
+                try:
+                    pass_turn_cache = "_turn_cache" in inspect.signature(sig_fn).parameters
+                except (TypeError, ValueError):
+                    pass_turn_cache = False
             for e in list(self.wait_lens):
                 if len(picked) >= total_cap:
                     break
                 prompt = e[3] if len(e) > 4 else None
                 rq = e[4] if len(e) > 4 else None
                 if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
+                    continue
+                if lead_priority == PRIORITY_BACKGROUND and self._request_priority(rq) == PRIORITY_FOREGROUND:
+                    continue
+                if lead_priority == PRIORITY_FOREGROUND and self._request_priority(rq) == PRIORITY_BACKGROUND:
+                    continue
+                # A co-read follower gets final logits only, without intermediate KV marks.
+                if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
                     continue
                 rq_cvec = getattr(rq, "_strata_cvec", None)
                 if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
@@ -5608,23 +6988,128 @@ class StrataEngine:
                 if retry_slot is None and new_picked >= decode_room:
                     continue
                 lcp = (
-                    self._lcp_len(lead_prompt, prompt)
+                    _lead_lcp(prompt)
                     if (shared_sp and len(lead_prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP
                         and len(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP)
                     else 0
                 )
                 is_shared = lcp >= COALESCE_SHARED_PREFIX_MIN_LCP
+                if not is_shared and (shared_only or (retry_slot is not None and not warm_unread)):
+                    continue
+                cand_slot: int | None = None
+                f_unread = len(prompt)
+                f_raw_unread = len(prompt)
+                f_linear_unread = len(prompt)
+                f_raw_linear_unread = len(prompt)
+                f_leader_fork_safe = False
+                f_fork_checked = False
+                rq_has_hold = False
+                if warm_unread:
+                    f_cvec = rq_cvec if rq_cvec is not None else lead_cvec
+                    rq_has_hold = bool(getattr(rq, "_strata_has_hold", False))
+                    rq_radix = radix_prefix and not rq_has_hold
+                    if retry_slot is None:
+                        cand_slot = (
+                            self.pick_slot(prompt, _turn_cache=pick_turn_cache)
+                            if pass_turn_cache
+                            else self.pick_slot(prompt)
+                        )
+                        if cand_slot is None:
+                            continue
+                        self._last_warm_linear_unread = None
+                        f_unread = self._estimate_coalesce_warm_unread_locked(
+                            prompt, cvec=f_cvec, cand_slot=cand_slot, radix_prefix=rq_radix,
+                            cache_obj=rq,
+                        )
+                        raw_f_lin = self.__dict__.get("_last_warm_linear_unread")
+                        f_linear_unread = (
+                            max(f_unread, min(len(prompt), raw_f_lin))
+                            if isinstance(raw_f_lin, int) and not isinstance(raw_f_lin, bool)
+                            else f_unread
+                        )
+                    else:
+                        prev_est = getattr(rq, "_strata_warm_unread_est", None)
+                        prev_lin = getattr(rq, "_strata_warm_linear_est", None)
+                        prev_ep = getattr(rq, "_strata_warm_unread_epoch", None)
+                        if (
+                            prev_ep == cur_epoch
+                            and isinstance(prev_est, int) and not isinstance(prev_est, bool)
+                            and 0 < prev_est <= len(prompt)
+                        ):
+                            f_unread = prev_est
+                            f_linear_unread = (
+                                prev_lin
+                                if (isinstance(prev_lin, int) and not isinstance(prev_lin, bool)
+                                    and f_unread <= prev_lin <= len(prompt))
+                                else f_unread
+                            )
+                        else:
+                            self._last_warm_linear_unread = None
+                            f_unread = self._estimate_coalesce_warm_unread_locked(
+                                prompt, cvec=f_cvec, cand_slot=retry_slot, radix_prefix=rq_radix,
+                                cache_obj=rq,
+                            )
+                            raw_f_lin = self.__dict__.get("_last_warm_linear_unread")
+                            f_linear_unread = (
+                                max(f_unread, min(len(prompt), raw_f_lin))
+                                if isinstance(raw_f_lin, int) and not isinstance(raw_f_lin, bool)
+                                else f_unread
+                            )
+                            rq._strata_warm_unread_est = f_unread
+                            rq._strata_warm_linear_est = f_linear_unread
+                            rq._strata_warm_unread_epoch = cur_epoch
+                    f_raw_unread = f_unread
+                    f_raw_linear_unread = f_linear_unread
+                    needs_fork_over_max = (
+                        f_unread < len(prompt)
+                        and len(prompt) > self.COALESCE_WARM_UNREAD_MAX_NONSHARED_PROMPT
+                    )
+                    needs_fork_radix_branch = (
+                        f_unread < f_linear_unread
+                        and len(prompt) > self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH
+                    )
+                    if needs_fork_over_max or needs_fork_radix_branch:
+                        f_fork_checked = True
+                        leader_fork_safe, fork_suffix = _check_leader_fork_safe(
+                            prompt, rq_has_hold=rq_has_hold, lcp_val=lcp,
+                        )
+                        f_leader_fork_safe = leader_fork_safe
+                        if leader_fork_safe:
+                            if fork_suffix > 0:
+                                f_unread = max(f_unread, fork_suffix)
+                        else:
+                            f_unread = len(prompt) if needs_fork_over_max else f_linear_unread
                 if is_shared:
                     cand_min_lcp = lcp if shared_min_lcp is None else min(shared_min_lcp, lcp)
-                    eff_lead = max(0, len(lead_prompt) - cand_min_lcp)
-                    eff_follower = max(1, len(prompt) - lcp)
+                    if warm_unread:
+                        eff_lead = min(lead_eff, max(0, len(lead_prompt) - cand_min_lcp))
+                        eff_follower = max(1, min(len(prompt) - lcp, f_unread))
+                    else:
+                        eff_lead = max(0, len(lead_prompt) - cand_min_lcp)
+                        eff_follower = max(1, len(prompt) - lcp)
                     if eff_lead + shared_followers_suffix + eff_follower + non_shared_followers > co_tok_lim:
                         continue
                 else:
-                    if shared_only or retry_slot is not None:
-                        continue
-                    eff_lead = max(0, len(lead_prompt) - shared_min_lcp) if shared_min_lcp is not None else len(lead_prompt)
-                    if eff_lead + shared_followers_suffix + non_shared_followers + len(prompt) > co_tok_lim:
+                    if warm_unread:
+                        if shared_min_lcp is not None:
+                            eff_lead = min(lead_eff, max(0, len(lead_prompt) - shared_min_lcp))
+                        elif lead_nonshared_radix_branch:
+                            if not any_non_fork_picked and not f_fork_checked:
+                                f_leader_fork_safe, _ = _check_leader_fork_safe(
+                                    prompt, rq_has_hold=rq_has_hold, lcp_val=lcp,
+                                )
+                            eff_lead = (
+                                lead_linear_eff
+                                if (any_non_fork_picked or not f_leader_fork_safe)
+                                else lead_eff
+                            )
+                        else:
+                            eff_lead = lead_eff
+                        eff_follower = max(1, min(len(prompt), f_unread))
+                    else:
+                        eff_lead = max(0, len(lead_prompt) - shared_min_lcp) if shared_min_lcp is not None else len(lead_prompt)
+                        eff_follower = len(prompt)
+                    if eff_lead + shared_followers_suffix + non_shared_followers + eff_follower > co_tok_lim:
                         continue
                 if retry_slot is not None:
                     slot = retry_slot
@@ -5633,17 +7118,33 @@ class StrataEngine:
                         co_ok_slots.discard(slot)
                         self.slot_cv.notify_all()
                 else:
-                    slot = self.pick_slot(prompt)
+                    slot = (
+                        cand_slot
+                        if warm_unread
+                        else (
+                            self.pick_slot(prompt, _turn_cache=pick_turn_cache)
+                            if pass_turn_cache
+                            else self.pick_slot(prompt)
+                        )
+                    )
                     if slot is None:
                         continue
                     self.slot_busy[slot] = True
                     self.slot_claims.add(slot)
+                    slot_prio = self.__dict__.get("slot_priority")
+                    if slot_prio is not None and slot < len(slot_prio):
+                        slot_prio[slot] = self._request_priority(rq)
+                    slot_pre = self.__dict__.get("slot_preemptable")
+                    if slot_pre is not None and slot < len(slot_pre):
+                        slot_pre[slot] = False
                     active_decode.add(slot)
                     co_ok_ts.pop(slot, None)
                     if slot in co_ok_slots:
                         co_ok_slots.discard(slot)
                         self.slot_cv.notify_all()
                     self.slot_held[slot] = []
+                    pick_turn_cache.pop(slot, None)
+                    pick_ref_slots.pop(slot, None)
                     active_prompts = self.__dict__.get("slot_active_prompt")
                     if active_prompts is not None and slot < len(active_prompts):
                         active_prompts[slot] = []
@@ -5658,40 +7159,57 @@ class StrataEngine:
                     rq._strata_preslot = slot
                     rq._strata_preslot_gen = self.gen
                     rq._strata_co = True
+                    if warm_unread:
+                        rq._strata_warm_unread_est = f_raw_unread
+                        rq._strata_warm_linear_est = f_raw_linear_unread
+                        rq._strata_warm_unread_epoch = cur_epoch
                     f_tracker = getattr(rq, "_strata_progress", None)
                     if f_tracker is not None:
                         f_tracker.mark_prefilling_unknown()
                     new_picked += 1
+                if not is_shared and not f_leader_fork_safe:
+                    any_non_fork_picked = True
                 if is_shared:
                     shared_min_lcp = cand_min_lcp
                     shared_followers_suffix += eff_follower
                 else:
-                    non_shared_followers += len(prompt)
+                    non_shared_followers += eff_follower
                 total += len(prompt)
                 picked.append((slot, prompt, getattr(rq, "_strata_prompt_bytes", None)))
         for slot, prompt, payload_bytes in picked:
             self._send_bco(slot, prompt, payload_bytes=payload_bytes)
         if picked:
             if shared_min_lcp is not None:
-                eff_lead = max(0, len(lead_prompt) - shared_min_lcp)
+                eff_lead = (
+                    min(lead_eff, max(0, len(lead_prompt) - shared_min_lcp))
+                    if warm_unread
+                    else max(0, len(lead_prompt) - shared_min_lcp)
+                )
                 print(f"[strata] coalesce: {len(picked)} waiting prompt(s) "
                       f"({shared_followers_suffix + non_shared_followers} suffix tokens, shared_lcp={shared_min_lcp}) "
                       f"read with this request's {eff_lead} suffix/{len(lead_prompt)} total", flush=True)
+            elif warm_unread:
+                log_lead_eff = (
+                    lead_linear_eff if (lead_nonshared_radix_branch and any_non_fork_picked) else lead_eff
+                )
+                print(f"[strata] coalesce: {len(picked)} waiting prompt(s) "
+                      f"({non_shared_followers} unread/{total - len(lead_prompt)} total tokens) "
+                      f"read with this request's {log_lead_eff} unread/{len(lead_prompt)} total", flush=True)
             else:
                 print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                       f"request's {len(lead_prompt)}", flush=True)
         return len(picked)
 
     def _admit_next(self):
-        """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): opt-in SRTF + Aging admission for new requests.
-        Aged waiters (>= ADMIT_MAX_WAIT_S) go first to prevent starvation, then short prompts (<= ADMIT_SHORT_FIRST)
-        before long ones (shortest-prompt-first among short prompts, arrival order among long ones).
-        Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
+        """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): foreground always outranks background;
+        within a tier, aged waiters (>= ADMIT_MAX_WAIT_S) go first, then short prompts (<= ADMIT_SHORT_FIRST),
+        then arrival order."""
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
         if not ordered:
             return None
-        return min(ordered, key=lambda e: (0 if (ADMIT_MAX_WAIT_S > 0 and now - e[1] >= ADMIT_MAX_WAIT_S) else 1,
+        return min(ordered, key=lambda e: (0 if StrataEngine._entry_priority(e) == PRIORITY_FOREGROUND else 1,
+                                           0 if (ADMIT_MAX_WAIT_S > 0 and now - e[1] >= ADMIT_MAX_WAIT_S) else 1,
                                            0 if e[0] <= ADMIT_SHORT_FIRST else 1,
                                            e[0] if e[0] <= ADMIT_SHORT_FIRST else 0,
                                            e[1]))
@@ -5846,38 +7364,57 @@ class StrataEngine:
     WAIT_EST_MIN_LCP = 128                    # ignore short incidental prefix overlaps
     WAIT_EST_TAIL_MARGIN = 16                 # tolerate minor assistant-header/template delta on same-room turns
     WAIT_EST_CHECKPOINT_STEP = 2048           # conservative checkpoint floor for cross-room hits on non-radix engines
+    COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD = 512
+    # Non-shared mid-sequence radix branches (>4K) cannot rewind in C++ Pass-0 BCO on hybrid GDN
+    # models without an exact saved checkpoint at `lcp`; require `leader_fork_safe` above this size.
+    COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH = 4096
+    COALESCE_WARM_UNREAD_MAX_NONSHARED_PROMPT = 16384
 
     @staticmethod
     def _lcp_len(a, b) -> int:
-        """Longest common prefix length of two token sequences via O(N) C-level memoryview comparisons."""
+        """Longest common prefix length of two token sequences.
+
+        Uses zero-copy C-level memoryview binary search when both inputs are matching 1-D
+        memoryview/array buffers, and incremental slice stepping otherwise (avoiding full
+        int32 array copies and int32 overflow on Python lists/tuples).
+        """
         n = min(len(a), len(b))
         if n == 0 or a[0] != b[0]:
             return 0
-        if not isinstance(a, memoryview):
-            a = memoryview(a if isinstance(a, array.array) and a.typecode == "i" else array.array("i", a[:n]))
-        if not isinstance(b, memoryview):
-            b = memoryview(b if isinstance(b, array.array) and b.typecode == "i" else array.array("i", b[:n]))
-        if a[:n] == b[:n]:
-            return n
-        lo, hi = 1, n
-        while lo + 1 < hi:
-            mid = (lo + hi) // 2
-            if a[lo:mid] == b[lo:mid]:
-                lo = mid
-            else:
-                hi = mid
-        return lo
+        if isinstance(a, (memoryview, array.array)) and isinstance(b, (memoryview, array.array)):
+            a_mv = a if isinstance(a, memoryview) else memoryview(a)
+            b_mv = b if isinstance(b, memoryview) else memoryview(b)
+            if a_mv.ndim == 1 and b_mv.ndim == 1 and a_mv.format == b_mv.format:
+                if a_mv[:n] == b_mv[:n]:
+                    return n
+                lo, hi = 1, n
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    if a_mv[lo:mid] == b_mv[lo:mid]:
+                        lo = mid
+                    else:
+                        hi = mid
+                return lo
+        return StrataEngine._lcp_len_seq(a, b, n)
 
     @classmethod
-    def _lcp_len_seq(cls, a, b, lim: int) -> int:
+    def _lcp_len_seq(cls, a, b, lim: int, start: int = 0) -> int:
         """Exact LCP of two token sequences up to `lim` without converting beyond the divergence point."""
         lim = min(lim, len(a), len(b))
-        if lim <= 0 or a[0] != b[0]:
+        if lim <= 0:
             return 0
+        if start < 0:
+            start = 0
+        if start >= lim:
+            return lim
+        if a[start] != b[start]:
+            return start
         if isinstance(a, array.array) and isinstance(b, array.array) and a.typecode == b.typecode == "i":
-            return cls._lcp_len(memoryview(a)[:lim], memoryview(b)[:lim])
+            if start == 0:
+                return cls._lcp_len(memoryview(a)[:lim], memoryview(b)[:lim])
+            return start + cls._lcp_len(memoryview(a)[start:lim], memoryview(b)[start:lim])
         same_seq = type(a) is type(b) and isinstance(a, (list, tuple))
-        lo = 0
+        lo = start
         step = 256
         while lo < lim:
             hi = min(lim, lo + step)
@@ -6361,8 +7898,37 @@ class StrataEngine:
         remaining = max(0, plen - reused)
         return remaining, remaining
 
+    def _bg_gen_opt(self, priority: str | None) -> str:
+        """Opt-in bg=1 protocol token when STRATA_POLY_BG_PREFILL_CHUNK > 0 and priority is background."""
+        if priority != PRIORITY_BACKGROUND:
+            return ""
+        if getattr(self, "split_engine", False) or getattr(self, "hy4_engine", False):
+            return ""
+        raw = None
+        spawn = getattr(self, "spawn", None)
+        if isinstance(spawn, (tuple, list)) and len(spawn) > 4 and isinstance(spawn[4], dict):
+            raw = spawn[4].get("STRATA_POLY_BG_PREFILL_CHUNK")
+        if raw is None:
+            raw = os.environ.get("STRATA_POLY_BG_PREFILL_CHUNK")
+        if raw is None:
+            return ""
+        # Mirror C++ strtoll(v, &end, 10) with *end == '\0' and errno != ERANGE (int64_t).
+        raw_s = raw if isinstance(raw, str) else str(raw)
+        if not raw_s or raw_s != raw_s.rstrip():
+            return ""
+        s = raw_s.lstrip(" \t\n\r\v\f")
+        if not s or not re.fullmatch(r"[+-]?[0-9]+", s):
+            return ""
+        val = int(s, 10)
+        return " bg=1" if 0 < val <= 0x7FFFFFFFFFFFFFFF else ""
+
     def _shorter_waiting(self, plen: int, live: dict | None = None) -> bool:
-        """True when a waiting prompt is short enough relative to remaining unread tokens to warrant BYIELD."""
+        """True when a waiting foreground request (for background) or a much shorter peer warrants BYIELD."""
+        priority = getattr(self, "_ctl_priority", None) or PRIORITY_FOREGROUND
+        if priority == PRIORITY_BACKGROUND:
+            with self.slot_cv:
+                if self._foreground_waiting_locked():
+                    return True
         remaining, unread_total = self._remaining_unread(plen, live=live)
         if remaining < self.YIELD_MIN_REMAINING_TOKENS:
             return False
@@ -6371,7 +7937,14 @@ class StrataEngine:
         max_waiter = self.YIELD_PAST_HALF_WAITER_MAX_TOKENS if past_half else self.YIELD_WAITER_MAX_TOKENS
         ratio = 4 if past_half else 2
         with self.slot_cv:
-            return any(e[0] <= max_waiter and e[0] * ratio <= remaining for e in self.wait_lens)
+            if priority == PRIORITY_BACKGROUND:
+                return any(e[0] <= max_waiter and e[0] * ratio <= remaining for e in self.wait_lens)
+            return any(
+                self._entry_priority(e) == PRIORITY_FOREGROUND
+                and e[0] <= max_waiter
+                and e[0] * ratio <= remaining
+                for e in self.wait_lens
+            )
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -6449,9 +8022,13 @@ class StrataEngine:
             )   # (hold=, think_budget=, and greplay= go on per leg: leg_keys below)
             # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
             # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
-            k0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
-            k0 += "" if embeddings else self.prefix_key(eff_sampling, ids)
-            k0 += "" if embeddings else self.extra_marks_key(eff_sampling, ids)
+            if getattr(getattr(cancel, "_strata_decision", None), "field", None) is None:
+                k0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
+                k0 += "" if embeddings else self.prefix_key(eff_sampling, ids)
+                k0 += "" if embeddings else self.extra_marks_key(eff_sampling, ids)
+            if getattr(cancel, "_strata_decision", None) is not None:
+                k0 += cancel._strata_decision.wire()
+            k0 += self.req_id_key(cancel)
             return k0
 
         keys0 = _build_keys0(sampling)
@@ -6502,6 +8079,10 @@ class StrataEngine:
         # (or empty) batch before taking the control lines, so we never hold ctl or a slot while parked.
         my_cvec = 0 if " cvec=0" in keys0 else 1
         cancel._strata_cvec = my_cvec
+        try:
+            cancel._strata_has_hold = hold is not None
+        except AttributeError:
+            pass
         with self.slot_cv:
             self._cvec_next_id = getattr(self, "_cvec_next_id", 0) + 1
             cvec_gen_id = self._cvec_next_id             # monotonic, never reused
@@ -6526,6 +8107,10 @@ class StrataEngine:
                 born = self.gen
                 if not self._cvec_try(my_cvec, born, cvec_gen_id):   # different batch slipped in between wait and ctl
                     self._release_preslot(cancel)
+                    try:
+                        cancel._strata_has_hold = hold is not None
+                    except AttributeError:
+                        pass
                     self.ctl.release()
                     continue                                # back to _cvec_wait, without ctl or slot
                 self._note_cvec(my_cvec)
@@ -6538,6 +8123,10 @@ class StrataEngine:
                     end_tok(cancel)
                 self._cvec_unwait(self.gen, cvec_gen_id)
                 self._release_preslot(cancel)
+                try:
+                    cancel._strata_has_hold = False
+                except AttributeError:
+                    pass
         holding = True                                  # (the engine it now has the control lines of)
         lines_q, sq = self.lines, self.slot_q           # #4451: ... and its queues; a restart makes new ones, and a request
         #                                                 of the old process must never read (or answer on) the new ones
@@ -6549,18 +8138,47 @@ class StrataEngine:
         resuming_slot = False
         pre = getattr(cancel, "_strata_preslot", None)
         pre_gen = getattr(cancel, "_strata_preslot_gen", None)
-        if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
-            cancel._strata_preslot = None
-            cancel._strata_preslot_gen = None
-            if pre_gen is None or pre_gen == born:
-                slot = pre
-                has_decode_permit = True                # _coalesce() already reserved slot in active_decode_slots
-            else:
-                cancel._strata_co = False
+        pre_warm_unread_est: int | None = None
+        pre_warm_linear_est: int | None = None
+        pre_warm_unread_epoch: int | None = None
         seeded_stochastic = (
             (sampling or {}).get("seed") not in (None, 0)
             and float((sampling or {}).get("temperature") or 0.0) > 0.0
         )
+        my_priority = self._request_priority(cancel)
+        def _is_fg_preemptable() -> bool:
+            return (
+                my_priority == PRIORITY_BACKGROUND
+                and not embeddings
+                and not seeded_stochastic
+                and not (has_grammar and not can_grammar_replay)
+            )
+        if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
+            raw_pre_est = getattr(cancel, "_strata_warm_unread_est", None)
+            raw_pre_lin = getattr(cancel, "_strata_warm_linear_est", None)
+            raw_pre_ep = getattr(cancel, "_strata_warm_unread_epoch", None)
+            cancel._strata_preslot = None
+            cancel._strata_preslot_gen = None
+            cancel._strata_warm_unread_est = None
+            cancel._strata_warm_linear_est = None
+            cancel._strata_warm_unread_epoch = None
+            if pre_gen is None or pre_gen == born:
+                slot = pre
+                has_decode_permit = True                # _coalesce() already reserved slot in active_decode_slots
+                pre_warm_unread_est = raw_pre_est
+                pre_warm_linear_est = raw_pre_lin
+                pre_warm_unread_epoch = raw_pre_ep
+                with self.slot_cv:
+                    slot_prio = self.__dict__.get("slot_priority")
+                    if slot_prio is not None and slot < len(slot_prio):
+                        slot_prio[slot] = my_priority
+                    slot_pre = self.__dict__.get("slot_preemptable")
+                    if slot_pre is not None and slot < len(slot_pre):
+                        slot_pre[slot] = _is_fg_preemptable()
+            else:
+                cancel._strata_co = False
+        self.__dict__.setdefault("_fg_admitting", 0)
+        self.__dict__.setdefault("_fg_preempt_slots", set())
         phase = "none"            # solo -> (admit -> slot [-> paused -> admit...]) ; "done" once the engine has finished with this request
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
@@ -6568,6 +8186,7 @@ class StrataEngine:
         solo_miss_retried_at = -1
         bgen_miss_retried_at = -1
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        fg_admit_wait = False
         solo_early_entry = None
         slot_early_entry = None
         try:
@@ -6587,19 +8206,52 @@ class StrataEngine:
                         lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                         active_decode, paused_slots, waiters = self._decode_permit_state()
                     with self.slot_cv:
+                        co_tok_lim = self._coalesce_tokens_limit()
+                        co_wait_ms = self._coalesce_wait_ms()
+                        no_decision_field = getattr(getattr(cancel, "_strata_decision", None), "field", None) is None
                         shared_sp_on = (not out and not embeddings and slot is None
-                                        and self._co_n() > 1 and self._coalesce_shared_prefix_enabled())
-                        tok_inflight = self._tokenizing_active_locked() if shared_sp_on else 0
+                                        and self._co_n() > 1 and self._coalesce_shared_prefix_enabled()
+                                        and no_decision_field)
+                        solo_wait_on = (not out and not embeddings and slot is None
+                                        and self._co_n() > 1 and self._coalesce_solo_wait_enabled()
+                                        and no_decision_field
+                                        and len(prompt) + 32 <= co_tok_lim)
+                        warm_unread_on = (not out and not embeddings and slot is None
+                                          and self._co_n() > 1 and self._coalesce_warm_unread_enabled()
+                                          and no_decision_field)
+                        co_wait_on = shared_sp_on or solo_wait_on
+                        if co_wait_on:
+                            tok_inflight = self._tokenizing_active_locked(lead_priority=my_priority)
+                        elif warm_unread_on:
+                            if self._has_warm_prefix_hint_locked(prompt, cvec=my_cvec):
+                                non_shared_solo_budget = (
+                                    min(co_tok_lim, self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH)
+                                    if len(prompt) <= self.COALESCE_WARM_UNREAD_MAX_NONSHARED_RADIX_BRANCH
+                                    else 0
+                                )
+                                tok_inflight = 1 if self._tokenizing_should_wait_locked(
+                                    cancel,
+                                    getattr(cancel, "_strata_prefix_sig", None),
+                                    allow_shared_prefix=(len(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP),
+                                    non_shared_budget=non_shared_solo_budget,
+                                    strict_budget=True,
+                                    lead_priority=my_priority,
+                                ) else 0
+                            else:
+                                tok_inflight = 0
+                        else:
+                            tok_inflight = 0
                         alone = (not any(self.slot_busy) and self.waiting == 0
                                  and not getattr(self, "wait_lens", ())
                                  and getattr(self, "ctl_waiters", 0) == 0
+                                 and getattr(self, "_fg_admitting", 0) == 0
                                  and tok_inflight == 0)
-                        if alone and shared_sp_on and COALESCE_WAIT_MS > 0:
-                            co_until = time.monotonic() + COALESCE_WAIT_MS / 1000.0
+                        if alone and co_wait_on and co_wait_ms > 0:
+                            co_until = time.monotonic() + co_wait_ms / 1000.0
                             while (not any(self.slot_busy) and self.waiting == 0
                                    and not getattr(self, "wait_lens", ())
                                    and getattr(self, "ctl_waiters", 0) == 0
-                                   and self._tokenizing_active_locked() == 0
+                                   and self._tokenizing_active_locked(lead_priority=my_priority) == 0
                                    and not cancel.is_set()):
                                 rem_co = co_until - time.monotonic()
                                 if rem_co <= 0:
@@ -6608,7 +8260,7 @@ class StrataEngine:
                             queued_peer = (any(self.slot_busy) or self.waiting > 0
                                            or bool(getattr(self, "wait_lens", ()))
                                            or getattr(self, "ctl_waiters", 0) > 0)
-                            alone = not queued_peer and self._tokenizing_active_locked() == 0
+                            alone = not queued_peer and self._tokenizing_active_locked(lead_priority=my_priority) == 0
                             # Skip _coalesce's burst sleep when a peer is already queued (avoid double-sleep) or
                             # the full wait elapsed. When woken early solely because a peer started tokenizing
                             # (nothing queued yet), keep _coalesce's burst wait so the rest of the burst can gather.
@@ -6627,8 +8279,9 @@ class StrataEngine:
                     # Reset only while holding self.ctl so concurrent arrivals cannot clobber an active prefill.
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
-                    self._send_gen("GEN", left, f"{leg_keys()}{pf}", prompt, embeddings=embeddings,
-                                   payload_bytes=prompt_bytes)
+                    solo_bg_opt = "" if embeddings else self._bg_gen_opt(my_priority)
+                    self._send_gen("GEN", left, f"{leg_keys()}{pf}{solo_bg_opt}", prompt,
+                                   embeddings=embeddings, payload_bytes=prompt_bytes)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -6642,6 +8295,8 @@ class StrataEngine:
                                  "initial_reused": initial_reused, "generated": len(out),
                                  "started": began, "first_token": first_at}
                     self._solo_live = solo_live
+                    self._solo_priority = my_priority
+                    self._ctl_priority = my_priority
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
@@ -6651,14 +8306,18 @@ class StrataEngine:
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt), live=solo_live)):
-                            with self.slot_cv:          # the slot the part read will wait in
-                                reserved = self.pick_slot(prompt)
+                        if reserved is None and not out and not embeddings:
+                            fg_preempt = (my_priority == PRIORITY_BACKGROUND and self._foreground_waiting())
+                            if fg_preempt or (
+                                yields < self.YIELDS_MAX
+                                and self._shorter_waiting(len(prompt), live=solo_live)
+                            ):
+                                with self.slot_cv:          # the slot the part read will wait in
+                                    reserved = self.pick_slot(prompt)
+                                    if reserved is not None:
+                                        self._claim_slot(reserved, priority=my_priority, preemptable=_is_fg_preemptable())
                                 if reserved is not None:
-                                    self._claim_slot(reserved)
-                            if reserved is not None:
-                                self._send_for(born, f"BYIELD {reserved}")
+                                    self._send_for(born, f"BYIELD {reserved}")
                     solo_retry = False
                     solo_recorded = False
                     solo_early_entry = None
@@ -6691,6 +8350,13 @@ class StrataEngine:
                             if reserved is not None:
                                 with self.slot_cv:
                                     self.slot_busy[reserved] = False
+                                    slot_prio = self.__dict__.get("slot_priority")
+                                    if slot_prio is not None and reserved < len(slot_prio):
+                                        slot_prio[reserved] = None
+                                    slot_pre = self.__dict__.get("slot_preemptable")
+                                    if slot_pre is not None and reserved < len(slot_pre):
+                                        slot_pre[reserved] = False
+                                    self.__dict__.setdefault("_fg_preempt_slots", set()).discard(reserved)
                                     self.slot_claims.discard(reserved)
                                     self.slot_cv.notify_all()
                                 reserved = None
@@ -6725,6 +8391,13 @@ class StrataEngine:
                             if reserved is not None:
                                 with self.slot_cv:
                                     self.slot_busy[reserved] = False
+                                    slot_prio = self.__dict__.get("slot_priority")
+                                    if slot_prio is not None and reserved < len(slot_prio):
+                                        slot_prio[reserved] = None
+                                    slot_pre = self.__dict__.get("slot_preemptable")
+                                    if slot_pre is not None and reserved < len(slot_pre):
+                                        slot_pre[reserved] = False
+                                    self.__dict__.setdefault("_fg_preempt_slots", set()).discard(reserved)
                                     self.slot_claims.discard(reserved)
                                     self.slot_cv.notify_all()
                                 reserved = None
@@ -6783,10 +8456,18 @@ class StrataEngine:
                             )
                         if self._solo_live is solo_live:
                             self._solo_live = None
+                            self._solo_priority = None
                         slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
                     elif reserved is not None:              # it did not give way: the slot is free again
                         with self.slot_cv:
                             self.slot_busy[reserved] = False
+                            slot_prio = self.__dict__.get("slot_priority")
+                            if slot_prio is not None and reserved < len(slot_prio):
+                                slot_prio[reserved] = None
+                            slot_pre = self.__dict__.get("slot_preemptable")
+                            if slot_pre is not None and reserved < len(slot_pre):
+                                slot_pre[reserved] = False
+                            self.__dict__.setdefault("_fg_preempt_slots", set()).discard(reserved)
                             self.slot_claims.discard(reserved)
                             self.slot_cv.notify_all()
                         reserved = None
@@ -6800,6 +8481,7 @@ class StrataEngine:
                                 )
                             if self._solo_live is solo_live:
                                 self._solo_live = None
+                                self._solo_priority = None
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -6834,16 +8516,31 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             if holding:
                                 with self.slot_cv:
-                                    slot = self.pick_slot(prompt)
+                                    blocked_by_fg = (
+                                        my_priority == PRIORITY_BACKGROUND
+                                        and self._foreground_waiting_locked()
+                                    )
+                                    slot = None if blocked_by_fg else self.pick_slot(prompt)
                                     if slot is not None:
-                                        self._claim_slot(slot)
+                                        self._claim_slot(slot, priority=my_priority, preemptable=_is_fg_preemptable())
                                         if admit_wait:
                                             admit_wait = False
                                             self.admitting = max(0, self.admitting - 1)
                                             if PAR_COUNTERS:                # STRATA_PAR_COUNTERS=1: time spent waiting for a free slot
                                                 self.par_counters["queued"] += 1
                                                 self.par_counters["queue_wait_s"] += time.monotonic() - admit_since
+                                        if fg_admit_wait:
+                                            fg_admit_wait = False
+                                            self._fg_admitting = max(0, self._fg_admitting - 1)
+                                            if self._fg_admitting == 0:
+                                                self.__dict__.setdefault("_fg_preempt_slots", set()).clear()
+                                            self.slot_cv.notify_all()
                                         break
+                                    if my_priority == PRIORITY_FOREGROUND:
+                                        if not fg_admit_wait:
+                                            fg_admit_wait = True
+                                            self._fg_admitting += 1
+                                        self._request_bg_preemption_locked()
                                     if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
                                         admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                         self.admitting += 1
@@ -6853,7 +8550,17 @@ class StrataEngine:
                             if tracker is not None and tracker.mark_queued():
                                 yield None
                             with self.slot_cv:
-                                if self.pick_slot(prompt) is None:
+                                blocked_by_fg = (
+                                    my_priority == PRIORITY_BACKGROUND
+                                    and self._foreground_waiting_locked()
+                                )
+                                can_pick = (not blocked_by_fg) and (self.pick_slot(prompt) is not None)
+                                if not can_pick:
+                                    if my_priority == PRIORITY_FOREGROUND:
+                                        if not fg_admit_wait:
+                                            fg_admit_wait = True
+                                            self._fg_admitting += 1
+                                        self._request_bg_preemption_locked()
                                     if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
                                         admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                         self.admitting += 1
@@ -6867,12 +8574,20 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt) is None:
+                                    blocked_by_fg = (
+                                        my_priority == PRIORITY_BACKGROUND
+                                        and self._foreground_waiting_locked()
+                                    )
+                                    can_pick = (not blocked_by_fg) and (self.pick_slot(prompt) is not None)
+                                if not can_pick:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
                                 return
                             if not holding:
+                                with self.slot_cv:
+                                    if my_priority == PRIORITY_BACKGROUND and self._foreground_waiting_locked():
+                                        continue
                                 ok = yield from self._take_control(
                                     cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
                                 )
@@ -6917,12 +8632,19 @@ class StrataEngine:
                                 }
                         yielded_at = int(self._yielded[1])
                         held_yielded = list(prompt[:yielded_at])
+                        drop_slot_for_fg = False
                         with self.slot_cv:
                             self.slot_held[slot] = held_yielded
                             if not embeddings and yielded_at > 0:
                                 self._stamp_slot_held_locked(slot)
                             else:
                                 self._stamp_slot_held_locked(slot, valid=False)
+                            if (
+                                my_priority == PRIORITY_BACKGROUND
+                                and not out
+                                and self._foreground_waiting_locked()
+                            ):
+                                drop_slot_for_fg = True
                         if not embeddings and yielded_at > 0:
                             self._record_recent_seq(held_yielded, yielded_at, born=born)
                         self._yielded = None
@@ -6932,21 +8654,78 @@ class StrataEngine:
                                 active_decode.discard(slot)
                                 has_decode_permit = False
                                 self.slot_cv.notify_all()
+                        if drop_slot_for_fg and self.gen == born:
+                            with self.slot_cv:
+                                self.slot_live[slot] = None
+                                self.slot_busy[slot] = False
+                                slot_prio = self.__dict__.get("slot_priority")
+                                if slot_prio is not None and slot < len(slot_prio):
+                                    slot_prio[slot] = None
+                                slot_pre = self.__dict__.get("slot_preemptable")
+                                if slot_pre is not None and slot < len(slot_pre):
+                                    slot_pre[slot] = False
+                                active_prompts = self.__dict__.get("slot_active_prompt")
+                                if active_prompts is not None and slot < len(active_prompts):
+                                    active_prompts[slot] = []
+                                self.slot_claims.discard(slot)
+                                paused_slots.discard(slot)
+                                self.__dict__.setdefault("_fg_preempt_slots", set()).discard(slot)
+                                self.slot_cv.notify_all()
+                            slot, gen0, slot_read_so_far = None, None, 0
+                            phase = "none"
                         self.progress, self.progress_ms = None, 0
+                        self._ctl_priority = None
                         self.ctl.release()
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(
-                            cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
-                            after_epoch=epoch,
-                        )
+                        def _drop_yielded_slot_for_fg_locked():
+                            nonlocal slot, gen0, slot_read_so_far, phase, has_decode_permit
+                            if slot is None or self.gen != born:
+                                return
+                            fg_slots = self.__dict__.setdefault("_fg_preempt_slots", set())
+                            if slot not in fg_slots and not (
+                                self._fg_admitting > 0 and self._free_batch_slots_locked() < self._fg_admitting
+                            ):
+                                return
+                            if has_decode_permit:
+                                active_decode.discard(slot)
+                                has_decode_permit = False
+                            self.slot_live[slot] = None
+                            self.slot_busy[slot] = False
+                            slot_prio = self.__dict__.get("slot_priority")
+                            if slot_prio is not None and slot < len(slot_prio):
+                                slot_prio[slot] = None
+                            slot_pre = self.__dict__.get("slot_preemptable")
+                            if slot_pre is not None and slot < len(slot_pre):
+                                slot_pre[slot] = False
+                            active_prompts = self.__dict__.get("slot_active_prompt")
+                            if active_prompts is not None and slot < len(active_prompts):
+                                active_prompts[slot] = []
+                            self.slot_claims.discard(slot)
+                            paused_slots.discard(slot)
+                            fg_slots.discard(slot)
+                            slot, gen0, slot_read_so_far = None, None, 0
+                            phase = "none"
+                            self.slot_cv.notify_all()
+                        cancel._strata_on_fg_preempt = _drop_yielded_slot_for_fg_locked if (slot is not None and _is_fg_preemptable()) else None
+                        cancel._strata_holding_nonpreemptable_slot = bool(slot is not None and not _is_fg_preemptable())
+                        try:
+                            ok = yield from self._take_control(
+                                cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
+                                after_epoch=epoch,
+                            )
+                        finally:
+                            cancel._strata_on_fg_preempt = None
+                            cancel._strata_holding_nonpreemptable_slot = False
                         if not ok:
                             return
                         if self.gen != born:                    # #4451: the slot it holds was the old engine's
                             holding = True
                             raise EngineDied("the engine restarted while this request waited for it; it was not completed")
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                        if slot is None:
+                            continue
                     # Tier-2 active decode permit gate (decouples resident KV slots from Engine::step() rows).
                     # Lock hierarchy: resident slot -> active decode permit -> self.ctl (never wait for a permit holding ctl).
                     if not has_decode_permit:
@@ -6959,6 +8738,7 @@ class StrataEngine:
                                 active_decode.add(slot)
                                 paused_slots.discard(slot)
                                 has_decode_permit = True
+                        dropped_slot_for_fg = False
                         if not has_decode_permit:
                             if holding:
                                 self.progress, self.progress_ms = None, 0
@@ -6980,11 +8760,14 @@ class StrataEngine:
                                     live_slots[slot]["state"] = "paused"
                             if solo_live is not None and self._solo_live is solo_live:
                                 self._solo_live = None
+                                self._solo_priority = None
                             phase = "paused"
                             waiter_id = object()
                             with self.slot_cv:
                                 paused_slots.add(slot)
                                 waiters.append(waiter_id)
+                                self.__dict__.setdefault("decode_waiter_prios", {})[waiter_id] = my_priority
+                                self.slot_cv.notify_all()
                             beat = time.monotonic()
                             tracker = getattr(cancel, "_strata_progress", None)
                             if tracker is not None and tracker.mark_queued():
@@ -7000,8 +8783,48 @@ class StrataEngine:
                                 with self.slot_cv:
                                     self._reap_orphan_slots()
                                     cap = self._effective_max_active_decode()
-                                    if waiters and waiters[0] is waiter_id and len(active_decode) < cap:
-                                        waiters.popleft()
+                                    prios = self.__dict__.setdefault("decode_waiter_prios", {})
+                                    if (
+                                        _is_fg_preemptable()
+                                        and (
+                                            slot in self.__dict__.get("_fg_preempt_slots", ())
+                                            or (self._fg_admitting > 0 and self.pick_slot(prompt) is None)
+                                        )
+                                    ):
+                                        try:
+                                            waiters.remove(waiter_id)
+                                        except ValueError:
+                                            pass
+                                        prios.pop(waiter_id, None)
+                                        waiter_id = None
+                                        self.slot_live[slot] = None
+                                        self.slot_busy[slot] = False
+                                        slot_prio = self.__dict__.get("slot_priority")
+                                        if slot_prio is not None and slot < len(slot_prio):
+                                            slot_prio[slot] = None
+                                        slot_pre = self.__dict__.get("slot_preemptable")
+                                        if slot_pre is not None and slot < len(slot_pre):
+                                            slot_pre[slot] = False
+                                        active_prompts = self.__dict__.get("slot_active_prompt")
+                                        if active_prompts is not None and slot < len(active_prompts):
+                                            active_prompts[slot] = []
+                                        self.slot_claims.discard(slot)
+                                        paused_slots.discard(slot)
+                                        self.__dict__.setdefault("_fg_preempt_slots", set()).discard(slot)
+                                        self.slot_cv.notify_all()
+                                        slot, gen0, slot_read_so_far = None, None, 0
+                                        resuming_slot = False
+                                        phase = "none"
+                                        dropped_slot_for_fg = True
+                                        break
+                                    next_fg = next((w for w in waiters if prios.get(w, PRIORITY_FOREGROUND) == PRIORITY_FOREGROUND), None)
+                                    head_w = next_fg if next_fg is not None else (waiters[0] if waiters else None)
+                                    if head_w is waiter_id and len(active_decode) < cap:
+                                        try:
+                                            waiters.remove(waiter_id)
+                                        except ValueError:
+                                            pass
+                                        prios.pop(waiter_id, None)
                                         waiter_id = None
                                         active_decode.add(slot)
                                         paused_slots.discard(slot)
@@ -7014,16 +8837,56 @@ class StrataEngine:
                                 if time.monotonic() - beat >= 10.0:
                                     beat = time.monotonic()
                                     yield None
+                        if dropped_slot_for_fg:
+                            continue
                         if not holding:
-                            ok = yield from self._take_control(
-                                cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
-                            )
+                            def _drop_resuming_slot_for_fg_locked():
+                                nonlocal slot, gen0, slot_read_so_far, resuming_slot, phase, has_decode_permit
+                                if slot is None or self.gen != born:
+                                    return
+                                fg_slots = self.__dict__.setdefault("_fg_preempt_slots", set())
+                                if slot not in fg_slots and not (
+                                    self._fg_admitting > 0 and self._free_batch_slots_locked() < self._fg_admitting
+                                ):
+                                    return
+                                if has_decode_permit:
+                                    active_decode.discard(slot)
+                                    has_decode_permit = False
+                                self.slot_live[slot] = None
+                                self.slot_busy[slot] = False
+                                slot_prio = self.__dict__.get("slot_priority")
+                                if slot_prio is not None and slot < len(slot_prio):
+                                    slot_prio[slot] = None
+                                slot_pre = self.__dict__.get("slot_preemptable")
+                                if slot_pre is not None and slot < len(slot_pre):
+                                    slot_pre[slot] = False
+                                active_prompts = self.__dict__.get("slot_active_prompt")
+                                if active_prompts is not None and slot < len(active_prompts):
+                                    active_prompts[slot] = []
+                                self.slot_claims.discard(slot)
+                                paused_slots.discard(slot)
+                                fg_slots.discard(slot)
+                                slot, gen0, slot_read_so_far = None, None, 0
+                                resuming_slot = False
+                                phase = "none"
+                                self.slot_cv.notify_all()
+                            cancel._strata_on_fg_preempt = _drop_resuming_slot_for_fg_locked if (slot is not None and _is_fg_preemptable()) else None
+                            cancel._strata_holding_nonpreemptable_slot = bool(slot is not None and not _is_fg_preemptable())
+                            try:
+                                ok = yield from self._take_control(
+                                    cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
+                                )
+                            finally:
+                                cancel._strata_on_fg_preempt = None
+                                cancel._strata_holding_nonpreemptable_slot = False
                             if not ok:
                                 return
                             if self.gen != born:
                                 holding = True
                                 raise EngineDied("the engine restarted while this request waited for it; it was not completed")
                             holding = True
+                            if slot is None:
+                                continue
                     resuming_slot = False
                     while not sq[slot].empty():
                         sq[slot].get_nowait()
@@ -7044,12 +8907,30 @@ class StrataEngine:
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
+                    with self.slot_cv:
+                        slot_prio = self.__dict__.get("slot_priority")
+                        if slot_prio is not None and slot < len(slot_prio):
+                            slot_prio[slot] = my_priority
+                        slot_pre = self.__dict__.get("slot_preemptable")
+                        if slot_pre is not None and slot < len(slot_pre):
+                            slot_pre[slot] = _is_fg_preemptable()
                     if solo_live is not None and self._solo_live is solo_live:
                         self._solo_live = None
+                        self._solo_priority = None
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     # Reset only while holding self.ctl (and before coalesce wait) so /metrics never sees stale progress.
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
+                    warm_unread_on = (
+                        self._co_n() > 1 and not embeddings and not out
+                        and self._coalesce_warm_unread_enabled()
+                    )
+                    lead_held_unread: int | None = None
+                    lead_held_linear_unread: int | None = None
+                    if warm_unread_on:
+                        self._precompute_warm_unread_hashes(
+                            [(prompt, cancel)], cvec=my_cvec, skip_co_ok_slot=slot,
+                        )
                     with self.slot_cv:
                         co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
                         co_ok_ts = self.__dict__.setdefault("slot_co_ok_ts", {})
@@ -7059,16 +8940,94 @@ class StrataEngine:
                         if co_confirmed:
                             self.slot_cv.notify_all()
                         other_slot_busy = any(b != slot and v for b, v in enumerate(self.slot_busy))
-                        held_snap = [h for b, h in enumerate(self.slot_held) if b != slot and h]
+                        cur_epoch = self.__dict__.get("_slot_hint_epoch", 0)
+                        held_ep = self.__dict__.get("_slot_held_epoch")
+                        held_snap = []
+                        for b, h in enumerate(self.slot_held):
+                            if b == slot or not h:
+                                continue
+                            ep = held_ep[b] if (held_ep is not None and b < len(held_ep)) else None
+                            if ep is not None:
+                                if ep != cur_epoch:
+                                    continue
+                            elif cur_epoch != 0:
+                                continue
+                            held_snap.append(h)
                         active_prompts = self.__dict__.get("slot_active_prompt")
+                        active_ep = self.__dict__.get("_slot_active_epoch")
                         if active_prompts is not None:
-                            held_snap.extend(p for b, p in enumerate(active_prompts) if b != slot and p)
+                            slot_live = self.__dict__.get("slot_live")
+                            for b, p in enumerate(active_prompts):
+                                if b == slot or not p:
+                                    continue
+                                # Fail-closed: only trust slot_active_prompt once prefill finished (first_token set).
+                                if not (
+                                    slot_live is not None
+                                    and b < len(slot_live)
+                                    and isinstance(slot_live[b], dict)
+                                    and slot_live[b].get("first_token") is not None
+                                ):
+                                    continue
+                                ep = active_ep[b] if (active_ep is not None and b < len(active_ep)) else None
+                                if ep is not None:
+                                    if ep != cur_epoch:
+                                        continue
+                                elif cur_epoch != 0:
+                                    continue
+                                held_snap.append(p)
+                        if warm_unread_on and not co_confirmed:
+                            radix_prefix = bool((self.info or {}).get("radix_prefix"))
+                            lead_radix = radix_prefix and not bool(getattr(cancel, "_strata_has_hold", False))
+                            self._last_warm_linear_unread = None
+                            lead_held_unread = self._estimate_coalesce_warm_unread_locked(
+                                prompt, cvec=my_cvec, cand_slot=slot, radix_prefix=lead_radix,
+                                cache_obj=cancel,
+                            )
+                            raw_lin = self.__dict__.get("_last_warm_linear_unread")
+                            lead_held_linear_unread = (
+                                max(lead_held_unread, min(len(prompt), raw_lin))
+                                if isinstance(raw_lin, int) and not isinstance(raw_lin, bool)
+                                else lead_held_unread
+                            )
+                            if (
+                                pre_warm_unread_epoch == cur_epoch
+                                and isinstance(pre_warm_unread_est, int) and not isinstance(pre_warm_unread_est, bool)
+                                and 0 < pre_warm_unread_est < lead_held_unread
+                            ):
+                                lead_held_unread = pre_warm_unread_est
+                            if (
+                                pre_warm_unread_epoch == cur_epoch
+                                and isinstance(pre_warm_linear_est, int) and not isinstance(pre_warm_linear_est, bool)
+                                and 0 < pre_warm_linear_est < lead_held_linear_unread
+                            ):
+                                lead_held_linear_unread = pre_warm_linear_est
+                            if lead_held_linear_unread < lead_held_unread:
+                                lead_held_linear_unread = lead_held_unread
+                        pre_warm_unread_est = None
+                        pre_warm_linear_est = None
+                        pre_warm_unread_epoch = None
+                    if warm_unread_on:
+                        StrataEngine._clear_warm_hash_cache(cancel)
                     if self._co_n() > 1 and not embeddings and not out and not co_confirmed:
-                        self._coalesce(cancel, prompt, skip_wait=already_waited_co)
+                        if warm_unread_on:
+                            try:
+                                cancel._strata_lead_linear_unread = lead_held_linear_unread
+                            except AttributeError:
+                                pass
+                            try:
+                                self._coalesce(cancel, prompt, skip_wait=already_waited_co, lead_unread=lead_held_unread)
+                            finally:
+                                try:
+                                    cancel._strata_lead_linear_unread = None
+                                except AttributeError:
+                                    pass
+                        else:
+                            self._coalesce(cancel, prompt, skip_wait=already_waited_co)
                     already_waited_co = False
                     if cancel.is_set():
                         return
                     wave_opts = ""
+                    bg_opt = "" if embeddings else self._bg_gen_opt(my_priority)
                     wave_n = StrataEngine._coalesce_wave_size_for(self)
                     if wave_n >= 2 and not embeddings:
                         with self.slot_cv:
@@ -7081,10 +9040,15 @@ class StrataEngine:
                                     rq = e[4] if len(e) > 4 else None
                                     if rq is None or rq is cancel or rq.is_set():
                                         continue
+                                    rq_prio = self._request_priority(rq)
+                                    if (my_priority == PRIORITY_FOREGROUND and rq_prio == PRIORITY_BACKGROUND) or (
+                                        my_priority == PRIORITY_BACKGROUND and rq_prio == PRIORITY_FOREGROUND
+                                    ):
+                                        continue
                                     if getattr(rq, "_strata_preslot", None) is None:
                                         unprefilled_waiters += 1
                             now_w = time.monotonic()
-                            ttl_w = float(getattr(self, "CO_OK_PRIORITY_TTL_S", StrataEngine.CO_OK_PRIORITY_TTL_S))
+                            ttl_w = StrataEngine._co_ok_priority_ttl_for(self)
                             co_ok_ts_w = self.__dict__.get("slot_co_ok_ts")
                             fresh_co_ok = any(
                                 (co_ok_ts_w is None or co_ok_ts_w.get(b) is None or (now_w - co_ok_ts_w[b]) < ttl_w)
@@ -7093,7 +9057,7 @@ class StrataEngine:
                             need_co_wait = fresh_co_ok or unprefilled_waiters > 0
                         if need_co_wait:
                             wave_opts += " co_wait=1"
-                        if other_slot_busy and not co_confirmed and not out:
+                        if other_slot_busy and not co_confirmed and not out and not bg_opt:
                             max_lcp = max((self._lcp_len(prompt, h) for h in held_snap), default=0)
                             est_uncached = (
                                 max(0, len(prompt) - max_lcp)
@@ -7102,6 +9066,8 @@ class StrataEngine:
                             )
                             if est_uncached <= 4096:
                                 wave_opts += " no_preempt=1"
+                    if bg_opt:
+                        wave_opts += bg_opt
                     self._send_gen("BGEN", left, f"{leg_keys()}{pf}" if embeddings else f"{leg_keys()}{pf}{sr}{wave_opts}",
                                    prompt, embeddings=embeddings, slot=slot, payload_bytes=prompt_bytes)
                     if deadline is not None:
@@ -7120,6 +9086,7 @@ class StrataEngine:
                                 self._stamp_slot_active_locked(slot, valid=False)
                     adm_from = len(out)                     # (the admission's own token comes after these)
                     admission_pending, admission_before = True, self.last
+                    self._ctl_priority = my_priority
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
@@ -7127,10 +9094,14 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (not asked and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt), live=live)):
-                            self._send_for(born, f"BYIELD {slot}")
-                            asked = True
+                        if not asked and not out and not embeddings:
+                            fg_preempt = (my_priority == PRIORITY_BACKGROUND and self._foreground_waiting())
+                            if fg_preempt or (
+                                yields < self.YIELDS_MAX
+                                and self._shorter_waiting(len(prompt), live=live)
+                            ):
+                                self._send_for(born, f"BYIELD {slot}")
+                                asked = True
 
                     try:
                         for x in self._control(cancel, arrived, on_quiet=ask,
@@ -7269,6 +9240,7 @@ class StrataEngine:
                             self._record_recent_seq(held_done, orig_len, born=born)
                     break
                 self.progress, self.progress_ms = None, 0
+                self._ctl_priority = None
                 self.ctl.release()
                 holding = False
                 if not cont:
@@ -7298,15 +9270,30 @@ class StrataEngine:
                 slice_tokens = 1 if adm_tok else 0
                 going_solo = False
                 yielding_slice = False
+                preempting_for_fg = False
+                can_fg_preempt = _is_fg_preemptable()
+                with self.slot_cv:
+                    slot_prio = self.__dict__.get("slot_priority")
+                    if slot_prio is not None and slot < len(slot_prio):
+                        slot_prio[slot] = my_priority
+                    slot_pre = self.__dict__.get("slot_preemptable")
+                    if slot_pre is not None and slot < len(slot_pre):
+                        slot_pre[slot] = can_fg_preempt
+                    if can_fg_preempt and self._fg_admitting > 0:
+                        self._request_bg_preemption_locked()
                 slot_held = NO_LINE
                 slot_heard = time.monotonic()
+                slot_keepalive_at = slot_heard
                 slot_stall_state: dict = {}
                 while True:
                     if slot_held is not NO_LINE:
                         line, slot_held = slot_held, NO_LINE
                     else:
                         try:
-                            poll_s = 0.25 if getattr(cancel, "_fast_poll", False) else 10.0
+                            if my_priority == PRIORITY_BACKGROUND:
+                                poll_s = 0.05
+                            else:
+                                poll_s = 0.25 if getattr(cancel, "_fast_poll", False) else 10.0
                             line = sq[slot].get(timeout=poll_s)
                         except queue.Empty:
                             if self.gen != born:                # #4451: the engine it was admitted on is gone (and so is its slot)
@@ -7315,6 +9302,27 @@ class StrataEngine:
                             if cancel.is_set() and not stop_sent:
                                 self._send_for(born, f"BSTOP {slot}")
                                 stop_sent = True
+                            elif (
+                                can_fg_preempt
+                                and not going_solo
+                                and not yielding_slice
+                                and not preempting_for_fg
+                                and not stop_sent
+                                and int(max_new) - len(out) > 1
+                            ):
+                                with self.slot_cv:
+                                    preempt_slots = self.__dict__.setdefault("_fg_preempt_slots", set())
+                                    deficit = self._fg_admitting - self._free_batch_slots_locked()
+                                    should_fg_yield = (
+                                        slot in preempt_slots
+                                        or (deficit > 0 and len(preempt_slots) < deficit)
+                                    )
+                                    if should_fg_yield:
+                                        preempt_slots.add(slot)
+                                if should_fg_yield:
+                                    self._send_for(born, f"BSTOP {slot}")
+                                    preempting_for_fg = True
+                                    continue
                             stall_s = ENGINE_STALL_S or 0.0
                             if stall_s > 0:
                                 self._stall_check(slot_heard, slot_stall_state, stall_s, phase="decode")
@@ -7325,9 +9333,13 @@ class StrataEngine:
                                         f"batch slot {slot} produced no output for {slot_age:.0f} s "
                                         "while other engine output continued (frozen slot; STRATA_ENGINE_STALL_S sets this)"
                                     )
-                            yield None
+                            now_ka = time.monotonic()
+                            if my_priority != PRIORITY_BACKGROUND or (now_ka - slot_keepalive_at) >= 10.0:
+                                slot_keepalive_at = now_ka
+                                yield None
                             continue
                     slot_heard = time.monotonic()
+                    slot_keepalive_at = slot_heard
                     if slot_stall_state:
                         slot_stall_state.clear()
                     if line is None:
@@ -7352,7 +9364,7 @@ class StrataEngine:
                                 self._send_for(born, f"BSTOP {slot}")
                                 stop_sent = True
                             continue
-                        if getattr(cancel, "_strata_yield_batches", False) and not going_solo and not yielding_slice and not stop_sent:
+                        if getattr(cancel, "_strata_yield_batches", False) and not going_solo and not yielding_slice and not preempting_for_fg and not stop_sent:
                             batch_ts = [t]
                             rem_cap = max(0, int(max_new) - len(out))
                             q_lim = self._effective_decode_quantum()
@@ -7378,13 +9390,33 @@ class StrataEngine:
                         else:
                             yield t
                         rem = int(max_new) - len(out)
-                        if not going_solo and not yielding_slice and not stop_sent and not (has_grammar and not can_grammar_replay):
-                            quantum = self._effective_decode_quantum()
-                            if (quantum > 0 and slice_tokens >= quantum and rem > self.SLICE_MIN_TAIL
-                                    and not embeddings and not seeded_stochastic
-                                    and self._effective_max_active_decode() < self.batch):
+                        if not going_solo and not yielding_slice and not preempting_for_fg and not stop_sent and not (has_grammar and not can_grammar_replay):
+                            if can_fg_preempt and rem > 1:
                                 with self.slot_cv:
-                                    has_waiter = bool(waiters)
+                                    preempt_slots = self.__dict__.setdefault("_fg_preempt_slots", set())
+                                    deficit = self._fg_admitting - self._free_batch_slots_locked()
+                                    should_fg_yield = (
+                                        slot in preempt_slots
+                                        or (deficit > 0 and len(preempt_slots) < deficit)
+                                    )
+                                    if should_fg_yield:
+                                        preempt_slots.add(slot)
+                                if should_fg_yield:
+                                    self._send_for(born, f"BSTOP {slot}")
+                                    preempting_for_fg = True
+                                    continue
+                            quantum = self._effective_decode_quantum()
+                            if (quantum > 0 and rem > self.SLICE_MIN_TAIL
+                                    and not embeddings and not seeded_stochastic
+                                    and self._effective_max_active_decode() < self.batch
+                                    and (my_priority == PRIORITY_BACKGROUND or slice_tokens >= quantum)):
+                                with self.slot_cv:
+                                    prios = self.__dict__.get("decode_waiter_prios") or {}
+                                    fg_decode_waiter = (
+                                        my_priority == PRIORITY_BACKGROUND
+                                        and any(prios.get(w, PRIORITY_FOREGROUND) == PRIORITY_FOREGROUND for w in waiters)
+                                    )
+                                    has_waiter = fg_decode_waiter or (slice_tokens >= quantum and bool(waiters))
                                 if has_waiter:
                                     self._send_for(born, f"BSTOP {slot}")
                                     yielding_slice = True
@@ -7445,16 +9477,23 @@ class StrataEngine:
                                 self.slot_cv.notify_all()
                             btrace("yielded decode quantum, slot paused", slot)
                             break
-                        if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
+                        if ((going_solo or preempting_for_fg) and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.eos_ids)):
-                            # the solo path continues it: the engine copies the slot's sessions back (all but the
-                            # last token are in them) and decodes with MTP drafts again
+                            # the solo path continues it (going_solo) or a background slot yielded to foreground:
+                            # release the slot cleanly while keeping its held prefix and emitted tokens intact
                             carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
                             carried_last = self.last
                             self.slot_used[slot] = time.time()
                             with self.slot_cv:
                                 self.slot_live[slot] = None
                                 self.slot_busy[slot] = False
+                                slot_prio = self.__dict__.get("slot_priority")
+                                if slot_prio is not None and slot < len(slot_prio):
+                                    slot_prio[slot] = None
+                                slot_pre = self.__dict__.get("slot_preemptable")
+                                if slot_pre is not None and slot < len(slot_pre):
+                                    slot_pre[slot] = False
+                                self.__dict__.setdefault("_fg_preempt_slots", set()).discard(slot)
                                 active_prompts = self.__dict__.get("slot_active_prompt")
                                 if active_prompts is not None and slot < len(active_prompts):
                                     active_prompts[slot] = []
@@ -7471,8 +9510,11 @@ class StrataEngine:
                             if bin_ok:
                                 prompt_bytes = self._encode_bin_tokens(prompt)
                                 cancel._strata_prompt_bytes = prompt_bytes
-                            solo_again += 1
-                            btrace("back to the solo path")
+                            if going_solo:
+                                solo_again += 1
+                                btrace("back to the solo path")
+                            else:
+                                btrace("background slot yielded to foreground")
                             break
                         return
         finally:
@@ -7480,6 +9522,9 @@ class StrataEngine:
             btrace("finally phase", phase, "slot", slot, "holding", holding)
             if solo_live is not None and getattr(self, "_solo_live", None) is solo_live:
                 self._solo_live = None
+                self._solo_priority = None
+            if getattr(self, "_ctl_priority", None) == my_priority and holding:
+                self._ctl_priority = None
             undrained = None                            # the line this request's exchange still owes, from an engine that runs
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
@@ -7555,11 +9600,20 @@ class StrataEngine:
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
+            if fg_admit_wait:
+                with self.slot_cv:
+                    self._fg_admitting = max(0, self._fg_admitting - 1)
+                    if self._fg_admitting == 0:
+                        self.__dict__.setdefault("_fg_preempt_slots", set()).clear()
+                    self.slot_cv.notify_all()
             # #4451 / #5657: capture this generation's slot tables before checking self.gen == born, after the drains and
             # waits above (a restart advances self.gen before replacing these objects for the new engine's requests)
             busy, claims, held, used, live_slots = (
                 self.slot_busy, self.slot_claims, self.slot_held, self.slot_used, self.slot_live,
             )
+            slot_prio = self.__dict__.get("slot_priority")
+            slot_pre = self.__dict__.get("slot_preemptable")
+            preempt_slots = self.__dict__.get("_fg_preempt_slots")
             held_ep = self.__dict__.get("_slot_held_epoch")
             active_prompts = self.__dict__.get("slot_active_prompt")
             co_ok_ts_tbl = self.__dict__.get("slot_co_ok_ts")
@@ -7567,6 +9621,12 @@ class StrataEngine:
             if reserved is not None and same and reserved < len(busy):
                 with self.slot_cv:
                     busy[reserved] = False
+                    if slot_prio is not None and reserved < len(slot_prio):
+                        slot_prio[reserved] = None
+                    if slot_pre is not None and reserved < len(slot_pre):
+                        slot_pre[reserved] = False
+                    if preempt_slots is not None:
+                        preempt_slots.discard(reserved)
                     claims.discard(reserved)
                     self.slot_cv.notify_all()
             if waiter_id is not None:
@@ -7575,6 +9635,9 @@ class StrataEngine:
                         waiters.remove(waiter_id)
                     except ValueError:
                         pass
+                    prios = self.__dict__.get("decode_waiter_prios")
+                    if prios is not None:
+                        prios.pop(waiter_id, None)
                     self.slot_cv.notify_all()
             if slot is not None and same and not handed and slot < len(busy):
                 used[slot] = time.time()
@@ -7595,6 +9658,12 @@ class StrataEngine:
                         elif held_ep is not None and slot < len(held_ep):
                             held_ep[slot] = -1
                         busy[slot] = False
+                        if slot_prio is not None and slot < len(slot_prio):
+                            slot_prio[slot] = None
+                        if slot_pre is not None and slot < len(slot_pre):
+                            slot_pre[slot] = False
+                        if preempt_slots is not None:
+                            preempt_slots.discard(slot)
                         if active_prompts is not None and slot < len(active_prompts):
                             active_prompts[slot] = []
                         claims.discard(slot)
@@ -7630,6 +9699,12 @@ class StrataEngine:
                     with self.slot_cv:
                         live_slots[slot] = None
                         busy[slot] = False
+                        if slot_prio is not None and slot < len(slot_prio):
+                            slot_prio[slot] = None
+                        if slot_pre is not None and slot < len(slot_pre):
+                            slot_pre[slot] = False
+                        if preempt_slots is not None:
+                            preempt_slots.discard(slot)
                         if active_prompts is not None and slot < len(active_prompts):
                             active_prompts[slot] = []
                         claims.discard(slot)
@@ -7650,6 +9725,11 @@ class StrataEngine:
             # Solo path, no slot, or an early exit: nothing owns a background release, so close the gate here.
             if cvec_done_cb is not None and not cvec_gate_handled:
                 cvec_done_cb()
+            try:
+                cancel._strata_has_hold = False
+            except AttributeError:
+                pass
+            StrataEngine._clear_warm_hash_cache(cancel)
 
     slot_groups = 1         # --batch-groups (set when the engine starts)
     SLOT_PREFIX_MIN = 512   # a held prefix shorter than this is not worth unbalancing the pipeline's groups
@@ -7657,22 +9737,45 @@ class StrataEngine:
     BRANCH_BOUNDARY_MIN = 8192   # the engine's message-boundary checkpoint (STRATA_CACHE_MESSAGE_BOUNDARY) starts at this many tokens
     TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
 
+    _TURN_CACHE_REF_KEY = "__strata_ref_lcp__"
+
     def _slot_agree(self, b: int, prompt: list[int], agreed: dict) -> int:
-        """How many leading tokens slot b's held stream and the prompt share (slice compares: streams reach 100k
-        tokens); `agreed` keeps the answers of one decision."""
+        """How many leading tokens slot b's held stream and the prompt share; `agreed` keeps the answers
+        of one decision."""
         if b not in agreed:
-            h = self.slot_held[b]
-            lo, hi = 0, min(len(h), len(prompt))
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if h[:mid] == prompt[:mid]:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            agreed[b] = lo
+            agreed[b] = self._lcp_len(self.slot_held[b], prompt)
         return agreed[b]
 
-    def _slot_prefix(self, b: int, prompt: list[int], agreed: dict) -> int:
+    def _slot_agree_cached(self, b: int, prompt: list[int], agreed: dict, _turn_cache: dict | None) -> int:
+        """Exact `_slot_agree` accelerated by a single-`_coalesce()` reference LCP table when present."""
+        if b in agreed:
+            return agreed[b]
+        if _turn_cache is not None:
+            ref_state = _turn_cache.get(self._TURN_CACHE_REF_KEY)
+            if ref_state is not None:
+                ref_prompt, ref_len, ref_slots, ref_prompts = ref_state
+                p_rec = ref_prompts.get(id(prompt))
+                if p_rec is not None and p_rec[0] is prompt and len(ref_prompt) == ref_len:
+                    d = p_rec[1]
+                    h = self.slot_held[b]
+                    s_rec = ref_slots.get(b)
+                    if s_rec is not None and s_rec[0] is h and s_rec[1] == len(h):
+                        a = s_rec[2]
+                    else:
+                        a = self._lcp_len(ref_prompt, h)
+                        ref_slots[b] = (h, len(h), a)
+                    if d != a:
+                        val = a if a < d else d
+                        agreed[b] = val
+                        return val
+                    if a > 0:
+                        lim = min(len(h), len(prompt))
+                        val = a if (a >= lim or h[a] != prompt[a]) else self._lcp_len_seq(h, prompt, lim, start=a)
+                        agreed[b] = val
+                        return val
+        return self._slot_agree(b, prompt, agreed)
+
+    def _slot_prefix(self, b: int, prompt: list[int], agreed: dict, _turn_cache: dict | None = None) -> int:
         """What of `prompt` slot b's cache serves (the caller holds slot_cv): the slot's whole held stream (the prompt
         and what it decoded) when this prompt continues it, else its turn checkpoint - the engine takes one at the
         last <|im_start|> of a prompt (the next request of the chat renders the history again, but not the reply it
@@ -7682,17 +9785,31 @@ class StrataEngine:
         h = self.slot_held[b]
         if not h:
             return 0
-        if len(h) < len(prompt) and prompt[:len(h)] == h:
-            return len(h)
+        lh = len(h)
+        if lh < len(prompt):
+            if b in agreed:
+                if agreed[b] == lh:
+                    return lh
+            elif h[-1] == prompt[lh - 1] and h[0] == prompt[0] and prompt[:lh] == h:
+                agreed[b] = lh
+                return lh
         turn_id = self.TURN_ID
-        last = -1
-        for idx in range(len(h) - 1, -1, -1):
-            if h[idx] == turn_id:
-                last = idx
-                break
+        entry = _turn_cache.get(b) if _turn_cache is not None else None
+        if entry is not None and entry[0] is h and entry[1] == len(h):
+            last = entry[2]
+            branch_turns = entry[3]
+        else:
+            last = -1
+            for idx in range(len(h) - 1, -1, -1):
+                if h[idx] == turn_id:
+                    last = idx
+                    break
+            branch_turns = None
+            if _turn_cache is not None:
+                _turn_cache[b] = (h, len(h), last, None)
         if last < 0:
             return 0
-        lo = self._slot_agree(b, prompt, agreed)
+        lo = self._slot_agree_cached(b, prompt, agreed, _turn_cache)
         if 0 < last < len(prompt) and last <= lo:
             return last
         # a branch: the same history with the last question replaced agrees with the held stream only up to an
@@ -7702,21 +9819,29 @@ class StrataEngine:
         i = min(lo, len(prompt) - 1, last - 1)
         if i < self.BRANCH_BOUNDARY_MIN:
             return 0
-        found_branch = -1
-        for idx in range(i, self.BRANCH_BOUNDARY_MIN - 1, -1):
-            if h[idx] == turn_id:
-                found_branch = idx
-                break
+        if _turn_cache is not None:
+            if branch_turns is None:
+                branch_turns = [idx for idx in range(self.BRANCH_BOUNDARY_MIN, last) if h[idx] == turn_id]
+                _turn_cache[b] = (h, len(h), last, branch_turns)
+            pos = bisect.bisect_right(branch_turns, i) - 1
+            found_branch = branch_turns[pos] if pos >= 0 else -1
+        else:
+            found_branch = -1
+            for idx in range(i, self.BRANCH_BOUNDARY_MIN - 1, -1):
+                if h[idx] == turn_id:
+                    found_branch = idx
+                    break
         if found_branch < 0:
             return 0
         i = found_branch
         # a boundary every other held conversation shares as well (the system prompt and tools of one client) says
         # nothing about whose it is: the old order (an empty slot, then the least recent one) keeps all chats
-        if not any(self._slot_agree(c, prompt, agreed) < i for c in range(self.batch) if c != b and self.slot_held[c]):
+        if not any(self._slot_agree_cached(c, prompt, agreed, _turn_cache) < i
+                   for c in range(self.batch) if c != b and self.slot_held[c]):
             return 0
         return i
 
-    def pick_slot(self, prompt: list[int]) -> int | None:
+    def pick_slot(self, prompt: list[int], _turn_cache: dict | None = None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
@@ -7735,10 +9860,21 @@ class StrataEngine:
                 return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
             return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
         agreed = {}
-        held_prefix = lambda b: self._slot_prefix(b, prompt, agreed)
-        best = max(free, key=held_prefix)
+        best = free[0]
+        if _turn_cache is None:
+            best_pfx = self._slot_prefix(best, prompt, agreed)
+            for b in free[1:]:
+                pfx = self._slot_prefix(b, prompt, agreed)
+                if pfx > best_pfx:
+                    best, best_pfx = b, pfx
+        else:
+            best_pfx = self._slot_prefix(best, prompt, agreed, _turn_cache=_turn_cache)
+            for b in free[1:]:
+                pfx = self._slot_prefix(b, prompt, agreed, _turn_cache=_turn_cache)
+                if pfx > best_pfx:
+                    best, best_pfx = b, pfx
         # without --batch-groups a held prefix of any length is taken, as before
-        if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
+        if best_pfx >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
             return best
         # with --batch-groups: the group with the fewest busy slots first, so the requests spread over the
         # pipeline's stages (two requests in one group leave the other stage idle); then empty, then least recent
@@ -7784,7 +9920,8 @@ class StrataEngine:
             return [dict(solo_live, slot=0)]
         return [{"slot": 0, "state": "idle", "held_tokens": 0}]
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False,
+                 commit_end=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
@@ -7802,13 +9939,14 @@ class StrataEngine:
             with self._exclusive_control():
                 yield from self._generate_solo(ids, max_new, sampling, cancel,
                                                embeddings=embeddings, prefill_only=prefill_only,
-                                               ephemeral=ephemeral)
+                                               ephemeral=ephemeral, commit_end=commit_end)
             return
         yield from self._generate_solo(ids, max_new, sampling, cancel,
                                        embeddings=embeddings, prefill_only=prefill_only,
-                                       ephemeral=ephemeral)
+                                       ephemeral=ephemeral, commit_end=commit_end)
 
-    def _generate_solo(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
+    def _generate_solo(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False,
+                       commit_end=False):
         hy4 = getattr(self, "hy4_engine", False)
         split = getattr(self, "split_engine", False)
         raw_gspec = None if prefill_only else (sampling or {}).get(GRAMMAR_SPEC_KEY)
@@ -7854,7 +9992,7 @@ class StrataEngine:
             emitted = False
             sub = self._generate_solo_once(ids, max_new, sampling, cancel,
                                            embeddings=embeddings, prefill_only=prefill_only,
-                                           ephemeral=ephemeral)
+                                           ephemeral=ephemeral, commit_end=commit_end)
             try:
                 for item in sub:
                     if item is not None:
@@ -7891,7 +10029,8 @@ class StrataEngine:
             finally:
                 sub.close()
 
-    def _generate_solo_once(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
+    def _generate_solo_once(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False,
+                            commit_end=False):
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         lines_q, wlock, stop_line = self.lines, getattr(self, "wlock", None), "STOP\n"
@@ -7910,12 +10049,16 @@ class StrataEngine:
         sk_kw = {"hy4": hy4, "split": split}
         if getattr(self, "exact_top_k", False):
             sk_kw["exact_top_k"] = True
-        keys = (self.sampling_keys(
-                    {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
-                    **sk_kw)
-                + ("" if hy4 else self.turn_key(ids))
-                + ("" if embeddings else self.prefix_key(sampling, ids))
-                + ("" if embeddings else self.extra_marks_key(sampling, ids)))
+        keys = self.sampling_keys(
+            {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
+            **sk_kw)
+        if getattr(getattr(cancel, "_strata_decision", None), "field", None) is None:
+            keys += "" if hy4 else self.turn_key(ids)
+            keys += "" if embeddings else self.prefix_key(sampling, ids)
+            keys += "" if embeddings else self.extra_marks_key(sampling, ids)
+        if getattr(cancel, "_strata_decision", None) is not None:
+            keys += cancel._strata_decision.wire()
+        keys += self.req_id_key(cancel)
         self._note_cvec(0 if " cvec=0" in keys else 1)
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
@@ -7927,7 +10070,12 @@ class StrataEngine:
                 if (ephemeral and (getattr(self, "info", None) or {}).get("ephemeral_prefill") in (1, True, "1"))
                 else ""
             )
-            self._send_gen("GEN", 0, " prefill=1" + eph_key + keys, ids, proc0=proc0, via_send=False)
+            commit_key = (
+                " commit_end=1"
+                if (commit_end and (getattr(self, "info", None) or {}).get("prefill_commit_end") in (1, True, "1"))
+                else ""
+            )
+            self._send_gen("GEN", 0, " prefill=1" + eph_key + commit_key + keys, ids, proc0=proc0, via_send=False)
         else:
             self._send_gen("GEN", int(max_new), keys, ids, embeddings=embeddings, proc0=proc0, via_send=False)   # (a bad id stays the request's own ValueError)
         done = False
@@ -7961,7 +10109,8 @@ class StrataEngine:
         silence_grace_used = 0.0
         last_silence_act = self._activity() if allow > 0 else None
         tracker = getattr(cancel, "_strata_progress", None)
-        solo_live = {
+        hide_solo_live = bool(prefill_only and commit_end)
+        solo_live = None if hide_solo_live else {
             "slot": 0, "request_id": getattr(cancel, "_strata_request_id", None),
             "state": "reading", "prefill_started": True,
             "prompt_tokens": len(ids), "prompt_total": len(ids),
@@ -7970,7 +10119,8 @@ class StrataEngine:
         }
         if cancel is not None:
             cancel._strata_send_clean_stop = send_stop
-        self._solo_live = solo_live
+        if not hide_solo_live:
+            self._solo_live = solo_live
         try:
             while True:
                 wait = 10.0
@@ -8028,6 +10178,9 @@ class StrataEngine:
                     last_silence_act = self._activity()
                 if stall_state:
                     stall_state.clear()
+                if line.startswith("DS ") and getattr(cancel, "_strata_decision", None) is not None:
+                    cancel._strata_decision.accept(line)
+                    continue
                 if line.startswith("T "):
                     solo_phase = "decode"
                     if tracker is not None:
@@ -8706,7 +10859,7 @@ class Vision:
         in 1 to 2 s."""
         return cfg.get("elastic") is True or ("elastic" not in cfg and not cfg.get("gpu"))
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False, *, allow_win8g_default: bool = True):
         args = self.reader_args(cfg)
         self.max_size = self.max_size_of(cfg.get("max_size"))   # opt-in: pictures larger than this box are scaled down
         self.dir = self.work_dir()
@@ -8728,15 +10881,42 @@ class Vision:
         self.proc = None
         self.stopped = True
         self.lock = threading.Lock()
+        self._start_lock = threading.Lock()
+        self._ready_event = threading.Event()
+        self._ready_event.set()
+        self._start_error: BaseException | None = None
+        self._start_aborted = False
+        self._start_thread: threading.Thread | None = None
+        self._stop_event: threading.Event | None = None
+        self._closed = False
+        self.frame_store = vision_preencode.FrameStore()
         self.cache: dict[str, tuple[Path, int]] = {}
         self.meta_cache: collections.OrderedDict[str, tuple[int, int, int]] = collections.OrderedDict()
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
+        self._vision_cfg = dict(cfg)
+        self._vision_env = env
         self.max_tokens = self.token_limit(cfg)
         self.on_cpu = not cfg.get("gpu")
         self.elastic = self.elastic_of(cfg)
-        self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
+        self.elastic_mib, probed_win8g = self._elastic_ask_mib_with_tier(
+            cfg, self.max_tokens, env=env, allow_win8g_default=allow_win8g_default
+        )
+        exe_name = re.split(r"[\\/:]", str(cfg.get("exe") or ""))[-1].lower()
+        fh_env = _parse_tri_bool_env("STRATA_VISION_CUDA_FAST_HANDOFF", _effective_env(cfg, env))
+        if (
+            fh_env is None
+            and allow_win8g_default
+            and self.elastic
+            and cfg.get("gpu") is True
+            and exe_name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+        ):
+            self._cuda_fast_handoff_default = bool(
+                probed_win8g if probed_win8g is not None else _is_win_sm120_8g_wddm_gpu(cfg, env)
+            )
+        else:
+            self._cuda_fast_handoff_default = False
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         self.elastic_release_after_encode = cfg.get("elastic_release_after_encode") is True
         if not lazy and not self.elastic:
@@ -8748,17 +10928,81 @@ class Vision:
     DEFAULT_MAX_TOKENS = {"gpu": 1024, "cpu": 300}
 
     @staticmethod
-    def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
-        """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one,
-        1,024 MiB on macOS (Metal mmproj-Q8_0 takes ~311-782 MiB, avoiding ~1.2 GiB of unnecessary expert eviction on
-        16/24 GB Macs), else the reader's need at its image limit (strata_control/reader_room.py; 0 = no limit counts
-        as 16,384), never below 2,048.  At the default limit of 1,024 tokens that is 2,048 (1,024 on macOS); at 16,384
-        it is 3,674 (a 2,048 ask left the encoder out of memory for one large picture on an RTX A6000)."""
+    def _elastic_ask_mib_with_tier(
+        cfg: dict, max_tokens: int, *, env: dict | None = None, allow_win8g_default: bool = True
+    ) -> tuple[int, bool | None]:
+        """Compute `(elastic_mib, probed_win8g)` with at most one nvidia-smi probe."""
         if cfg.get("elastic_mib"):
-            return int(cfg["elastic_mib"])
+            return int(cfg["elastic_mib"]), None
         if sys.platform == "darwin":
-            return 1024
-        return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
+            mmproj = cfg.get("mmproj")
+            try:
+                mm_bytes = os.path.getsize(mmproj) if mmproj else 0
+            except (OSError, TypeError):
+                mm_bytes = 0
+            if mm_bytes <= 0:
+                return 1024, None
+            mm_mib = math.ceil(mm_bytes / (1 << 20))
+            eff_tokens = 16384 if max_tokens <= 0 else int(max_tokens)
+            extra_mib = max(0, math.ceil((eff_tokens - 1024) / 1024.0)) * 128
+            need = mm_mib + 320 + extra_mib
+            rounded = ((need + 63) // 64) * 64
+            return max(1024, rounded), None
+        win8g: bool | None = None
+        if cfg.get("gpu") is True:
+            eff_env = _effective_env(cfg, env)
+            exe_name = re.split(r"[\\/:]", str(cfg.get("exe") or ""))[-1].lower()
+            q8_expand = _env_lookup("STRATA_VIT_Q8_EXPAND", eff_env) not in (None, "", "0")
+            if not q8_expand and exe_name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe"):
+                mmproj = cfg.get("mmproj")
+                try:
+                    mm_bytes = os.path.getsize(mmproj) if mmproj else 0
+                except (OSError, TypeError):
+                    mm_bytes = 0
+                mm_mib = math.ceil(mm_bytes / (1 << 20)) if mm_bytes > 0 else 0
+                if mm_mib >= 512:
+                    ov = _parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", eff_env)
+                    if ov is True:
+                        budget_on = True
+                    elif ov is None and allow_win8g_default:
+                        win8g = _is_win_sm120_8g_wddm_gpu(cfg, env)
+                        budget_on = win8g
+                    else:
+                        budget_on = False
+                    if budget_on:
+                        eff_tokens = 16384 if max_tokens <= 0 else int(max_tokens)
+                        # Measured on CUDA (BF16 861 MiB -> 1,702 MiB @ 1024 tok; Q8_0 586 MiB -> 1,498 MiB @ 1024 tok):
+                        # weights + ~680 MiB CUDA ctx/cuBLAS + ~200 MiB base work buffers + 80 MiB per extra 1K tokens
+                        # (without the dead 1 GiB score buffer when STRATA_VIT_CUDA_FAST is active; otherwise keep legacy cap).
+                        fov = _parse_tri_bool_env("STRATA_VIT_CUDA_FAST", eff_env)
+                        if fov is not None:
+                            fast_vit = fov
+                        elif allow_win8g_default:
+                            if win8g is None:
+                                win8g = _cuda_vit_fast_enabled(cfg, env)
+                            fast_vit = win8g
+                        else:
+                            fast_vit = False
+                        extra_per_1k = 80 if fast_vit else 96
+                        extra_mib = max(0, math.ceil((eff_tokens - 1024) / 1024.0)) * extra_per_1k
+                        if not fast_vit and eff_tokens > 4096:
+                            extra_mib += 1024
+                        need = mm_mib + 680 + 200 + extra_mib
+                        rounded = ((need + 63) // 64) * 64
+                        cap = max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
+                        return min(cap, max(1536, rounded)), win8g
+        return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens))), win8g
+
+    @staticmethod
+    def elastic_ask_mib(cfg: dict, max_tokens: int, *, env: dict | None = None, allow_win8g_default: bool = True) -> int:
+        """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one,
+        a mmproj-size-aware budget on macOS (floor 1,024 MiB so <=700 MiB Q8_0 projectors stay at 1,024 MiB while
+        larger BF16 projectors such as Qwen4's 902.8 MB mmproj get 1,216 MiB at 1,024 tokens / 1,344 MiB at 2,048
+        tokens, rounded up to 64 MiB), else the reader's need at its image limit (strata_control/reader_room.py; 0 = no
+        limit counts as 16,384), never below 2,048."""
+        return Vision._elastic_ask_mib_with_tier(
+            cfg, max_tokens, env=env, allow_win8g_default=allow_win8g_default
+        )[0]
 
     @staticmethod
     def token_limit(cfg: dict) -> int:
@@ -8783,6 +11027,8 @@ class Vision:
             args += ["--max-tokens", str(limit)]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
             args += ["--min-tokens", str(cfg["min_tokens"])]
+        if cfg.get("gpu") and cfg.get("fast_warmup") is True:
+            args.append("--fast-warmup")
         return args
 
     def _ensure_dir(self) -> bool:
@@ -8799,41 +11045,238 @@ class Vision:
             return True
         return False
 
-    def _start(self):
+    def _ensure_async_state(self) -> None:
+        """Lazily populate async startup attributes so Vision.__new__(Vision) test instances stay safe."""
+        d = self.__dict__
+        if "_start_lock" not in d:
+            d["_start_lock"] = threading.Lock()
+        if "_ready_event" not in d:
+            ev = threading.Event()
+            ev.set()
+            d["_ready_event"] = ev
+        if "_start_error" not in d:
+            d["_start_error"] = None
+        if "_start_aborted" not in d:
+            d["_start_aborted"] = False
+        if "_start_thread" not in d:
+            d["_start_thread"] = None
+        if "_stop_event" not in d:
+            d["_stop_event"] = None
+        if "_closed" not in d:
+            d["_closed"] = False
+
+    @staticmethod
+    def _aborted(stop_ev: threading.Event | None) -> bool:
+        return stop_ev is not None and stop_ev.is_set()
+
+    @staticmethod
+    def _invoke_with_stop_ev(fn, stop_ev: threading.Event | None):
+        """Pass stop_ev when the target accepts it; keep 0-arg test stubs working cleanly."""
+        if stop_ev is None:
+            return fn()
+        code = getattr(fn, "__code__", None)
+        if code is not None and ("stop_ev" in code.co_varnames or (code.co_flags & 0x08)):
+            return fn(stop_ev=stop_ev)
+        return fn()
+
+    @staticmethod
+    def _kill_proc(proc, timeout: float = 5.0) -> None:
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def _stop_async_start(self, *, mark_closed: bool) -> None:
+        """Cancel any in-flight async start via its per-attempt stop_ev and join its thread."""
+        lock = getattr(self, "_start_lock", None)
+        th = None
+        in_flight = False
+        proc_kill = None
+        old_ready = None
+        if lock is not None:
+            with lock:
+                if mark_closed:
+                    self._closed = True
+                stop_ev = getattr(self, "_stop_event", None)
+                if stop_ev is not None:
+                    stop_ev.set()
+                th = getattr(self, "_start_thread", None)
+                old_ready = getattr(self, "_ready_event", None)
+                in_flight = th is not None and th.is_alive() and th is not threading.current_thread()
+                was_starting = old_ready is not None and not old_ready.is_set()
+                if in_flight and was_starting:
+                    self._start_aborted = True
+                    proc_kill = self.proc
+                elif in_flight:
+                    proc_kill = self.proc
+        else:
+            if mark_closed:
+                self._closed = True
+            stop_ev = getattr(self, "_stop_event", None)
+            if stop_ev is not None:
+                stop_ev.set()
+        if proc_kill is not None:
+            try:
+                proc_kill.kill()
+            except OSError:
+                pass
+        if in_flight and th is not None:
+            th.join(timeout=5.0)
+            if old_ready is not None:
+                old_ready.set()
+
+    def is_starting(self) -> bool:
+        """True iff a background Vision startup thread is currently in flight."""
+        ev = getattr(self, "_ready_event", None)
+        th = getattr(self, "_start_thread", None)
+        return ev is not None and not ev.is_set() and th is not None and th.is_alive()
+
+    def start_async(self) -> None:
+        """Launch a non-elastic reader on a background daemon thread (idempotent)."""
+        self._ensure_async_state()
+        with self._start_lock:
+            if self._closed or self.alive() or self.is_starting():
+                return
+            stop_ev = threading.Event()
+            ready_ev = threading.Event()
+            self._stop_event = stop_ev
+            self._ready_event = ready_ev
+            self._start_error = None
+            self._start_aborted = False
+            t = threading.Thread(
+                target=self._run_async_start,
+                args=(stop_ev, ready_ev),
+                daemon=True,
+                name="strata-vision-start",
+            )
+            self._start_thread = t
+            t.start()
+
+    def _run_async_start(self, stop_ev: threading.Event, ready_ev: threading.Event) -> None:
+        prof = startup_prof_enabled()
+        t0 = time.perf_counter() if prof else 0.0
+        aborted = False
+        err: BaseException | None = None
+        try:
+            if stop_ev.is_set():
+                aborted = True
+                return
+            self._invoke_with_stop_ev(self._start, stop_ev)
+            if stop_ev.is_set():
+                aborted = True
+        except BaseException as e:  # noqa: BLE001 - capture any startup error for waiting image requests
+            if stop_ev.is_set():
+                aborted = True
+            else:
+                err = e
+                print(f"[strata] the vision encoder failed to start in the background: {e}", flush=True)
+        finally:
+            try:
+                with self._start_lock:
+                    if self._stop_event is stop_ev:
+                        if aborted:
+                            self._start_aborted = True
+                        elif err is not None:
+                            self._start_error = err
+                if prof:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    ok = (not aborted) and (err is None) and self.alive()
+                    print(
+                        f"[strata-startup-prof] vision_async_ready_ms={elapsed_ms:.1f} "
+                        f"on_cpu={int(bool(getattr(self, 'on_cpu', False)))} ok={int(ok)}",
+                        file=sys.stderr, flush=True,
+                    )
+            finally:
+                ready_ev.set()
+
+    def wait_ready(self, cancel=None) -> None:
+        """Wait for any in-flight background startup; raises ClientGone on cancel, RuntimeError on start failure,
+        or EngineDied if startup was aborted by close()/unload()."""
+        ev = getattr(self, "_ready_event", None)
+        if ev is not None:
+            while not ev.is_set():
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                ev.wait(timeout=0.05)
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+        err = getattr(self, "_start_error", None)
+        if err is not None and not self.alive():
+            raise RuntimeError(f"the image encoder failed to start: {err}") from err
+        if getattr(self, "_start_aborted", False) and not self.alive():
+            raise EngineDied("picture reader closed while starting")
+
+    def _start(self, stop_ev: threading.Event | None = None):
         """Start the reader.  When a GPU reader that has a CPU reader to fall back on does not start (the GPU runtime does not
         load, the card is not in its build, the card is busy), the CPU reader is started instead, for good, with one log line
         and no question."""
         try:
-            self._start_gpu_reader()
+            self._invoke_with_stop_ev(self._start_gpu_reader, stop_ev)
         except (RuntimeError, OSError) as e:
+            if self._aborted(stop_ev):
+                raise
             fallback = getattr(self, "fallback", None)
             if fallback is None:
                 raise
             why = " ".join(str(e).split())[:240]
             again = " until it is idle" if getattr(self, "elastic", False) else ""
-            self.cpu_note = self.no_room_note(e.room) if isinstance(e, VisionNoRoom) else self.not_started_note()
+            note = self.no_room_note(e.room) if isinstance(e, VisionNoRoom) else self.not_started_note()
+            lock = getattr(self, "_start_lock", None) or contextlib.nullcontext()
+            with lock:
+                if self._aborted(stop_ev) or (stop_ev is not None and getattr(self, "_stop_event", None) is not stop_ev):
+                    raise
+                fallback = getattr(self, "fallback", None)
+                if fallback is None:
+                    raise
+                self.cpu_note = note
+                self.spawn, self.fallback, self.on_cpu = fallback, None, True
             print(f"[strata] the GPU picture reader did not start ({why}); pictures are read on the CPU{again}", flush=True)
-            self.spawn, self.fallback, self.on_cpu = fallback, None, True
-            self._start_reader()
+            self._invoke_with_stop_ev(self._start_reader, stop_ev)
 
-    def _start_gpu_reader(self):
+    def _start_gpu_reader(self, stop_ev: threading.Event | None = None):
         """`_start_reader`, tried again when the start failed in the GPU context itself on a Linux Arm machine with shared memory (DGX Spark; see
         vision_reader.retry_gpu_start): a new spawn may start while less than CONTEXT_RETRY_BUDGET_S have passed since the first one started, at most CONTEXT_RETRIES
         times, CONTEXT_RETRY_WAIT_S apart.  Every other start, and the last failure, are `_start_reader`'s as before (the CPU reader follows in `_start`).
         STRATA_VIT_PROF=1 (the reader's diagnostic switch) prints the retry count and the time of a start that needed one."""
-        args, log, _env = self.spawn
+        args, log, env = self.spawn
         retries = 0
+        tried_no_fast_warmup = False
         first = time.monotonic()                      # the first spawn's start: a new spawn may start only within vision_reader.CONTEXT_RETRY_BUDGET_S of it
         prof = bool(os.environ.get("STRATA_VIT_PROF"))
         while True:
+            if self._aborted(stop_ev):
+                raise RuntimeError("the vision encoder is closing")
+            args, log, env = self.spawn
             since = vision_log_size(log)
             try:
-                res = self._start_reader()
+                res = self._invoke_with_stop_ev(self._start_reader, stop_ev)
                 if prof and retries:
                     print(f"vit-prof: GPU reader started after {retries} retries, {time.monotonic() - first:.2f} s", flush=True)
                 return res
             except (RuntimeError, OSError) as e:
+                if self._aborted(stop_ev):
+                    raise
                 text = str(e) + chr(10) + vision_log_tail(log, since=since)
+                if (not tried_no_fast_warmup and "--fast-warmup" in args
+                        and "unknown argument --fast-warmup" in text):
+                    tried_no_fast_warmup = True
+                    new_spawn = ([a for a in args if a != "--fast-warmup"], log, env)
+                    lock = getattr(self, "_start_lock", None) or contextlib.nullcontext()
+                    with lock:
+                        if self._aborted(stop_ev) or (stop_ev is not None and getattr(self, "_stop_event", None) is not stop_ev):
+                            raise RuntimeError("the vision encoder is closing")
+                        if getattr(self, "gpu_spawn", None) == self.spawn:
+                            self.gpu_spawn = new_spawn
+                        self.spawn = new_spawn
+                    print("[strata] images: reader does not support --fast-warmup; retrying GPU start without it",
+                          flush=True)
+                    continue
                 if not vision_reader.retry_gpu_start(linux=sys.platform.startswith("linux"), arm=platform.machine().lower() in ("aarch64", "arm64"),
                                                      hip="hip" in Path(str(args[0])).name.lower(), text=text, retries_done=retries,
                                                      next_start_s=time.monotonic() - first + vision_reader.CONTEXT_RETRY_WAIT_S):
@@ -8841,7 +11284,11 @@ class Vision:
                         print(f"vit-prof: GPU reader did not start after {retries} retries, {time.monotonic() - first:.2f} s", flush=True)
                     raise
                 retries += 1
-                time.sleep(vision_reader.CONTEXT_RETRY_WAIT_S)
+                if stop_ev is not None:
+                    if stop_ev.wait(vision_reader.CONTEXT_RETRY_WAIT_S):
+                        raise RuntimeError("the vision encoder is closing")
+                else:
+                    time.sleep(vision_reader.CONTEXT_RETRY_WAIT_S)
 
     def no_room_note(self, room) -> str:
         """The sentence for the person when the card had no room for the reader and the processor reads instead: which card (as nvidia-smi numbers it), what
@@ -8871,44 +11318,76 @@ class Vision:
         self.spawn, self.fallback, self.on_cpu = self.fallback, None, True
         return True
 
-    def _start_reader(self):
+    def _start_reader(self, stop_ev: threading.Event | None = None):
+        if self._aborted(stop_ev):
+            raise RuntimeError("the vision encoder is closing")
         args, log, env = self.spawn
         self._ensure_dir()
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         since = vision_log_size(log)                      # this start's own lines of a log that earlier starts wrote to as well
-        self.proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                          env=env, cwd=self.dir)
+        proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                     env=env, cwd=self.dir)
+        lock = getattr(self, "_start_lock", None) or contextlib.nullcontext()
+        with lock:
+            if self._aborted(stop_ev) or (stop_ev is not None and getattr(self, "_stop_event", None) is not stop_ev):
+                stale = True
+            else:
+                self.proc = proc
+                stale = False
+        if stale:
+            self._kill_proc(proc, timeout=5.0)
+            raise RuntimeError("the vision encoder is closing")
         strays: list[str] = []
         try:
-            line = self._await_ready(VISION_READY_S, strays)
+            line = self._await_ready(VISION_READY_S, strays, proc=proc, stop_ev=stop_ev)
         except RuntimeError as e:                       # silent for VISION_READY_S: it was ended, and it is not left half-started
-            self.proc, self.stopped = None, True
+            with lock:
+                if self.proc is proc:
+                    self.proc = None
+                    self.stopped = True
+            if self._aborted(stop_ev):
+                self._kill_proc(proc, timeout=5.0)
+                raise RuntimeError("the vision encoder is closing") from None
             if VISION_READY_S:
                 raise RuntimeError(vision_start_error("", log, waited=VISION_READY_S, strays=strays, since=since)) from None
             raise RuntimeError(str(e)) from None
         if not line.startswith("READY"):
-            proc, self.proc = self.proc, None
-            self.stopped = True
+            with lock:
+                if self.proc is proc:
+                    self.proc = None
+                    self.stopped = True
             code = proc.poll() if hasattr(proc, "poll") else None   # an encoder that died by itself has its status already
-            try:
-                proc.kill()
-                proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            self._kill_proc(proc, timeout=5.0)
+            if self._aborted(stop_ev):
+                raise RuntimeError("the vision encoder is closing")
             if code is None:
                 code = getattr(proc, "returncode", None)
             message = vision_start_error(line, log, code, strays=strays, since=since)
             room = reader_room.find((line + chr(10) + chr(10).join(strays) + chr(10) + vision_log_tail(log, since=since)).splitlines())
             raise (VisionNoRoom(message, room) if room else RuntimeError(message))
-        self.stopped = False
         # "READY <n_embd> <reader>": the reader that runs (own: PolyStrata's; an older strata-vision says only "READY <n_embd>", or "mtmd" for llama.cpp's).
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
-        self.reader = words[2] if len(words) > 2 else None
-        self.caps = set(words[3:])
-        self.supports_shm = ("shm=1" in self.caps) and shm_enabled() and shm_available()
-        if self.supports_shm:
+        reader = words[2] if len(words) > 2 else None
+        caps = set(words[3:])
+        supports_shm = ("shm=1" in caps) and shm_enabled() and shm_available()
+        with lock:
+            if self._aborted(stop_ev) or (stop_ev is not None and getattr(self, "_stop_event", None) is not stop_ev):
+                if self.proc is proc:
+                    self.proc = None
+                    self.stopped = True
+                aborted_now = True
+            else:
+                self.stopped = False
+                self.reader = reader
+                self.caps = caps
+                self.supports_shm = supports_shm
+                aborted_now = False
+        if aborted_now:
+            self._kill_proc(proc, timeout=5.0)
+            raise RuntimeError("the vision encoder is closing")
+        if supports_shm:
             sweep_orphan_linux_shm()
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
@@ -8917,14 +11396,16 @@ class Vision:
     #: lines kept from a reader's output before its answer (and written to the log): enough to see what it said, not a flood
     STRAY_KEEP = 20
 
-    def _await_ready(self, timeout: float | None, strays: list) -> str:
+    def _await_ready(self, timeout: float | None, strays: list, *, proc=None,
+                     stop_ev: threading.Event | None = None) -> str:
         """The reader's answer to its start: "READY ..." or "ERR ..." (what strata-vision prints on stdout; everything else it says goes to stderr),
         or "" when it has ended.  Any other line on stdout is a stray line - a debugger a crashing reader started, a library's banner - and is not an
         answer: it is kept in `strays` (the last STRAY_KEEP), written to the log, and the wait goes on.  A reader that is only printing is never killed.
         The wait has ONE deadline of `timeout` s (None: for ever); on it the reader is killed and the read raises RuntimeError, as `_readline` does.  A
         reader whose process has ended while a debugger or a child still holds its pipe open counts as ended after READY_GRACE_S.  The thread that
         reads stops at the answer, so the encode answers that follow are never taken by it."""
-        proc = self.proc
+        if proc is None:
+            proc = self.proc
         got: queue.Queue = queue.Queue()
 
         def read():
@@ -8943,6 +11424,12 @@ class Vision:
         said = 0
         while True:
             now = time.monotonic()
+            if self._aborted(stop_ev):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                return ""
             if deadline is not None and now >= deadline:
                 try:
                     proc.kill()
@@ -8950,8 +11437,14 @@ class Vision:
                     pass
                 raise RuntimeError(f"the vision encoder did not start: it said nothing for {timeout:.0f} s")
             try:
-                line = got.get(timeout=0.25 if deadline is None else max(0.01, min(0.25, deadline - now)))
+                line = got.get(timeout=0.05 if deadline is None else max(0.01, min(0.05, deadline - now)))
             except queue.Empty:
+                if self._aborted(stop_ev):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    return ""
                 code = proc.poll() if hasattr(proc, "poll") else None
                 if code is not None:
                     ended_at = now if ended_at is None else ended_at
@@ -8991,11 +11484,20 @@ class Vision:
             raise RuntimeError(f"{what}: it said nothing for {timeout:.0f} s") from None
 
     def alive(self) -> bool:
-        return self.proc is not None and not self.stopped and self.proc.poll() is None
+        proc = self.proc
+        return proc is not None and not self.stopped and proc.poll() is None
 
     def unload(self):
         """Stop the encoder process (its VRAM or RAM goes back); the encoded images stay cached on disk."""
+        was_closed = getattr(self, "_closed", False)
+        self._stop_async_start(mark_closed=False)
         self.close()
+        lock = getattr(self, "_start_lock", None) or contextlib.nullcontext()
+        with lock:
+            if not was_closed and hasattr(self, "_closed"):
+                self._closed = False
+            if hasattr(self, "_start_error"):
+                self._start_error = None
         self.stopped = True
         if self.elastic and self.on_cpu:                # the next start tries the card again
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
@@ -9113,6 +11615,19 @@ class Vision:
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
+        self._ensure_async_state()
+        self._stop_async_start(mark_closed=False)
+        stop_ev = threading.Event()
+        ready_ev = threading.Event()
+        ready_ev.set()
+        with self._start_lock:
+            self._stop_event = stop_ev
+            self._ready_event = ready_ev
+            self._closed = False
+            self._start_error = None
+            self._start_aborted = False
+            old_proc, self.proc = self.proc, None
+            self.stopped = True
         in_shm = getattr(self, "_in_shm", None)
         self._in_shm = None
         if in_shm is not None:
@@ -9120,17 +11635,17 @@ class Vision:
                 in_shm.close()
             except OSError:
                 pass
-        if self.proc is not None:
+        if old_proc is not None:
             try:
-                self.proc.kill()
+                old_proc.kill()
             except OSError:
                 pass
-        self.proc = None
-        self.stopped = True
-        self._start()
+        self._invoke_with_stop_ev(self._start, stop_ev)
 
     @staticmethod
     def load(source: str) -> bytes:
+        if source.startswith("vision_shm://"):
+            raise ValueError("vision_shm requires an authenticated loopback request")
         if source.startswith("data:"):
             try:
                 return base64.b64decode(source.split(",", 1)[1])
@@ -9466,6 +11981,8 @@ class Vision:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
         make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
         had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures."""
+        if sources:
+            self.wait_ready(cancel=cancel)
         out: list[tuple[Path, int]] = []
         for src in sources:
             if cancel is not None and cancel.is_set():
@@ -9474,13 +11991,15 @@ class Vision:
         return out
 
     def encode_prepared(self, data: bytes, key: str, keep=(), held_shm: list | None = None,
-                        held_temps: list | None = None) -> tuple[Path | VisionShmEntry, int]:
+                        held_temps: list | None = None, cancel=None) -> tuple[Path | VisionShmEntry, int]:
         """Encode already-normalized bytes with precomputed 32-hex key."""
+        self.wait_ready(cancel=cancel)
         return self._encode_normalized(data, key, keep=keep, held_shm=held_shm, held_temps=held_temps)
 
     def encode(self, source: str | bytes, keep=()) -> tuple[Path | VisionShmEntry, int]:
         """-> (embeddings file or VisionShmEntry, number of image tokens).  `source`: what load() reads, or the
         image's bytes.  `keep`: objects/files the caller still needs (never evicted by this call)."""
+        self.wait_ready()
         raw = source if isinstance(source, bytes) else self.load(source)
         box = getattr(self, "max_size", None)
         data = self.normalize(raw, box) if box else self.normalize(raw)
@@ -9648,6 +12167,7 @@ class Vision:
                   "tokens' from the reader's log with the report", flush=True)
 
     def close(self):
+        self._stop_async_start(mark_closed=True)
         in_shm = getattr(self, "_in_shm", None)
         self._in_shm = None
         if in_shm is not None:
@@ -9655,9 +12175,11 @@ class Vision:
                 in_shm.close()
             except OSError:
                 pass
-        proc, self.proc = self.proc, None
-        if proc is None:
+        lock = getattr(self, "_start_lock", None) or contextlib.nullcontext()
+        with lock:
+            proc, self.proc = self.proc, None
             self.stopped = True
+        if proc is None:
             return
         try:
             proc.stdin.write("QUIT\n")
@@ -9672,7 +12194,6 @@ class Vision:
                 proc.wait(timeout=10)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        self.stopped = True
 
     def shutdown(self):
         """#914: close() for good: the server ends, so the encoder's directory (one ~10 MB .sve per image, on a tmpfs
@@ -9755,6 +12276,27 @@ def effective_shared_prefix_mib(cfg: dict, args: list[str] | None = None) -> int
     return 0
 
 
+class _DeferredTokenizer:
+    """Lazy proxy passed to start_model() while load_tokenizer() runs on a background thread.
+    Real start_model() skips inspecting it when tok is not needed before spawn so engine startup and
+    tokenizer load overlap fully; any caller that invokes a tokenizer method (such as test doubles
+    constructing MockEngine(tok)) transparently joins the background load on first attribute access."""
+
+    def __init__(self, resolve_fn):
+        object.__setattr__(self, "_resolve_fn", resolve_fn)
+        object.__setattr__(self, "_resolved", None)
+
+    def _get(self):
+        tok = object.__getattribute__(self, "_resolved")
+        if tok is None:
+            tok = object.__getattribute__(self, "_resolve_fn")()
+            object.__setattr__(self, "_resolved", tok)
+        return tok
+
+    def __getattr__(self, name: str):
+        return getattr(self._get(), name)
+
+
 def _is_poly_binary(cfg: dict, exe: str) -> bool:
     return poly_engine(cfg) or Path(str(exe or "")).stem.lower() in ("strata-poly", "strata-glm")
 
@@ -9762,7 +12304,7 @@ def _is_poly_binary(cfg: dict, exe: str) -> bool:
 def _is_qwen4_effort_config(cfg: dict, exe: str | None = None, tok=None) -> bool:
     """True when cfg/exe/tok identifies Qwen4-35B-A3B rather than Qwen3.8-Flash-Next (which shares GGUF
     arch 'qwen4exp' on the upstream `strata` engine with tok.pre == 'qwen35')."""
-    if getattr(tok, "pre", "") == "qwen4":
+    if tok is not None and not isinstance(tok, _DeferredTokenizer) and getattr(tok, "pre", "") == "qwen4":
         return True
     eff_exe = exe if exe is not None else str(cfg.get("exe") or "")
     if not _is_poly_binary(cfg, eff_exe):
@@ -9798,6 +12340,8 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     if pos == "start":
         return None
     if _is_poly_binary(cfg, exe):
+        return None
+    if tok is None:
         return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
@@ -10085,6 +12629,16 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if cfg.get("pool_uncached") is True and "--pool-uncached" not in args and "--no-pool-uncached" not in args:
             args.append("--pool-uncached")
         args += poly_basinkv_args(cfg, args)
+        if poly_state_arena_opted_in(cfg):
+            sa_vram, sa_unified = _poly_state_arena_budgets(cfg)
+            engine_exe_sa = exe or cfg.get("exe")
+            args += poly_state_arena_args(
+                cfg,
+                args,
+                vram_mib=sa_vram,
+                unified_ram_mib=sa_unified,
+                takes_flag=(lambda flag: engine_has_text(engine_exe_sa, flag.encode())) if engine_exe_sa else None,
+            )
         if cfg.get("_cli_prefill_cache_bias"):
             args = _strip_flag_with_val(args, "--prefill-cache-bias")
             bias_val = cfg.get("prefill_cache_bias")
@@ -10110,16 +12664,7 @@ def trace_events_args(args: list[str], exe: str | None = None, cfg: dict | None 
     """Opt-in lightweight engine trace control lines (TTRACE) via --trace-events, cfg["trace_events"], or STRATA_TRACE_EVENTS."""
     if "--trace-events" in args:
         return args
-    want = cfg.get("trace_events") if isinstance(cfg, dict) else None
-    if not isinstance(want, bool):
-        cfg_env = cfg.get("env") if isinstance(cfg, dict) else None
-        if isinstance(cfg_env, dict) and "STRATA_TRACE_EVENTS" in cfg_env:
-            val = cfg_env.get("STRATA_TRACE_EVENTS")
-            raw = "" if val is None else str(val).strip().lower()
-        else:
-            raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
-        want = raw in ("1", "true", "yes", "on")
-    if not want:
+    if not trace_env_audit.trace_events_enabled(cfg=cfg, environ=os.environ, args=args):
         return args
     if not exe or engine_has_text(exe, b"--trace-events") is not True:
         return args
@@ -10152,6 +12697,7 @@ QWEN4_GGUF_VRAM_RESERVE_MIB = 512
 QWEN4_RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"
 QWEN4_RAM_KEEP_MIN_GIB = 5
 QWEN4_RAM_KEEP_MAX_GIB = 8
+QWEN4_RAM_KEEP_LOW_RAM_GIB = 2
 QWEN4_RAM_KEEP_FLOOR_FLAG = "--conversation-cache-min-free-mib"
 QWEN4_RAM_OWN_FLAGS = (
     "--ram-keep-gib", "--resident-budget-gib", "--ram-experts-gb", "--ram-experts-mib",
@@ -10349,15 +12895,49 @@ def qwen4_with_windows_vram_rule(cfg: dict, args: list[str], *, windows: bool | 
     return out
 
 
+def _qwen4_effective_env(cfg: dict | None, env: dict | None) -> dict | None:
+    """Effective environment for Qwen4 RAM headroom lookup: explicit `env` overlays `cfg['env']`,
+    which overlays `os.environ` via `_env_lookup`."""
+    base = _effective_env(cfg, None)
+    if env is None:
+        return base
+    if base is None:
+        return env
+    return {**base, **env}
+
+
+def _qwen4_low_ram_opt_in(cfg: dict, eff_env: dict | None, *, ram_gib: float,
+                          windows: bool | None = None) -> bool:
+    """True when STRATA_CUDA_WIN8G_LOW_RAM=1 low-RAM Qwen4 headroom applies:
+    Windows, CUDA backend (or unspecified), host RAM >= 12 GiB, opt-in truthy, and autotune not off."""
+    if not (_qwen4_is_windows() if windows is None else windows):
+        return False
+    backend = str((cfg or {}).get("backend") or "").strip().lower()
+    if backend and backend != "cuda":
+        return False
+    try:
+        ram = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if ram < WIN_SM120_8G_LOW_RAM_MIN_HOST_RAM_GIB:
+        return False
+    return (
+        _parse_tri_bool_env("STRATA_CUDA_WIN8G_LOW_RAM", eff_env) is True
+        and not _cuda_autotune_off(eff_env)
+    )
+
+
 def qwen4_ram_keep_for(cfg: dict, args: list[str], *, ram_gib: float | None = None,
-                       windows: bool | None = None, discrete: bool | None = None) -> int:
+                       windows: bool | None = None, discrete: bool | None = None,
+                       env: dict | None = None) -> int:
     """GiB of host RAM to keep free for a Qwen4 start (#8413), or 0 when off / overridden by explicit RAM flags."""
     if not qwen4_memory_guard_on(cfg, windows=windows, discrete=discrete):
         return 0
     arg_strs = [str(a) for a in (args or [])]
     if any(f in arg_strs or any(a.startswith(f + "=") for a in arg_strs) for f in QWEN4_RAM_OWN_FLAGS):
         return 0
-    own = (cfg.get("env") or {}).get(QWEN4_RAM_KEEP_ENV, os.environ.get(QWEN4_RAM_KEEP_ENV))
+    eff_env = _qwen4_effective_env(cfg, env)
+    own = _env_lookup(QWEN4_RAM_KEEP_ENV, eff_env)
     if own is not None and str(own).strip() != "":
         try:
             return max(0, int(float(own)))
@@ -10365,7 +12945,10 @@ def qwen4_ram_keep_for(cfg: dict, args: list[str], *, ram_gib: float | None = No
             return 0
     if ram_gib is None:
         ram_gib = _qwen4_host_ram_gib()
-    return qwen4_ram_keep_gib(ram_gib)
+    keep = qwen4_ram_keep_gib(ram_gib)
+    if keep > 0 and _qwen4_low_ram_opt_in(cfg, eff_env, ram_gib=ram_gib, windows=windows):
+        keep = min(keep, QWEN4_RAM_KEEP_LOW_RAM_GIB)
+    return keep
 
 
 def qwen4_with_ram_keep_env(cfg: dict, args: list[str], env: dict, *, ram_gib: float | None = None,
@@ -10374,7 +12957,7 @@ def qwen4_with_ram_keep_env(cfg: dict, args: list[str], env: dict, *, ram_gib: f
     """Populate STRATA_RAM_KEEP_GIB in `env` for guarded Qwen4 starts when not already set."""
     if QWEN4_RAM_KEEP_ENV in env:
         return env
-    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete, env=env)
     if keep <= 0:
         return env
     if announce:
@@ -10384,14 +12967,21 @@ def qwen4_with_ram_keep_env(cfg: dict, args: list[str], env: dict, *, ram_gib: f
 
 
 def qwen4_ram_floor_args(cfg: dict, args: list[str], *, takes_flag=None, ram_gib: float | None = None,
-                         windows: bool | None = None, discrete: bool | None = None) -> list[str]:
+                         windows: bool | None = None, discrete: bool | None = None,
+                         env: dict | None = None) -> list[str]:
     """Append `--conversation-cache-min-free-mib N` matching the RAM headroom floor when unset."""
     flag = QWEN4_RAM_KEEP_FLOOR_FLAG
     arg_strs = [str(a) for a in (args or [])]
     if flag in arg_strs or any(a.startswith(flag + "=") for a in arg_strs):
         return args
-    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
-    if keep <= 0 or keep * 1024 <= 2560:
+    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete, env=env)
+    if keep <= 0:
+        return args
+    eff_env = _qwen4_effective_env(cfg, env)
+    resolved_ram = _qwen4_host_ram_gib() if ram_gib is None else ram_gib
+    low_ram_on = _qwen4_low_ram_opt_in(cfg, eff_env, ram_gib=resolved_ram, windows=windows)
+    min_emit_mib = QWEN4_RAM_KEEP_LOW_RAM_GIB * 1024 if low_ram_on else 2561
+    if keep * 1024 < min_emit_mib:
         return args
     if takes_flag is not None and takes_flag(flag) is False:
         return args
@@ -10615,6 +13205,53 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
 # src/core/arch_defaults.cpp, generate.cpp, metal window.cpp.  Nothing here sets them.)
 
 
+def shared_prefix_bind_token(cfg: dict) -> str | None:
+    """Deterministic prompt-render identity hash for shared-prefix disk files (strictly opt-in).
+
+    Only activates when STRATA_POLY_SHARED_PREFIX_BIND=auto is explicitly set (or cfg opts in via
+    "shared_prefix_bind": "auto") AND shared_prefix_dir is configured, keeping default child environment byte-identical.
+    """
+    if not poly_engine(cfg):
+        return None
+    try:
+        sp_dir = configured_shared_prefix_dir(cfg)
+    except ValueError:
+        return None
+    if not sp_dir:
+        return None
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        eff_pos = effective_effort_position(cfg)
+    except ValueError:
+        eff_pos = str(cfg.get("effort_position") or "start")
+    pt_raw = cfg.get("preserve_thinking")
+    eff_preserve = pt_raw if isinstance(pt_raw, bool) else bool(is_qwen4_cfg(cfg))
+    h.update(f"effort_position={eff_pos}\n".encode("utf-8"))
+    h.update(f"reasoning_effort={cfg.get('reasoning_effort') or ''}\n".encode("utf-8"))
+    h.update(f"preserve_thinking={int(eff_preserve)}\n".encode("utf-8"))
+    tok_dir = cfg.get("tokenizer")
+    tpl_path = None
+    if isinstance(tok_dir, str) and tok_dir:
+        cand = Path(tok_dir)
+        if not cand.is_absolute():
+            cand = Path(cfg.get("cwd") or ".") / cand
+        if (cand / "chat_template.jinja").is_file():
+            tpl_path = cand / "chat_template.jinja"
+    if tpl_path is None:
+        fallback = ROOT / "serve/chat_template.jinja"
+        if fallback.is_file():
+            tpl_path = fallback
+    if tpl_path is not None:
+        try:
+            h.update(b"template_sha256=")
+            h.update(hashlib.sha256(tpl_path.read_bytes()).hexdigest().encode("ascii"))
+            h.update(b"\n")
+        except OSError:
+            pass
+    return h.hexdigest()[:32]
+
+
 def child_env(cfg: dict, *, offline: bool = False) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -10640,6 +13277,17 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     if cfg.get("trace_events") is False:             # strata-poly also checks the environment directly
         env.pop("STRATA_TRACE_EVENTS", None)
     configure_conv_disk_env(env, cfg)                # opt-in async conversation disk-tier env vars (W1-E)
+    if env.get("STRATA_POLY_SHARED_PREFIX_BIND") == "auto" or (
+        "STRATA_POLY_SHARED_PREFIX_BIND" not in env and cfg.get("shared_prefix_bind") == "auto"
+    ):
+        sp_bind = shared_prefix_bind_token(cfg)
+        if sp_bind:
+            env["STRATA_POLY_SHARED_PREFIX_BIND"] = sp_bind
+        else:
+            env.pop("STRATA_POLY_SHARED_PREFIX_BIND", None)
+    if poly_engine(cfg) and poly_state_arena_opted_in(cfg) and not gpu_all_off(cfg):
+        sa_vram, sa_unified = _poly_state_arena_budgets(cfg)
+        configure_poly_state_arena_env(env, cfg, vram_mib=sa_vram, unified_ram_mib=sa_unified)
     if is_qwen4_cfg(cfg):                            # #8413: Windows Qwen4 keeps host RAM free (STRATA_RAM_KEEP_GIB)
         qwen4_with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
@@ -11078,6 +13726,7 @@ class Service:
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
+        self.env_audit: dict | None = None
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -11099,6 +13748,7 @@ class Service:
         self.pin_idle_cond = threading.Condition(self.status_lock)
         self._vision_quiescing = False
         self._vision_quiesce_depth = 0
+        self._vision_deferred_depth = 0
         self._vision_cond = threading.Condition(self.status_lock)
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
@@ -11116,6 +13766,7 @@ class Service:
         self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
+        self._vision_stuck_proc = None                   # unreaped encoder child blocking VRAM restore until it exits
         self.vision_no_shrink = False                    # the engine said its cache never shrinks (no --vram-elastic)
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
@@ -11149,6 +13800,9 @@ class Service:
         self.pin_preempt = threading.Event()              # set while interactive request is pending or running
         self._pin_lock = threading.Lock()
         self.real_requests_pending = 0
+        self._turn_precommit = TurnPrecommitScheduler(
+            ServiceTurnPrecommitBackend(self), TurnPrecommitConfig(enabled=False)
+        )
         self.models_root = ROOT                          # where the installation's run configs are (serve/models.py)
         # "memory_debug": true in the config (or $STRATA_MEMORY_DEBUG): a switch prints the free VRAM around it
         self.memory_debug = bool(os.environ.get("STRATA_MEMORY_DEBUG"))
@@ -11167,6 +13821,7 @@ class Service:
         self.counter = None                               # counter_for(): ((config, mtime), its counting Service)
         self.family = None                              # the model family: set_family() below (None: the Qwen form)
         self._prompt_cache_lock = threading.Lock()
+        self._sp_encode_lock = threading.Lock()
         self._exact_prompt_cache: collections.OrderedDict = collections.OrderedDict()
         self._shared_prefix_tok_cache: collections.OrderedDict = collections.OrderedDict()
         self._shared_prefix_tok_bytes: int = 0
@@ -11500,11 +14155,16 @@ class Service:
         )
 
     def _batch_slots_busy(self) -> bool:
-        slot_cv = getattr(self.engine, "slot_cv", None)
-        if slot_cv is not None:
-            with slot_cv:
-                return any(getattr(self.engine, "slot_busy", ()))
-        return any(getattr(self.engine, "slot_busy", ()))
+        engines = getattr(self.engine, "engines", None)
+        for eng in (engines if engines is not None else (self.engine,)):
+            slot_cv = getattr(eng, "slot_cv", None)
+            if slot_cv is not None:
+                with slot_cv:
+                    if any(getattr(eng, "slot_busy", ())):
+                        return True
+            elif any(getattr(eng, "slot_busy", ())):
+                return True
+        return False
 
     @contextlib.contextmanager
     def _hold_batch_ctl(self):
@@ -11791,6 +14451,8 @@ class Service:
         again (SwitchFailed says so).  #37: the new model runs with its own run config's settings (model_settings());
         a config with a bad value is refused (ValueError) before anything is stopped."""
         cfg, settings, tok, template = self.model_config(target)
+        if hasattr(self, "_turn_precommit"):
+            self._turn_precommit.cancel_and_wait()
         if not self.fifo.acquire(timeout=self.switch_wait_s):
             raise ModelBusy("a request is still running; switch when it has finished")
         try:
@@ -12204,7 +14866,11 @@ class Service:
         with self.admission_changed:
             self.draining = True
             self.admission_changed.notify_all()
-            return self.admission_reserved
+            reserved = self.admission_reserved
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.on_request_start()
+        return reserved
 
     def wait_for_drain(self, timeout: float) -> int:
         """Wait for reserved inference calls; return the number still in flight."""
@@ -12250,6 +14916,9 @@ class Service:
                 os.lstat(path)                              # the engine opens it without following a link
             except OSError:
                 return error(404, f"no saved session named {filename}")
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.cancel_and_wait()
         self.last_request_at = time.time()                  # the idle unload counts this as activity
         with self.status_lock:
             self.status["queued"] += 1
@@ -12307,6 +14976,23 @@ class Service:
             else:
                 setattr(self, key, value)
 
+    @property
+    def proactive_turn_precommit(self) -> bool:
+        sched = self.__dict__.get("_turn_precommit")
+        return bool(sched is not None and sched.enabled)
+
+    @proactive_turn_precommit.setter
+    def proactive_turn_precommit(self, value: bool) -> None:
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.set_enabled(bool(value))
+
+    def turn_precommit_stats(self) -> dict:
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is None:
+            return {"enabled": False}
+        return sched.stats()
+
     def read_shared(self, config_path) -> None:
         """The settings shared with other apps (POST /settings), kept next to the model's run config as
         strata-<model>.shared-settings.json: from the last time this model ran."""
@@ -12332,6 +15018,41 @@ class Service:
 
     def model_names(self) -> list[str]:
         return [self.model, *self.aliases]
+
+    def _decision_engine_args(self) -> tuple[str, ...]:
+        spawn = getattr(self.engine, "spawn", None)
+        if isinstance(spawn, tuple) and len(spawn) >= 2 and isinstance(spawn[1], (list, tuple)):
+            return tuple(str(a) for a in spawn[1])
+        args = getattr(self.engine, "args", None)
+        if isinstance(args, (list, tuple)):
+            return tuple(str(a) for a in args)
+        return ()
+
+    def _decision_engine_cwd(self) -> str | Path | None:
+        spawn = getattr(self.engine, "spawn", None)
+        if isinstance(spawn, tuple) and len(spawn) >= 3 and isinstance(spawn[2], (str, Path)) and str(spawn[2]):
+            return spawn[2]
+        return None
+
+    def decision_calibration(self):
+        """Resolve the active model-quant's Decision Mode calibration, failing closed if absent."""
+        engine_args = self._decision_engine_args()
+        engine_cwd = self._decision_engine_cwd()
+        try:
+            profile = decision_cal.resolve_calibration(self.model, engine_args, cwd=engine_cwd)
+        except ValueError as err:
+            raise decision_api.DecisionError(f"invalid decision calibration registry: {err}") from err
+        if profile is not None:
+            return profile
+        if decision_cal.allow_uncalibrated():
+            return decision_cal.uncalibrated_profile(engine_args)
+        gguf = decision_cal.extract_model_filename(engine_args)
+        ident = f"{self.model} ({gguf})" if gguf else str(self.model)
+        variant = decision_cal.runtime_variant(engine_args)
+        raise decision_api.DecisionError(
+            f"model-quant {ident} [variant={variant}] is not calibrated for Decision Mode; "
+            f"run terminal/tools/calibrate_decision.py (see docs/DECISION_CALIBRATION.md)"
+        )
 
     def model_for(self, req) -> str:
         """The name to answer with: the request's own when it is the model's name or an alias (#297), else the model's.
@@ -12431,8 +15152,9 @@ class Service:
             cand = tuple(int(i) for i in self.tok.encode(safe_close, parse_special=True))
             if cand and cand != end_ids:
                 inject_ids = cand
+        tail_max = native_think_budget_tail_max()
         if parser.state in ("reasoning", "rcall"):
-            return {
+            spec = {
                 "budget": budget,
                 "end_ids": end_ids,
                 "inject_ids": inject_ids,
@@ -12440,6 +15162,9 @@ class Service:
                 "initially_open": True,
                 "elapsed": elapsed,
             }
+            if tail_max > 0:
+                spec["soft_tail_max"] = tail_max
+            return spec
         if getattr(parser, "opening", False):
             think_open = getattr(parser, "think_open", None)
             if not isinstance(think_open, str) or not think_open:
@@ -12449,7 +15174,7 @@ class Service:
             open_ids = tuple(int(i) for i in self.tok.encode(open_prefix, parse_special=True))
             if not open_ids:
                 return None
-            return {
+            spec = {
                 "budget": budget,
                 "end_ids": end_ids,
                 "inject_ids": inject_ids,
@@ -12457,6 +15182,9 @@ class Service:
                 "initially_open": False,
                 "elapsed": 0,
             }
+            if tail_max > 0:
+                spec["soft_tail_max"] = tail_max
+            return spec
         return None
 
     def _script_vocab(self) -> ScriptVocab:
@@ -12480,7 +15208,7 @@ class Service:
         if vision is None or not hasattr(vision, "alive") or not hasattr(vision, "unload") or self.loaded():
             return False
         try:
-            if not vision.alive():
+            if not vision.alive() and not self._vision_is_starting():
                 return False
             print("[strata] the engine is not running but its picture encoder is: stopping the encoder to give its memory back", flush=True)
             vision.unload()
@@ -12490,11 +15218,35 @@ class Service:
             print(f"[strata] the picture encoder could not be stopped: {e}", flush=True)
             return False
 
+    def _vision_is_starting(self) -> bool:
+        v = self.vision
+        return bool(v is not None and hasattr(v, "is_starting") and v.is_starting())
+
+    def _wait_vision_ready(self, cancel=None) -> None:
+        """Wait for any in-flight async Vision startup; surface startup failure as EngineDied (HTTP 503)."""
+        v = self.vision
+        if v is None or not hasattr(v, "wait_ready"):
+            return
+        try:
+            v.wait_ready(cancel=cancel)
+        except EngineDied:
+            raise
+        except RuntimeError as e:
+            raise EngineDied(str(e)) from e
+
     def _vision_down(self) -> bool:
         """The encoder should run and does not (the engine's load starts it again).  An elastic encoder is down
-        between pictures by design: it starts in the image turn (_vision_up), not with the engine."""
-        return (self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
-                and not getattr(self.vision, "elastic", False))
+        between pictures by design: it starts in the image turn (_vision_up), not with the engine.  An encoder
+        that is starting asynchronously in the background (or whose background start failed, surfaced on image
+        requests via wait_ready()) does not block or spin-loop text-only turns."""
+        v = self.vision
+        if v is None or not hasattr(v, "alive") or getattr(v, "elastic", False):
+            return False
+        if self._vision_is_starting():
+            return False
+        if getattr(v, "_start_error", None) is not None and not v.alive():
+            return False
+        return not v.alive()
 
     def _is_poly_engine(self) -> bool:
         if poly_engine({"exe": getattr(self.engine, "exe", "")}):
@@ -12548,6 +15300,10 @@ class Service:
         """Pause new --batch admissions and wait for active batch slots to finish before GPU vision work
         (VRAM resize, encoder startup, or image encoding).  No-op when batch slots are off, and re-entrant
         when prepare() already holds the quiesce gate around _vision_up() + encode_all()."""
+        if cancel is not None:
+            end_tok = getattr(getattr(self, "engine", None), "end_tokenizing", None)
+            if end_tok is not None:
+                end_tok(cancel)
         if not getattr(self.engine, "batch", 0):
             yield
             return
@@ -12598,15 +15354,16 @@ class Service:
         with self._quiesce_batch(cancel):
             if self.loaded() and not self._engine_has_vram_command():
                 self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
+            vram_out = None
             if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
                 try:
                     base_res = self._engine_reserve()
                     if base_res is None:
                         base_res = self._poly_startup_reserve()
-                    out = self.engine.vram(base_res + v.elastic_mib)
+                    vram_out = self.engine.vram(base_res + v.elastic_mib)
                     self.vision_held = True
                     print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
-                          f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+                          f"({vram_out.get('expert_cache_mib')} of {vram_out.get('expert_cache_full_mib')} MiB left)", flush=True)
                 except ValueError as e:
                     self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
                     note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
@@ -12614,7 +15371,14 @@ class Service:
                     self._vision_room_check(v, note)
             elif self.vision_no_shrink:
                 self._vision_room_check(v, "")
-            if self.vision_held:
+            skip_sleep = (
+                _service_vision_fast_handoff(v)
+                and isinstance(vram_out, dict)
+                and isinstance(vram_out.get("vram_free_mib"), (int, float))
+                and not isinstance(vram_out.get("vram_free_mib"), bool)
+                and vram_out["vram_free_mib"] >= v.elastic_mib
+            )
+            if self.vision_held and not skip_sleep:
                 time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
             free0, t0 = self.free_vram_mib(), time.time()
             try:
@@ -12626,7 +15390,9 @@ class Service:
             on_cpu = getattr(v, "on_cpu", False)
             print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
             if on_cpu and self.vision_held:
-                # the CPU reader needs no VRAM: the cache takes back what it made room for
+                # The CPU reader needs no GPU VRAM reserve, so the cache takes back what it made room for.
+                # Omit vision_return=True: the CPU encoder process is still live in unified memory, so the
+                # engine must not treat this reserve drop as a released elastic vision cycle.
                 if hasattr(self.engine, "vram") and self.loaded():
                     try:
                         self.engine.vram(self._engine_reserve())
@@ -12635,6 +15401,14 @@ class Service:
                         print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
                 else:
                     self.vision_held = False
+
+    def _restore_vision_vram(self):
+        """Restore the engine reserve after releasing an elastic image encoder, opting into `vision-return`
+        only when the engine advertised support in INFO."""
+        reserve = self._engine_reserve()
+        if (getattr(self.engine, "info", None) or {}).get("vram_vision_return"):
+            return self.engine.vram(reserve, vision_return=True)
+        return self.engine.vram(reserve)
 
     def _vision_room_check(self, v, note: str):
         """The expert cache cannot make room: the GPU reader goes into the VRAM that is free, if that is READER_NEEDS_MIB, else the
@@ -12647,23 +15421,53 @@ class Service:
         elif note:
             print(f"[strata] images: the expert cache did not make room for the image encoder{note}; starting it anyway", flush=True)
 
-    def _vision_release_after_encode(self):
+    def _vision_release_after_encode(self, telemetry=None):
         """Immediately unload an elastic encoder and restore engine VRAM right after encoding while the caller still
         holds self.fifo and _quiesce_batch().  Used on <= 24 GiB macOS so the image encoder's memory and VRAM
         reservation are freed before prompt prefill starts."""
         v = self.vision
         if not (getattr(v, "elastic", False) and getattr(v, "elastic_release_after_encode", False)):
             return
+        if telemetry is None:
+            telemetry = getattr(self.embeddings, "telemetry", None)
+        status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
+        with status_lock:
+            if isinstance(telemetry, dict) and telemetry.get("deferred_release"):
+                telemetry["deferred_release"] = False
+                self._vision_deferred_depth = max(0, getattr(self, "_vision_deferred_depth", 0) - 1)
+            if getattr(self, "_vision_deferred_depth", 0) > 0:
+                return
         needs_unload = False
         still_alive = False
+        old_proc = getattr(v, "proc", None)
         try:
             was_alive = bool(v.alive())
-            needs_unload = (was_alive or getattr(v, "proc", None) is not None
+            needs_unload = (was_alive or old_proc is not None
                             or getattr(v, "_in_shm", None) is not None
                             or (not getattr(v, "cpu_only", False) and getattr(v, "on_cpu", False)))
             if needs_unload:
                 v.unload()
             still_alive = bool(v.alive())
+            poll_fn = getattr(old_proc, "poll", None) if old_proc is not None else None
+            if not still_alive and callable(poll_fn) and poll_fn() is None:
+                wait_fn = getattr(old_proc, "wait", None)
+                if callable(wait_fn):
+                    try:
+                        wait_fn(timeout=2.0)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+                if poll_fn() is None:
+                    self._vision_stuck_proc = old_proc
+                    still_alive = True
+                    print("[strata] images: deferring VRAM restore; the image encoder has not exited yet", flush=True)
+            stuck = getattr(self, "_vision_stuck_proc", None)
+            if not still_alive and stuck is not None:
+                stuck_poll = getattr(stuck, "poll", None)
+                if callable(stuck_poll) and stuck_poll() is None:
+                    still_alive = True
+                    print("[strata] images: deferring VRAM restore; the image encoder has not exited yet", flush=True)
+                else:
+                    self._vision_stuck_proc = None
         except Exception as e:  # noqa: BLE001 - cleanup must not mask a primary encode error
             still_alive = True
             print(f"[strata] images: failed to unload the image encoder after encoding ({e})", flush=True)
@@ -12672,8 +15476,9 @@ class Service:
         if self.vision_held and not still_alive:
             if hasattr(self.engine, "vram") and self.loaded():
                 try:
-                    out = self.engine.vram(self._engine_reserve())
+                    out = self._restore_vision_vram()
                     self.vision_held = False
+                    self._vision_stuck_proc = None
                     restored = True
                     if isinstance(out, dict) and out.get("expert_cache_mib") is not None:
                         back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
@@ -12681,9 +15486,11 @@ class Service:
                 except Exception as e:  # noqa: BLE001 - leave vision_held=True so _vision_idle_down can retry
                     if not self.loaded():
                         self.vision_held = False
+                        self._vision_stuck_proc = None
                     print(f"[strata] images: failed to restore engine VRAM after encoding ({e})", flush=True)
             else:
                 self.vision_held = False
+                self._vision_stuck_proc = None
                 restored = True
         if (needs_unload and not still_alive) or restored:
             print(f"[strata] images: released the image encoder after encoding{back}", flush=True)
@@ -12696,6 +15503,10 @@ class Service:
         has_dangling = (getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None)
         if not getattr(v, "elastic", False) or not (self.vision_held or v.alive() or has_dangling):
             return "nothing"
+        if not force:
+            with self.status_lock:
+                if getattr(self, "_vision_deferred_depth", 0) > 0:
+                    return "busy"
         ignore_age = force or getattr(v, "elastic_release_after_encode", False)
         if not ignore_age and time.time() - self.last_image_at < v.elastic_idle_s:
             return "busy"
@@ -12703,6 +15514,10 @@ class Service:
             return "busy"
         quiesced = False
         try:
+            if not force:
+                with self.status_lock:
+                    if getattr(self, "_vision_deferred_depth", 0) > 0:
+                        return "busy"
             has_dangling = (getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None)
             if not (self.vision_held or v.alive() or has_dangling):
                 return "nothing"
@@ -12719,13 +15534,20 @@ class Service:
             was_alive = v.alive()
             if was_alive or getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None:
                 v.unload()
+            stuck = getattr(self, "_vision_stuck_proc", None)
+            if stuck is not None:
+                stuck_poll = getattr(stuck, "poll", None)
+                if callable(stuck_poll) and stuck_poll() is None:
+                    return "busy"
+                self._vision_stuck_proc = None
             back = ""
             if self.vision_held:
                 if hasattr(self.engine, "vram") and self.loaded():
-                    out = self.engine.vram(self._engine_reserve())
+                    out = self._restore_vision_vram()
                     back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
                             f"{out.get('expert_cache_full_mib')} MiB)")
                 self.vision_held = False
+                self._vision_stuck_proc = None
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
             if was_alive:
                 if getattr(v, "elastic_release_after_encode", False) and not force:
@@ -12936,6 +15758,14 @@ class Service:
             vision_started = True
         if self.loaded():
             return
+        restart_vision_after_engine = False
+        if self._vision_is_starting():
+            # Never race an in-flight async Vision startup against engine.restart()'s fill_expert_cache().
+            print("[strata] pausing background vision encoder startup while the engine restarts ...", flush=True)
+            if hasattr(self.vision, "unload"):
+                self.vision.unload()
+            self.vision_held = False
+            restart_vision_after_engine = True
         if getattr(self.engine, "unloaded", False):
             print("[strata] loading the model again (it was unloaded) ...", flush=True)
         else:
@@ -12965,6 +15795,18 @@ class Service:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
                 print(f"[strata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
+        if restart_vision_after_engine and self.vision is not None:
+            if (server_parallel_startup_enabled()
+                    and not getattr(self.vision, "elastic", False)
+                    and hasattr(self.vision, "start_async")):
+                print("[strata] starting the vision encoder in the background ...", flush=True)
+                self.vision.start_async()
+            elif hasattr(self.vision, "restart"):
+                print("[strata] starting the vision encoder ...", flush=True)
+                try:
+                    self.vision.restart()
+                except Exception as e:
+                    raise EngineDied(f"the vision encoder failed to start: {e}") from e
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
@@ -12975,6 +15817,9 @@ class Service:
         An unloaded engine applies it when it loads.  -> {"status": ..., and the engine's figures}."""
         if not hasattr(self.engine, "vram") or (self.loaded() and not self._engine_has_vram_command()):
             raise ValueError("this engine cannot resize its VRAM use")
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.cancel_and_wait()
         if not self.fifo.acquire(timeout=self.vram_wait_s):
             raise ModelBusy("a request is still running; try again when it has finished")
         # parallel requests do not hold the fifo: the engine's control lines (a prompt being admitted) are taken too,
@@ -13210,21 +16055,37 @@ class Service:
         with idle_for: one ran more recently than that) or "unsupported"."""
         if not hasattr(self.engine, "unload"):
             return "unsupported"
+        if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
+            return "busy"
+        if hasattr(self, "_turn_precommit"):
+            self._turn_precommit.cancel_and_wait()
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
-            if not self.engine.alive():
-                self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
-                return "not loaded"
             with self.status_lock:
                 if self.status.get("busy") or self.status.get("queued"):
                     return "busy"
-            if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
+            gate = getattr(self, "gate", None)
+            if gate is not None:
+                with getattr(gate, "_cond", contextlib.nullcontext()):
+                    if gate.users or gate.switching is not None:
+                        return "busy"
+            store = getattr(self.vision, "frame_store", None)
+            if store is not None and not store.worker.acquire(blocking=False):
                 return "busy"
-            self.engine.unload()
-            if self.vision is not None and hasattr(self.vision, "unload"):
-                self.vision.unload()
-            self.vision_held = False
+            try:
+                if not self.engine.alive():
+                    self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
+                    return "not loaded"
+                if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
+                    return "busy"
+                self.engine.unload()
+                if self.vision is not None and hasattr(self.vision, "unload"):
+                    self.vision.unload()
+                self.vision_held = False
+            finally:
+                if store is not None:
+                    store.worker.release()
             print(f"[strata] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}; "
                   "the next request loads it again", flush=True)
             return "unloaded"
@@ -13491,23 +16352,74 @@ class Service:
                 "hardware_static": static, "history": tel["history"],
                 "bottleneck": diagnose_bottleneck(live, tel["now"], engine), "time": now}
 
+    def record_env_audit(self, ev: dict | None) -> None:
+        """Attach a startup env_audit TTRACE event to this Service and its engine trace ring."""
+        if not isinstance(ev, dict):
+            return
+        self.env_audit = ev
+        eng = getattr(self, "engine", None)
+        buf = getattr(eng, "trace_events", None) if eng is not None else None
+        if buf is not None:
+            def _insert() -> None:
+                ev_ts = ev.get("ts_ms")
+                first_ts = buf[0].get("ts_ms") if buf and isinstance(buf[0], dict) else None
+                maxlen = getattr(buf, "maxlen", None)
+                if (
+                    hasattr(buf, "appendleft")
+                    and isinstance(ev_ts, (int, float))
+                    and not isinstance(ev_ts, bool)
+                    and isinstance(first_ts, (int, float))
+                    and not isinstance(first_ts, bool)
+                    and ev_ts <= first_ts
+                    and (maxlen is None or len(buf) < maxlen)
+                ):
+                    buf.appendleft(ev)
+                else:
+                    buf.append(ev)
+
+            lock = getattr(eng, "_trace_lock", None)
+            if lock is not None:
+                with lock:
+                    _insert()
+            else:
+                _insert()
+
     def trace_snapshot(self, since_ms: int | None = None, until_ms: int | None = None) -> dict:
         """GET /v1/trace: bounded ring buffer of lightweight engine trace events for external profilers."""
         now_ms = int(time.time() * 1000)
         raw_events: list[dict] = []
         binary_trace = False
+        dispatch_summary: dict | None = None
+        env_audit: dict | None = getattr(self, "env_audit", None)
+        if not isinstance(env_audit, dict):
+            env_audit = None
         eng = getattr(self, "engine", None)
+        has_eng_trace_buf = False
         if eng is not None:
             binary_trace = bool(getattr(eng, "binary_trace_events", False))
             lock = getattr(eng, "_trace_lock", None)
             buf = getattr(eng, "trace_events", None)
-            if buf is not None:
-                if lock is not None:
-                    with lock:
+            has_eng_trace_buf = buf is not None
+            if lock is not None:
+                with lock:
+                    if buf is not None:
                         raw_events = list(buf)
-                else:
+                    ds = getattr(eng, "dispatch_summary", None)
+                    if isinstance(ds, dict):
+                        dispatch_summary = ds
+            else:
+                if buf is not None:
                     raw_events = list(buf)
-        if not raw_events:
+                ds = getattr(eng, "dispatch_summary", None)
+                if isinstance(ds, dict):
+                    dispatch_summary = ds
+        if env_audit is not None and not has_eng_trace_buf:
+            raw_events.append(env_audit)
+        has_non_audit_events = any(
+            isinstance(e, dict) and e.get("kind") != "env_audit"
+            for e in raw_events
+        )
+        if not has_non_audit_events:
             with self.status_lock:
                 hist = list(self.history)
             for rec in hist:
@@ -13519,7 +16431,7 @@ class Service:
                 decode_ms = float(rec.get("decode_ms") or 0.0)
                 dur_ms = (prompt_ms + decode_ms) or (float(dur_s or 0.0) * 1000.0)
                 end_ms = int(round(float(t_start_s) * 1000.0 + dur_ms))
-                raw_events.append({
+                fb_ev = {
                     "kind": "request_done",
                     "source": "history_fallback",
                     "ts_ms": end_ms,
@@ -13533,7 +16445,11 @@ class Service:
                     "finish": str(rec.get("finish") or ""),
                     "hit_rate": rec.get("hit_rate"),
                     "pcie_share": rec.get("pcie_share"),
-                })
+                }
+                req_id = rec.get("id") or rec.get("request_id")
+                if isinstance(req_id, str) and req_id:
+                    fb_ev["req_id"] = req_id
+                raw_events.append(fb_ev)
         events: list[dict] = []
         for ev in raw_events:
             ts = ev.get("ts_ms")
@@ -13560,7 +16476,9 @@ class Service:
             if until_ms is not None and start_ts > until_ms:
                 continue
             events.append(ev)
-        return {
+        if env_audit is not None and len(events) > 1:
+            events.sort(key=lambda e: e["ts_ms"])
+        snap = {
             "schema": "polystrata.trace/v1",
             "server_time_ms": now_ms,
             "engine": {
@@ -13571,6 +16489,11 @@ class Service:
             },
             "events": events,
         }
+        if dispatch_summary is not None:
+            snap["dispatch_summary"] = dispatch_summary
+        if env_audit is not None:
+            snap["env_audit"] = env_audit
+        return snap
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -13832,6 +16755,9 @@ class Service:
     @contextlib.contextmanager
     def _interactive_preempt(self):
         """Mark an interactive request active so background `pin_prefix` warm-ups yield immediately."""
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.on_request_start()
         lock = self.__dict__.get("status_lock")
         ev = self.__dict__.get("pin_preempt")
         if lock is None or ev is None:
@@ -14006,7 +16932,7 @@ class Service:
         eng_info = getattr(self.engine, "info", None) or {}
         return eng_info.get("ephemeral_transactional") in (1, True, "1")
 
-    def v1_status(self) -> dict:
+    def v1_status(self, *, loopback: bool | None = None) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
         that polls its OpenAI-compatible server's status, collabosm's for one): the model and its window, images,
         the APIs, what is running, and the last request's timings in llama.cpp's names.  /metrics has the rest."""
@@ -14049,6 +16975,8 @@ class Service:
             "reasoning_effort": self.reasoning_effort_info(),
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
+            "vision_shm": bool(self.vision_shm_input_enabled() and (True if loopback is None else loopback)),
+            "linger_frame_dedup": bool(vision_preencode.enabled() and bool(self.api_key) and images),
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
@@ -14056,6 +16984,21 @@ class Service:
                          "last_request_at": int(last_at) if last_at else None},
             "slots": self.slots_status(queued=queued),
             "last_timings": last_t,
+            **(
+                {
+                    "state_arena": poly_state_arena_status(
+                        self.engine,
+                        total_vram_mib=(
+                            scaled(hw.get("gpu_mem_total"), 2 ** 20)
+                            or eng_info.get("vram_total_mib")
+                            or (int(_darwin_total_ram_bytes() >> 20) if sys.platform == "darwin" and _darwin_total_ram_bytes() else None)
+                        ),
+                        unified=(sys.platform == "darwin" and str(getattr(self.engine, "backend", "metal") or "metal").lower() == "metal"),
+                    ),
+                }
+                if self._is_poly_engine()
+                else {}
+            ),
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
             "machine": {
@@ -14065,6 +17008,36 @@ class Service:
                         "temp_c": hw.get("gpu_temp"), "power_w": hw.get("gpu_power")} if static.get("gpu_name") else None,
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
+
+    def v1_loads(self) -> dict:
+        """GET /v1/loads: non-blocking idle/load probe for proactive clients (e.g. Skydive HOL-blocking guard)."""
+        with self.status_lock:
+            s = dict(self.status)
+            busy = bool(s.get("busy"))
+            live_count = len(self.live_reqs)
+            real_pending = int(getattr(self, "real_requests_pending", 0) or 0)
+            adm_reserved = int(getattr(self, "admission_reserved", 0) or 0)
+        queued = self.queued_requests()
+        running = live_count if live_count else int(busy)
+        in_flight = max(running, real_pending, max(0, adm_reserved - queued))
+        slots_raw = self.slots_status(queued=queued)
+        slots = [
+            {
+                "id": int(sl["id"]),
+                "phase": str(sl["phase"]),
+                "is_processing": bool(sl["is_processing"]),
+            }
+            for sl in slots_raw
+        ]
+        all_slots_idle = all((not sl["is_processing"]) and sl["phase"] == "idle" for sl in slots)
+        idle = (in_flight == 0) and (queued == 0) and (not busy) and all_slots_idle
+        return {
+            "in_flight": in_flight,
+            "queued": queued,
+            "busy": busy,
+            "idle": idle,
+            "slots": slots,
+        }
 
     def _tpl_cache_put(self, cache: collections.OrderedDict, key, value, limit: int = 8) -> None:
         with self._prompt_cache_lock:
@@ -14153,7 +17126,7 @@ class Service:
             raw = self.template.render(filtered, tools=tools, **ink_kw)
         if self._render_inc_cache is not None and any(m.get("role") != "system" for m in filtered):
             self._tpl_cache_put(self._render_inc_cache, (n_msg, eff_key), (_freeze_val(filtered), raw))
-        return raw + INK_TEXT_OPEN if off else raw
+        return raw + INK_TEXT_OPEN if (off and bool(kwargs.get("add_generation_prompt", True))) else raw
 
     def _render_qwen_cached(self, messages, tools, kw: dict, agp: bool) -> str:
         filtered = _filter_empty_turns(messages)
@@ -14265,7 +17238,7 @@ class Service:
                                           **inkling_template_kwargs(kwargs, default=self.inkling_default_effort()))
             # at effort 0 the model still opens a thinking block now and then: a reply that must not think starts
             # in its text block (the parser is told: _read_tokenizer()'s text_open_ids)
-            return prompt + INK_TEXT_OPEN if off else prompt
+            return prompt + INK_TEXT_OPEN if (off and bool(kwargs.get("add_generation_prompt", True))) else prompt
         qwen_inc_ok = (
             self.call_format == "function"
             and getattr(self.template, "_has_last_query", False)
@@ -14275,21 +17248,26 @@ class Service:
             if qwen_inc_ok:
                 return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)))
             prompt = self.template.render(messages, tools=tools, **kwargs)
-            if self.call_format == "gemma":
+            if self.call_format == "gemma" and bool(kwargs.get("add_generation_prompt", True)):
                 return gemma_model_turn(prompt, not off)
             # GLM's template has no switch for thinking and always ends on an open <think>: closing it at once is
             # the empty thinking block the template itself writes into the history
             return prompt + "</think>" if off and prompt.endswith("<think>") else prompt
-        base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+        agp = bool(kwargs.get("add_generation_prompt", True))
+        kw_no_agp = {k: v for k, v in kwargs.items() if k != "add_generation_prompt"}
+        base = {k: v for k, v in kw_no_agp.items() if k not in ("reasoning_effort", "enable_thinking")}
+        if not agp:
+            return self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
+                self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
         if getattr(self.template, "_effort_only_at_agp", False):
             history = self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
                 self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
-            _, gen_suffix = self._qwen_const_parts({k: v for k, v in kwargs.items() if k != "add_generation_prompt"})
+            _, gen_suffix = self._qwen_const_parts(kw_no_agp)
             tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
             return history + tail + gen_suffix
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
-        full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
-        mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
+        full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kw_no_agp)
+        mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kw_no_agp)
         if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
             return full
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
@@ -14311,16 +17289,19 @@ class Service:
         scope = self._prompt_cache_scope()
         if head_hash is None:
             head_hash = hash(prompt[:_PREFIX_TOK_CACHE_MIN_CHARS])
+        prompt_len = len(prompt)
+        if hit_meta is not None:
+            with self._prompt_cache_lock:
+                same_head = sum(1 for e in cache.values() if e.scope == scope and e.head_hash == head_hash)
+                if _should_skip_sibling_put(hit_meta, prompt_len, text_bytes, self._shared_prefix_tok_bytes, same_head):
+                    return
         plain_t = tuple(sorted(plain)) if plain else ()
-        key = (scope, head_hash, len(prompt), hash(prompt), plain_t)
+        key = (scope, head_hash, prompt_len, hash(prompt), plain_t)
         entry = _SharedPrefixTokEntry(scope, head_hash, prompt, plain_t, list(ids), text_bytes)
         with self._prompt_cache_lock:
             if hit_meta is not None and key not in cache:
-                reused_chars, base_len, base_indexed = hit_meta
-                if (base_indexed
-                        and reused_chars * 4 >= len(prompt) * 3
-                        and len(prompt) <= base_len + 16384
-                        and self._shared_prefix_tok_bytes + text_bytes > _PREFIX_TOK_CACHE_MAX_BYTES):
+                same_head = sum(1 for e in cache.values() if e.scope == scope and e.head_hash == head_hash)
+                if _should_skip_sibling_put(hit_meta, prompt_len, text_bytes, self._shared_prefix_tok_bytes, same_head):
                     return
             prev = cache.pop(key, None)
             if prev is not None:
@@ -14339,7 +17320,7 @@ class Service:
                 self._shared_prefix_tok_bytes = sum(e.text_bytes for e in cache.values())
 
     def _try_shared_prefix_encode(
-        self, prompt: str, plain, head_hash: int | None = None
+        self, prompt: str, plain, head_hash: int | None = None, cancel=None
     ) -> tuple[list[int] | None, tuple[int, int, bool] | None]:
         """Incrementally tokenize `prompt` from a cached shared-prefix entry with provably bit-exact overlap check.
 
@@ -14363,14 +17344,24 @@ class Service:
         best_lcp = 0
         best_indexed = False
         for key, entry in candidates:
-            if entry.text == prompt and entry.plain == plain_t:
+            if (len(entry.text) == len(prompt)
+                    and entry.plain == plain_t
+                    and entry.text[-64:] == prompt[-64:]
+                    and entry.text == prompt):
                 with self._prompt_cache_lock:
                     if key in cache:
                         cache.move_to_end(key)
                     self._shared_prefix_tok_hits += 1
                 if self.prompts is not None:
-                    self.prompts.last_reused = len(prompt)
+                    prompts_lock = getattr(self.prompts, "lock", None)
+                    if prompts_lock is not None:
+                        with prompts_lock:
+                            self.prompts.last_reused = len(prompt)
+                    else:
+                        self.prompts.last_reused = len(prompt)
                 return list(entry.ids), (len(prompt), len(entry.text), entry.cum_bytes is not None)
+            if best_entry is not None and best_indexed and (len(prompt) - best_lcp) <= _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS:
+                continue
             lcp = _lcp_chars(entry.text, prompt)
             safe_lcp = _plain_spans_agree_until(entry.plain, plain_t, lcp)
             if safe_lcp < _PREFIX_TOK_CACHE_MIN_CHARS:
@@ -14428,7 +17419,11 @@ class Service:
             if not cands_wide:
                 return None, None
 
-        cum_bytes, utf8_bytes, is_ascii = _ensure_entry_byte_index(tok, best_entry)
+        cum_bytes, utf8_bytes, is_ascii = (
+            _ensure_entry_byte_index(tok, best_entry, cancel=cancel)
+            if cancel is not None
+            else _ensure_entry_byte_index(tok, best_entry)
+        )
 
         _ANCHOR_MISMATCH = object()
 
@@ -14457,8 +17452,15 @@ class Service:
                     cache.move_to_end(best_key)
                 self._shared_prefix_tok_hits += 1
             if self.prompts is not None:
-                self.prompts.last_reused = cand
-            return cached_ids[:k_start] + tail_ids, (cand, len(cached_str), cum_bytes is not None)
+                prompts_lock = getattr(self.prompts, "lock", None)
+                if prompts_lock is not None:
+                    with prompts_lock:
+                        self.prompts.last_reused = cand
+                else:
+                    self.prompts.last_reused = cand
+            out_ids = cached_ids[:k_start]
+            out_ids.extend(tail_ids)
+            return out_ids, (cand, len(cached_str), cum_bytes is not None)
 
         if cum_bytes is not None:
             hi_byte = hi_start if is_ascii else len(prompt[:hi_start].encode("utf-8"))
@@ -14554,6 +17556,77 @@ class Service:
                 return got
         return None, None
 
+    def _has_indexed_sp_candidate(self, cache, scope, head_hash: int) -> bool:
+        with self._prompt_cache_lock:
+            return any(
+                getattr(e, "scope", None) == scope
+                and getattr(e, "head_hash", None) == head_hash
+                and getattr(e, "cum_bytes", None) is not None
+                for e in cache.values()
+            )
+
+    def _try_shared_prefix_encode_serialized(
+        self, prompt: str, plain, head_hash: int | None = None, cancel=None
+    ) -> tuple[list[int] | None, tuple[int, int, bool] | None]:
+        """Serialize shared-prefix incremental encodes to avoid Python GIL convoying under concurrent bursts.
+
+        Short-circuits lock-free when the shared-prefix cache is empty or `prompt` is shorter than the cache minimum.
+        When STRATA_SHARED_PREFIX_LOCKFREE_HIT is enabled (default on; 0/false/off/no disables), concurrent hits
+        bypass `_sp_encode_lock` once a matching cached entry has `cum_bytes is not None` (relying on
+        `entry.index_lock`, `_prompt_cache_lock`, and `self.prompts.lock`). Un-indexed first hits and generic
+        fallback entries serialize on `_sp_encode_lock`.
+        Never held across single-flight waits or cold-miss full tokenization.
+        """
+        cache = getattr(self, "_shared_prefix_tok_cache", None)
+        if cache is None or not cache or len(prompt) < _PREFIX_TOK_CACHE_MIN_CHARS:
+            return None, None
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+        sp_lock = getattr(self, "_sp_encode_lock", None)
+        if sp_lock is None:
+            return (
+                self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash, cancel=cancel)
+                if cancel is not None
+                else self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
+            )
+        lockfree_hit = _shared_prefix_lockfree_hit_enabled()
+        if lockfree_hit:
+            scope = self._prompt_cache_scope()
+            hh = hash(prompt[:_PREFIX_TOK_CACHE_MIN_CHARS]) if head_hash is None else head_hash
+            if self._has_indexed_sp_candidate(cache, scope, hh):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                return (
+                    self._try_shared_prefix_encode(prompt, plain, head_hash=hh, cancel=cancel)
+                    if cancel is not None
+                    else self._try_shared_prefix_encode(prompt, plain, head_hash=hh)
+                )
+        if cancel is not None or lockfree_hit:
+            while not sp_lock.acquire(timeout=0.05):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                if lockfree_hit and self._has_indexed_sp_candidate(cache, scope, hh):
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    return (
+                        self._try_shared_prefix_encode(prompt, plain, head_hash=hh, cancel=cancel)
+                        if cancel is not None
+                        else self._try_shared_prefix_encode(prompt, plain, head_hash=hh)
+                    )
+            try:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                eff_hh = hh if lockfree_hit else head_hash
+                return (
+                    self._try_shared_prefix_encode(prompt, plain, head_hash=eff_hh, cancel=cancel)
+                    if cancel is not None
+                    else self._try_shared_prefix_encode(prompt, plain, head_hash=eff_hh)
+                )
+            finally:
+                sp_lock.release()
+        with sp_lock:
+            return self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True, cancel=None) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
@@ -14604,7 +17677,7 @@ class Service:
         hit_meta = None
         gen_before = getattr(self, "_shared_prefix_tok_gen", 0) if use_sp_cache else 0
         if use_sp_cache:
-            ids, hit_meta = self._try_shared_prefix_encode(prompt, plain, head_hash=prefix_sig)
+            ids, hit_meta = self._try_shared_prefix_encode_serialized(prompt, plain, head_hash=prefix_sig, cancel=cancel)
         leader_ev = None
         sf_key = None
         if ids is None and use_sp_cache:
@@ -14632,9 +17705,9 @@ class Service:
                         existing_ev.wait(min(0.02, rem))
                     if cancel is not None and cancel.is_set():
                         raise ClientGone()
-                    ids, hit_meta = self._try_shared_prefix_encode(prompt, plain, head_hash=prefix_sig)
+                    ids, hit_meta = self._try_shared_prefix_encode_serialized(prompt, plain, head_hash=prefix_sig, cancel=cancel)
                 elif cache_grew:
-                    ids, hit_meta = self._try_shared_prefix_encode(prompt, plain, head_hash=prefix_sig)
+                    ids, hit_meta = self._try_shared_prefix_encode_serialized(prompt, plain, head_hash=prefix_sig, cancel=cancel)
         try:
             if ids is None:
                 if self.prompts is not None:    # #567: only what follows the last special shared with a recent prompt
@@ -14660,6 +17733,10 @@ class Service:
     def _turn(self, cancel=None):
         """The engine's single turn (self.fifo) for an image encode.  #1999: a client that leaves while this request
         waits for it gives its place up (ClientGone), as a queued generation does (#1619)."""
+        if cancel is not None:
+            end_tok = getattr(getattr(self, "engine", None), "end_tokenizing", None)
+            if end_tok is not None:
+                end_tok(cancel)
         if cancel is None:
             self.fifo.acquire()
         else:
@@ -14819,6 +17896,7 @@ class Service:
         """Encode only `indices` of `norm_items`, respecting quiesce / concurrent-encode rules."""
         if not indices:
             return {}
+        self._wait_vision_ready(cancel=cancel)
         concurrent = self._concurrent_vision_encode_enabled()
         use_quiesce = (not concurrent) and (not getattr(self.vision, "cpu_only", False))
         # Honor monkeypatched/overridden encode_all in tests; use encode_prepared for default Vision to avoid re-hashing.
@@ -14884,7 +17962,7 @@ class Service:
                     finally:
                         self.last_image_at = time.time()
                 finally:
-                    self._vision_release_after_encode()
+                    self._vision_release_after_encode(telemetry=telemetry)
 
     def _materialize_full_embeddings(self, lazy_fallback: dict, cancel, telemetry: dict,
                                      holding_fifo: bool = False):
@@ -14927,13 +18005,14 @@ class Service:
         finally:
             self._release_held_vision(held_shm, held_temps)
 
-    def _note_unreadable_tool_images(self, messages, cancel=None):
+    def _note_unreadable_tool_images(self, messages, cancel=None, *, release_after: bool = True, telemetry=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
         the conversation; a picture the user sends keeps the 400.  A picture that encodes stays in the cache, so the
         prompt's own encode below finds it."""
-        telemetry = getattr(self.embeddings, "telemetry", None)
+        if telemetry is None:
+            telemetry = getattr(self.embeddings, "telemetry", None)
         encoded_keys_out = getattr(self.embeddings, "tool_encoded_keys", None)
         fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
         uncached: list[tuple[list, int, str | bytes]] = []
@@ -14979,7 +18058,16 @@ class Service:
                     content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
         if uncached:
             t0 = time.perf_counter()
-
+            try:
+                self._wait_vision_ready(cancel=cancel)
+            except RuntimeError as e:
+                for content, n, _ in uncached:
+                    print(f"[strata] a picture a tool returned was left out of the prompt: {e}", flush=True)
+                    content[n] = {"type": "text", "text": f"[image omitted: {e}]"}
+                if telemetry is not None:
+                    telemetry["vision_ms"] = telemetry.get("vision_ms", 0.0) + (time.perf_counter() - t0) * 1000.0
+                uncached = []
+        if uncached:
             def _record_tool_encoded(src_item) -> None:
                 if telemetry is not None:
                     telemetry["vision_miss"] = telemetry.get("vision_miss", 0) + 1
@@ -15020,6 +18108,7 @@ class Service:
                                 telemetry["quiesce_ms"] = telemetry.get("quiesce_ms", 0.0) + (
                                     time.perf_counter() - q_t0
                                 ) * 1000.0
+                            exited_cleanly = False
                             try:
                                 for content, n, src in uncached:
                                     if cancel is not None and cancel.is_set():
@@ -15034,8 +18123,18 @@ class Service:
                                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                                         print(f"[strata] a picture a tool returned was left out of the prompt: {e}", flush=True)
                                         content[n] = {"type": "text", "text": f"[image omitted: {e}]"}
+                                exited_cleanly = True
                             finally:
-                                self._vision_release_after_encode()
+                                if release_after or not exited_cleanly:
+                                    self._vision_release_after_encode(telemetry=telemetry)
+                                elif (isinstance(telemetry, dict)
+                                      and getattr(self.vision, "elastic", False)
+                                      and getattr(self.vision, "elastic_release_after_encode", False)):
+                                    status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
+                                    with status_lock:
+                                        if not telemetry.get("deferred_release"):
+                                            telemetry["deferred_release"] = True
+                                            self._vision_deferred_depth = getattr(self, "_vision_deferred_depth", 0) + 1
             finally:
                 if telemetry is not None:
                     telemetry["vision_ms"] = telemetry.get("vision_ms", 0.0) + (time.perf_counter() - t0) * 1000.0
@@ -15104,14 +18203,26 @@ class Service:
             self.prompts.forget(ids)
 
 
+    def vision_shm_input_enabled(self) -> bool:
+        return bool(
+            shm_enabled()
+            and shm_available()
+            and bool(self.api_key)
+            and (self.vision is not None or self.has_vision())
+        )
+
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None,
-                anthropic_req=None, cache_marks_out=None):
+                anthropic_req=None, cache_marks_out=None, prefetched_images=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.on_request_start()
         self.embeddings.recovery_rerender = None
+        self.embeddings.precommit_ctx = None
         vision_telemetry = {
             "vision_ms": 0.0,
             "vision_hit": 0,
@@ -15122,6 +18233,39 @@ class Service:
         self.embeddings.telemetry = vision_telemetry
         tool_encoded_keys: set[str] = set()
         self.embeddings.tool_encoded_keys = tool_encoded_keys
+        try:
+            return self._prepare_inner(
+                messages, tools, kwargs, max_new=max_new, force=force, req=req, cancel=cancel,
+                anthropic_req=anthropic_req, cache_marks_out=cache_marks_out,
+                vision_telemetry=vision_telemetry, tool_encoded_keys=tool_encoded_keys,
+                prefetched_images=prefetched_images,
+            )
+        finally:
+            status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
+            with status_lock:
+                still_deferred = bool(vision_telemetry.get("deferred_release"))
+            if still_deferred:
+                if cancel is not None:
+                    end_tok = getattr(getattr(self, "engine", None), "end_tokenizing", None)
+                    if end_tok is not None:
+                        end_tok(cancel)
+                use_quiesce = not getattr(self.vision, "cpu_only", False)
+                try:
+                    with self._turn():
+                        quiesce_ctx = self._quiesce_batch() if use_quiesce else contextlib.nullcontext()
+                        with quiesce_ctx:
+                            self._vision_release_after_encode(telemetry=vision_telemetry)
+                except Exception as e:  # noqa: BLE001 - cleanup must not mask primary prepare error
+                    print(f"[strata] images: deferred post-encode release skipped ({e})", flush=True)
+                finally:
+                    with status_lock:
+                        if vision_telemetry.get("deferred_release"):
+                            vision_telemetry["deferred_release"] = False
+                            self._vision_deferred_depth = max(0, getattr(self, "_vision_deferred_depth", 0) - 1)
+
+    def _prepare_inner(self, messages, tools, kwargs, *, max_new, force, req, cancel,
+                       anthropic_req, cache_marks_out, vision_telemetry, tool_encoded_keys,
+                       prefetched_images=None):
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
@@ -15140,7 +18284,51 @@ class Service:
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
-        fetched = self._note_unreadable_tool_images(messages, cancel)
+        has_tool_images = any(
+            m.get("role") == "tool" and isinstance(m.get("content"), list)
+            and any(isinstance(part, dict) and part.get("type") == "image" for part in m["content"])
+            for m in messages
+        )
+        has_uncached_non_tool_images = False
+        if (has_tool_images
+                and self.vision is not None
+                and getattr(self.vision, "elastic", False)
+                and getattr(self.vision, "elastic_release_after_encode", False)):
+            probe_ok = self._probe_prefix_supported()
+            for m in messages:
+                content = m.get("content")
+                if m.get("role") == "tool" or not isinstance(content, list):
+                    continue
+                for part in content:
+                    if not isinstance(part, dict) or part.get("type") != "image":
+                        continue
+                    src = part.get("source")
+                    if isinstance(src, str) and src.startswith(("http://", "https://")):
+                        has_uncached_non_tool_images = True
+                        break
+                    probe_src = prefetched_images[src] if (prefetched_images and src in prefetched_images) else src
+                    try:
+                        cached_hit = (
+                            self.vision.encode_cached_all([probe_src], cancel) is not None
+                            if hasattr(self.vision, "encode_cached_all")
+                            else (hasattr(self.vision, "all_cached") and self.vision.all_cached([probe_src]))
+                        )
+                        if not cached_hit and probe_ok and hasattr(self.vision, "has_meta"):
+                            cached_hit = self.vision.has_meta(probe_src)
+                    except (ValueError, OSError):
+                        cached_hit = False
+                    if not cached_hit:
+                        has_uncached_non_tool_images = True
+                        break
+                if has_uncached_non_tool_images:
+                    break
+        fetched = (
+            self._note_unreadable_tool_images(messages, cancel, release_after=False, telemetry=vision_telemetry)
+            if has_uncached_non_tool_images
+            else self._note_unreadable_tool_images(messages, cancel)
+        )
+        if prefetched_images:
+            fetched.update(prefetched_images)
         eng_info = getattr(self.engine, "info", None)
         want_anthropic_marks = (
             anthropic_req is not None
@@ -15182,6 +18370,46 @@ class Service:
             ids = ids + self.tok.encode(force, parse_special=True)
         images = images_of(messages)
         has_any_images = bool(images)
+        early_pin_spec = parse_strata_pin(req) if isinstance(req, dict) else None
+        early_pin_prefill_only = False
+        if early_pin_spec is not None and isinstance(req, dict):
+            limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
+            limit_old = token_limit(req.get("max_tokens"), "max_tokens")
+            explicit_zero = (limit_new == 0) or (limit_new is None and limit_old == 0)
+            early_pin_prefill_only = (
+                (early_pin_spec["resident"] == "cache")
+                or (early_pin_spec["prefill_only"] is True)
+                or (early_pin_spec["prefill_only"] is None and explicit_zero)
+            )
+        if early_pin_prefill_only and early_pin_spec is not None and isinstance(req, dict):
+            ctx_early = self.engine.max_context
+            if ctx_early <= 0:
+                if getattr(self.engine, "starting", False):
+                    raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+                ctx_early = getattr(self.engine, "known_ctx", 0)
+                if ctx_early <= 0:
+                    raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+            prefix_ids = self.resolve_pin_prefix(
+                messages, tools, kwargs, ids, anchor=early_pin_spec["anchor"], has_images=has_any_images
+            )
+            req["_strata_pin_resolved"] = {
+                **early_pin_spec,
+                "prefill_only": True,
+                "prefix_ids": prefix_ids,
+            }
+            if len(prefix_ids) > ctx_early:
+                self.forget_prompt(encoded_ids)
+                raise ContextOverflow(
+                    "request exceeds the context window: "
+                    f"pinned prefix ({len(prefix_ids)} tokens) exceeds context ({ctx_early})",
+                    prompt=len(prefix_ids),
+                    context=ctx_early,
+                )
+            self.embeddings.path = None
+            self.embeddings.keys = None
+            self.embeddings.lazy_fallback = None
+            self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
+            return ids, thinking_on, 0
         truncated = False
         if self.truncate_middle and not images:
             prev_len = len(ids)
@@ -15375,6 +18603,8 @@ class Service:
                                 already_tool = 0
                         vision_telemetry["vision_hit"] += max(0, len(encoded) - already_tool)
                     else:
+                        # Wait for any in-flight async Vision startup before checking alive() or quiescing.
+                        self._wait_vision_ready(cancel=cancel)
                         # Encode only while the engine is idle unless opt-in concurrent vision encoding is active.
                         concurrent = self._concurrent_vision_encode_enabled()
                         use_quiesce = (not concurrent) and (not getattr(self.vision, "cpu_only", False))
@@ -15406,7 +18636,7 @@ class Service:
                                         finally:
                                             self.last_image_at = time.time()
                                     finally:
-                                        self._vision_release_after_encode()
+                                        self._vision_release_after_encode(telemetry=vision_telemetry)
                         vision_telemetry["vision_miss"] += len(encoded)
                     ids, _ = expand_pads([e[1] for e in encoded])
                 vision_telemetry["vision_ms"] += (time.perf_counter() - vision_t0) * 1000.0
@@ -15530,6 +18760,33 @@ class Service:
                     return low_ids if low_ids != rec_orig_ids else None
 
                 self.embeddings.recovery_rerender = (rec_orig_ids, _rerender)
+        if (hasattr(self, "_turn_precommit")
+                and self._turn_precommit.enabled
+                and not has_any_images
+                and not truncated
+                and not force
+                and not pin_prefill_only
+                and getattr(cancel, "_strata_decision", None) is None):
+            raw_cvec = req.get("cvec") if isinstance(req, dict) else None
+            if raw_cvec is None and isinstance(req, dict):
+                raw_cvec = req.get("experimental_speed_projection")
+            cvec_val = (
+                int(raw_cvec)
+                if isinstance(raw_cvec, bool)
+                else (int(bool(CVEC_STATE["enabled"])) if CVEC_STATE["loaded"] else None)
+            )
+            self.embeddings.precommit_ctx = PrecommitContext(
+                prompt_ids_digest=self._ids_digest(ids),
+                prompt_len=len(ids),
+                messages=tuple(dict(m) if isinstance(m, dict) else m for m in messages),
+                tools=list(tools) if tools is not None else None,
+                kwargs=dict(kwargs),
+                cvec=cvec_val,
+                has_images=False,
+                extra_marks=tuple(cache_marks_out) if cache_marks_out else (),
+            )
+        else:
+            self.embeddings.precommit_ctx = None
         return ids, thinking_on, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
@@ -15589,6 +18846,29 @@ class Service:
             n += 1
         return n
 
+    def _prefix_slice_has_image_tokens(self, prefix_ids) -> bool:
+        marks = getattr(self, "image_marks", None)
+        if not marks or not prefix_ids:
+            return False
+        mark, before, around = marks
+        tok_strs = [mark, before]
+        if isinstance(around, str):
+            tok_strs.append(around)
+        elif isinstance(around, (tuple, list)):
+            tok_strs.extend(around)
+        check_ids: set[int] = set()
+        for tok_str in tok_strs:
+            if tok_str:
+                try:
+                    enc = self.tok.encode(tok_str, parse_special=True)
+                except Exception:
+                    enc = None
+                if enc:
+                    check_ids.add(enc[0])
+        if not check_ids:
+            return False
+        return any(t in check_ids for t in prefix_ids)
+
     def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False) -> dict:
         """R1: `"strata_prefix"` marks the start of the prompt as a shared read-only prefix: a long document that many
         short questions follow.  Three ways to say where it ends: `{"messages": K}` (the first K messages), `{"message":
@@ -15606,9 +18886,6 @@ class Service:
         for k, v in spec.items():
             if not isinstance(v, int) or isinstance(v, bool) or v < (0 if k == "message" else 1):
                 raise ValueError(f"strata_prefix.{k}: a whole number ({'0' if k == 'message' else '1'} or more)")
-        if has_images:
-            print("[strata] strata_prefix ignored: the request has images", flush=True)
-            return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
 
         def safe_head_ids(msgs):
@@ -15622,11 +18899,17 @@ class Service:
 
         if "tokens" in spec:
             n = spec["tokens"]
+            if has_images and self._prefix_slice_has_image_tokens(ids[:n]):
+                print("[strata] strata_prefix ignored: the prefix slice has images", flush=True)
+                return {}
         elif "messages" in spec:
             k = spec["messages"]
             if k >= len(messages):
                 print(f"[strata] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and the "
                       "prefix must leave at least the last one", flush=True)
+                return {}
+            if has_images and images_of(messages[:k]):
+                print("[strata] strata_prefix ignored: the prefix slice has images", flush=True)
                 return {}
             head = safe_head_ids(messages[:k])
             if head is None:
@@ -15638,11 +18921,17 @@ class Service:
             if not isinstance(text, str) or chars > len(text):
                 print(f"[strata] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
                 return {}
+            if has_images and images_of(messages[:i]):
+                print("[strata] strata_prefix ignored: the prefix slice has images", flush=True)
+                return {}
             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
             head = safe_head_ids(cut)
             if head is None:
                 return {}
             n = self._lcp_len(head, ids)
+        if has_images and n > 0 and self._prefix_slice_has_image_tokens(ids[:n]):
+            print("[strata] strata_prefix ignored: the prefix slice has images", flush=True)
+            return {}
         if n < 1 or n >= len(ids) - 1:
             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
                   f"(common start {n})", flush=True)
@@ -15845,9 +19134,9 @@ class Service:
         - When `anchor` is omitted/null (or absent), renders tools + leading system prompt turns, stopping before
           Inkling 2's `Thinking effort level:` turn and before any `<|message_user|>` turn.
         """
-        if has_images:
-            raise ValueError("strata_pin does not support requests containing images")
         sys_end = next((i for i, m in enumerate(messages) if m.get("role") not in ("system", "developer")), len(messages))
+        if has_images and images_of(messages[:sys_end]):
+            raise ValueError("strata_pin does not support requests whose pinned prefix contains images")
         head = None
         if anchor:
             anchor_found = False
@@ -15902,6 +19191,8 @@ class Service:
             n = self._lcp_len(head, ids)
         if n < 1:
             raise ValueError("strata_pin produced an empty static prefix")
+        if has_images and self._prefix_slice_has_image_tokens(ids[:n]):
+            raise ValueError("strata_pin does not support requests whose pinned prefix contains images")
         return list(ids[:n])
 
     def _pin_file_path(self, name: str, resident: str = "ram") -> str | None:
@@ -15954,6 +19245,9 @@ class Service:
         """
         if resident == "spill":
             resident = "disk"
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.on_request_start()
 
         class _CombinedCancel:
             _fast_poll = True
@@ -16207,6 +19501,8 @@ class Service:
         then nothing else would.  The handler calls this when a request is done."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
         self.embeddings.recovery_rerender = None
+        self.embeddings.precommit_ctx = None
+        self.embeddings.precommit_gen = None
         self.embeddings.lazy_fallback = None
         self.embeddings.telemetry = None
         if path is not None:
@@ -16288,33 +19584,93 @@ class Service:
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
+        precommit_ctx = getattr(self.embeddings, "precommit_ctx", None)
+        self.embeddings.precommit_ctx = None
+        self.embeddings.precommit_gen = None
         try:
             capture_recent = bool(getattr(self, "restore_reasoning_enabled", False) and hasattr(self, "_reasoning_lock"))
-            if not capture_recent:
+            sched = self.__dict__.get("_turn_precommit")
+            capture_precommit = bool(sched is not None and sched.enabled and precommit_ctx is not None)
+            if not capture_recent and not capture_precommit:
                 yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
                                      suppress_tools=suppress_tools, cache_marks=cache_marks)
                 return
             reasoning, text, calls = [], [], []
-            for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
-                                           suppress_tools=suppress_tools, cache_marks=cache_marks):
-                if kind == "event":
-                    if payload.kind == "reasoning":
-                        reasoning.append(payload.text or "")
-                    elif payload.kind == "content":
-                        text.append(payload.text or "")
-                    elif payload.kind == "tool_call" and payload.call is not None:
-                        calls.append(payload.call)
-                elif kind == "sse_batch":
-                    field, _sse_bytes, joined = payload
-                    if field == "reasoning_content":
-                        reasoning.append(joined or "")
-                    elif field == "content":
-                        text.append(joined or "")
-                elif kind == "done":
-                    finished_ok = (payload.get("finish") != "cancel") if isinstance(payload, dict) else True
-                    if finished_ok:
-                        self._remember_reasoning(ids, "".join(text), calls, "".join(reasoning))
-                yield kind, payload
+            done_payload = None
+            had_error = False
+            try:
+                for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                               suppress_tools=suppress_tools, cache_marks=cache_marks):
+                    if kind == "event":
+                        if payload.kind == "reasoning":
+                            reasoning.append(payload.text or "")
+                        elif payload.kind == "content":
+                            text.append(payload.text or "")
+                        elif payload.kind == "tool_call" and payload.call is not None:
+                            calls.append(payload.call)
+                    elif kind == "sse_batch":
+                        field, _sse_bytes, joined = payload
+                        if field == "reasoning_content":
+                            reasoning.append(joined or "")
+                        elif field == "content":
+                            text.append(joined or "")
+                    elif kind == "done":
+                        done_payload = payload if isinstance(payload, dict) else None
+                        finished_ok = (payload.get("finish") != "cancel") if isinstance(payload, dict) else True
+                        if capture_recent and finished_ok:
+                            self._remember_reasoning(ids, "".join(text), calls, "".join(reasoning))
+                    yield kind, payload
+            except BaseException:
+                had_error = True
+                raise
+            finally:
+                precommit_gen = getattr(cancel, "_strata_precommit_gen", None)
+                if precommit_gen is None:
+                    precommit_gen = getattr(self.embeddings, "precommit_gen", None)
+                self.embeddings.precommit_gen = None
+                if (capture_precommit
+                        and not had_error
+                        and not (cancel is not None and cancel.is_set())
+                        and isinstance(done_payload, dict)
+                        and done_payload.get("finish") == "stop"
+                        and not done_payload.get("stop_sequence")
+                        and not done_payload.get("rejected_tool_calls")
+                        and not done_payload.get("unread_tool_markup")
+                        and precommit_ctx.prompt_len == len(ids)
+                        and precommit_ctx.prompt_ids_digest == self._ids_digest(ids)):
+                    ctx_use = precommit_ctx
+                    new_cvec = ctx_use.cvec
+                    if isinstance(sampling, dict):
+                        s_cvec = sampling.get("cvec")
+                        if s_cvec is None:
+                            s_cvec = sampling.get("experimental_speed_projection")
+                        if isinstance(s_cvec, bool):
+                            new_cvec = int(s_cvec)
+                    new_marks = ctx_use.extra_marks
+                    if cache_marks and not new_marks:
+                        new_marks = tuple(
+                            p for p in cache_marks
+                            if isinstance(p, int) and not isinstance(p, bool)
+                        )
+                    if new_cvec != ctx_use.cvec or new_marks != ctx_use.extra_marks:
+                        ctx_use = PrecommitContext(
+                            prompt_ids_digest=ctx_use.prompt_ids_digest,
+                            prompt_len=ctx_use.prompt_len,
+                            messages=ctx_use.messages,
+                            tools=ctx_use.tools,
+                            kwargs=ctx_use.kwargs,
+                            cvec=new_cvec,
+                            has_images=ctx_use.has_images,
+                            extra_marks=new_marks,
+                        )
+                    sched.schedule(
+                        ctx_use,
+                        ids,
+                        "".join(text),
+                        "".join(reasoning),
+                        calls,
+                        expected_gen=precommit_gen,
+                    )
         finally:
             if ka is not None:
                 ka.release()
@@ -16705,6 +20061,15 @@ class Service:
         if emb and getattr(self.engine, "split_engine", False) is not True:
             sampling = {**(sampling or {}), "image_pad": self.embeddings.pad}
         self.warm_stop.set()                            # a warm read (start_warm()) gives way
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            precommit_gen = sched.on_request_start()
+            self.embeddings.precommit_gen = precommit_gen
+            if cancel is not None:
+                try:
+                    setattr(cancel, "_strata_precommit_gen", precommit_gen)
+                except (AttributeError, TypeError):
+                    pass
         real_counted = False
         if self.warm_start and tools and not emb:
             self.keep_start(ids)
@@ -19213,11 +22578,25 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
-                                 "images": svc.vision is not None or svc.has_vision(), "api_key": bool(svc.api_key),
-                                 "image_generation": svc.images is not None, "api_monitor": svc.api_monitor,
-                                 "cvec": dict(CVEC_STATE),
-                                 "loaded": svc.loaded(), "service": "strata"})
+                has_images = svc.vision is not None or svc.has_vision()
+                dedup = bool(vision_preencode.enabled() and bool(svc.api_key) and has_images)
+                vshm = bool(svc.vision_shm_input_enabled() and self._is_loopback_client())
+                hdrs = {}
+                if dedup:
+                    hdrs["X-Linger-Frame-Dedup"] = "1"
+                if vshm:
+                    hdrs["X-Skydive-Vision-Shm"] = "1"
+                self._json(
+                    200,
+                    {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                     "images": has_images, "api_key": bool(svc.api_key),
+                     "linger_frame_dedup": dedup,
+                     "vision_shm": vshm,
+                     "image_generation": svc.images is not None, "api_monitor": svc.api_monitor,
+                     "cvec": dict(CVEC_STATE),
+                     "loaded": svc.loaded(), "service": "strata"},
+                    headers=hdrs or None,
+                )
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -19275,7 +22654,18 @@ def make_handler(svc: Service):
                     self._json(200, svc.slots_status())
             elif path == "/v1/status":
                 if self._authorized():
-                    self._json(200, svc.v1_status())
+                    has_images = svc.vision is not None or svc.has_vision()
+                    dedup = bool(vision_preencode.enabled() and bool(svc.api_key) and has_images)
+                    vshm = bool(svc.vision_shm_input_enabled() and self._is_loopback_client())
+                    hdrs = {}
+                    if dedup:
+                        hdrs["X-Linger-Frame-Dedup"] = "1"
+                    if vshm:
+                        hdrs["X-Skydive-Vision-Shm"] = "1"
+                    self._json(200, svc.v1_status(loopback=self._is_loopback_client()), headers=hdrs or None)
+            elif path == "/v1/loads":
+                if self._authorized():
+                    self._json(200, svc.v1_loads())
             elif path in ("/api/models", "/api/models/current"):
                 if self._authorized():
                     models = svc.models()
@@ -19366,6 +22756,10 @@ def make_handler(svc: Service):
                 except EngineStuck as e:                     # is a 503 with the reason, as on the request routes,
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
                 return
+            # Reuse chat admission, model leases, disconnect handling and usage accounting.
+            classifier = path in ("/v1/classifier", "/v1/systemone") and os.getenv("STRATA_DECISION_MODE") == "1"
+            if classifier:
+                path = "/v1/chat/completions"
             reserved = False
             try:
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
@@ -19387,6 +22781,9 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                decision = decision_api.Choice(req) if classifier else None
+                if decision is not None:
+                    req = decision.chat(req.get("model"))
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -19475,6 +22872,27 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path == "/v1/vision/preencode":
+                    if not vision_preencode.enabled():
+                        return self._json(404, {"error": {"message": "preencode disabled"}})
+                    if not getattr(svc, "api_key", ""):
+                        return self._json(403, {"error": {"message": "vision preencode requires --api-key"}})
+                    headers = getattr(self, "headers", None) or {}
+                    raw_img_url = req.get("image_url")
+                    if (isinstance(raw_img_url, str) and raw_img_url.startswith("vision_shm://")) or (
+                        vision_preencode._header(headers, "x-skydive-vision-shm") == "1"
+                    ):
+                        if not self._require_vision_shm_access():
+                            return
+                    model_err = svc.check_model(req)
+                    if model_err is not None:
+                        return self._json(404, {"error": model_err})
+                    owner = vision_preencode.scope(headers)
+                    self.cancel = threading.Event()
+                    self.cancel._strata_priority = parse_request_priority(headers, req)
+                    self._watch_client(self.cancel)
+                    code, reply = vision_preencode.preencode(svc, owner, req, self.cancel)
+                    return self._json(code, reply)
                 self._ephemeral_skip = None
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     model_err = svc.check_model(req)
@@ -19489,6 +22907,7 @@ def make_handler(svc: Service):
                     # with switch_on_request a request naming another installed model loads it first.  Its client is
                     # watched from here (#430 #431, #1999), so a client that leaves while it waits gives up its place.
                     self.cancel = threading.Event()
+                    self.cancel._strata_priority = parse_request_priority(getattr(self, "headers", None), req)
                     self._watch_client(self.cancel)
                     if ephemeral_pin is not None and ephemeral_pin["resident"] == "cache":
                         _, skip_reason = self.held.enter_context(svc.try_use_loaded_model(
@@ -19512,6 +22931,17 @@ def make_handler(svc: Service):
                                                      "the engine again", "type": "server_error"}}
                     self._json(code, body)
                 elif path == "/v1/chat/completions":
+                    headers = getattr(self, "headers", None) or {}
+                    if self._ephemeral_skip is None and vision_preencode._header(headers, "x-skydive-frames") == "1":
+                        if not vision_preencode.enabled() or svc.vision is None:
+                            return self._json(409, {"missingKeys": [], "error": "frame cache unavailable"})
+                        if not getattr(svc, "api_key", ""):
+                            return self._json(409, {"missingKeys": [], "error": "frame cache requires --api-key"})
+                        missing = svc.vision.frame_store.hydrate(vision_preencode.scope(headers), req.get("messages"))
+                        if missing:
+                            return self._json(409, {"missingKeys": missing})
+                    if decision is not None:
+                        self.cancel._strata_decision = decision
                     self._openai(req)
                 elif path == "/v1/messages":
                     self._anthropic(req)
@@ -19521,6 +22951,8 @@ def make_handler(svc: Service):
                     self._images(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
+            except decision_api.DecisionError as e:
+                self._json(503, {"error": {"type": "decision_error", "message": str(e)}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
@@ -19798,6 +23230,73 @@ def make_handler(svc: Service):
             return bool(origin) and origin.split("://", 1)[-1] != self.headers.get("Host", "") and \
                 origin not in svc.trusted_origins
 
+        def _is_loopback_client(self) -> bool:
+            if self._foreign_origin():
+                return False
+            headers = getattr(self, "headers", None)
+            if headers is not None:
+                for hdr in ("X-Forwarded-For", "Forwarded", "CF-Connecting-IP", "X-Real-IP", "Via", "True-Client-IP"):
+                    val = vision_preencode._header(headers, hdr)
+                    if val is not None and str(val).strip():
+                        return False
+            addr = (getattr(self, "client_address", None) or ("",))[0]
+            if not isinstance(addr, str) or not addr:
+                return False
+            host = addr.split("%", 1)[0].strip()
+            if host in ("localhost", "127.0.0.1", "::1"):
+                return True
+            try:
+                ip = ipaddress.ip_address(host)
+                mapped = getattr(ip, "ipv4_mapped", None)
+                if mapped is not None:
+                    ip = mapped
+                return bool(ip.is_loopback)
+            except ValueError:
+                return False
+
+        def _require_vision_shm_access(self) -> bool:
+            if not self._is_loopback_client():
+                self._json(403, {"error": {"type": "forbidden",
+                                           "message": "vision_shm is only permitted from authenticated loopback sessions"}})
+                return False
+            if not getattr(svc, "api_key", ""):
+                self._json(403, {"error": {"type": "forbidden",
+                                           "message": "vision_shm requires --api-key"}})
+                return False
+            if not shm_enabled() or not shm_available():
+                raise ValueError("vision_shm is unavailable")
+            return True
+
+        def _prefetch_vision_shm(self, messages) -> dict[str, bytes] | None:
+            shm_urls = [src for src in images_of(messages) if isinstance(src, str) and src.startswith("vision_shm://")]
+            headers = getattr(self, "headers", None) or {}
+            has_shm_hdr = vision_preencode._header(headers, "x-skydive-vision-shm") == "1"
+            if not shm_urls and not has_shm_hdr:
+                return {}
+            if not self._require_vision_shm_access():
+                return None
+            out: dict[str, bytes] = {}
+            by_key: dict[tuple[str, int, str], bytes] = {}
+            total_bytes = 0
+            for src in shm_urls:
+                if src in out:
+                    continue
+                name, byte_len, fmt, _, _ = parse_vision_shm_url(src, max_bytes=vision_preencode.MAX_FRAME)
+                canon = (name, byte_len, fmt)
+                cached = by_key.get(canon)
+                if cached is not None:
+                    out[src] = cached
+                    continue
+                if len(by_key) >= MAX_PREFETCH_SHM_IMAGES:
+                    raise ValueError("vision_shm image count budget exceeded")
+                if total_bytes + byte_len > MAX_PREFETCH_SHM_BYTES:
+                    raise ValueError("vision_shm total byte budget exceeded")
+                raw_bytes = read_input_shm_bytes(name, byte_len, expected_fmt=fmt, max_bytes=vision_preencode.MAX_FRAME)
+                by_key[canon] = raw_bytes
+                total_bytes += len(raw_bytes)
+                out[src] = raw_bytes
+            return out
+
         def _no_local_images(self, messages):
             """A web page of another origin must not have a file on this computer read as an image.  Without an
             api_key, _foreign_page refuses such a page unless cors_origins lets it in - and a page cors_origins lets
@@ -19988,6 +23487,9 @@ def make_handler(svc: Service):
                 messages, tools, kw = openai_to_messages(req)
                 require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
                 self._no_local_images(messages)
+                prefetched_shm = self._prefetch_vision_shm(messages)
+                if prefetched_shm is None:
+                    return
                 no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
                 prompt_tools = tools
                 active_tools = None if no_tools else tools
@@ -20063,7 +23565,25 @@ def make_handler(svc: Service):
                 validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
                 stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
                 check_request_sampling(req)                       # ... and a sampling field of the wrong type
-                ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)
+                ids, thinking, max_new = svc.prepare(
+                    messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel,
+                    prefetched_images=prefetched_shm,
+                )
+                decision = getattr(cancel, "_strata_decision", None)
+                if decision is not None:
+                    if (getattr(svc.engine, "info", None) or {}).get("decision") != 1 or max_new != 1:
+                        raise decision_api.DecisionError("a decision-enabled strata-poly engine is required")
+                    decision.configure_calibration(svc.decision_calibration())
+                    decision.bind(svc.tok)
+                    if decision.stable and svc.engine.info.get("decision_stable") != 1:
+                        raise decision_api.DecisionError("stable_field requires stable decision support")
+                    if decision.field is not None:
+                        if svc.engine.info.get("decision_kv") != 1:
+                            raise decision_api.DecisionError(
+                                "decision KV requires an updated engine, --shared-prefix-mib and >=3 checkpoints")
+                        ids = decision.checkpoints(svc.tok, ids)
+                    else:
+                        ids = decision.append_prefix(svc.tok, ids)
                 pin_resolved = req.pop("_strata_pin_resolved", None)
                 if pin_resolved is not None:
                     self._end_tokenizing(cancel)
@@ -20115,7 +23635,16 @@ def make_handler(svc: Service):
                         chunks = structured_chunks(chunks, validator)
                     chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
-                return self._json(200, openai_collect(chunks))
+                result = openai_collect(chunks)
+                decision = getattr(cancel, "_strata_decision", None)
+                if decision is not None and decision.needs_second_step():
+                    ids2 = decision.begin_second_step(ids)
+                    chunks2 = openai_chunks(svc, req, ids2, thinking, active_tools, max_new, cancel, run=None,
+                                            force=force, suppress_tools=no_tools)
+                    chunks2 = self._capture(chunks2, "openai")
+                    result2 = openai_collect(chunks2)
+                    return self._json(200, decision.response(result, result2))
+                return self._json(200, decision.response(result) if decision is not None else result)
             self._sse()
             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
@@ -20264,7 +23793,10 @@ def make_handler(svc: Service):
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
             try:
                 self._hold_interactive()
-                ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
+                prepared = self._responses_prepare(req, cancel)
+                if prepared is None:
+                    return
+                ids, thinking, tools, max_new, asm, validator, req, force = prepared
             except ClientGone:
                 self._note(outcome="disconnected")
                 return
@@ -20399,8 +23931,11 @@ def make_handler(svc: Service):
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
             try:
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
+                prefetched_shm = self._prefetch_vision_shm(messages)
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
+            if prefetched_shm is None:
+                return None
             try:
                 messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(prompt_tools))
             except ValueError as e:
@@ -20435,13 +23970,13 @@ def make_handler(svc: Service):
             try:
                 try:
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=tok_cancel)
+                                                          req=req, cancel=tok_cancel, prefetched_images=prefetched_shm)
                 except ValueError:
                     if shown is prompt_tools:
                         raise
                     shown = prompt_tools                     # too long with the kept tools: the request as sent
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=tok_cancel)
+                                                          req=req, cancel=tok_cancel, prefetched_images=prefetched_shm)
             except ResponsesError:
                 raise
             except ValueError as e:                          # too long for the context, an image without vision
@@ -20495,6 +24030,9 @@ def make_handler(svc: Service):
                 req = {k: v for k, v in req.items() if k not in (*_GRAMMAR_KEYS, THINK_BUDGET_KEY)}
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
+            prefetched_shm = self._prefetch_vision_shm(messages)
+            if prefetched_shm is None:
+                return
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
             no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
             prompt_tools = tools
@@ -20512,7 +24050,7 @@ def make_handler(svc: Service):
             try:
                 ids, thinking, max_new = svc.prepare(
                     messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel,
-                    anthropic_req=req, cache_marks_out=cache_marks,
+                    anthropic_req=req, cache_marks_out=cache_marks, prefetched_images=prefetched_shm,
                 )
             except ContextOverflow as e:
                 raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, PolyStrata's sentence after it
@@ -20532,7 +24070,7 @@ def make_handler(svc: Service):
                 try:
                     ids, thinking, max_new = svc.prepare(
                         messages, prompt_tools, kw_no_think, req_max, force=force, req=req, cancel=cancel,
-                        anthropic_req=req, cache_marks_out=cache_marks,
+                        anthropic_req=req, cache_marks_out=cache_marks, prefetched_images=prefetched_shm,
                     )
                 except ContextOverflow as e:
                     raise ValueError(e.anthropic_text()) from None
@@ -20819,6 +24357,20 @@ VISION_NO_RESERVE_BY_DEFAULT = True
 DARWIN_SMALL_RAM_VISION_MAX_BYTES = 24 * (1 << 30)
 
 
+def _poly_state_arena_budgets(cfg: dict) -> tuple[float | None, float | None]:
+    """Return `(vram_mib, unified_ram_mib)` for opt-in `poly_state_arena_policy`."""
+    if gpu_all_off(cfg):
+        return None, None
+    backend = str(cfg.get("backend") or ("metal" if sys.platform == "darwin" else "cuda")).strip().lower()
+    if backend == "metal" and sys.platform == "darwin":
+        ram = _darwin_total_ram_bytes()
+        return None, (float(ram) / float(1 << 20)) if ram else None
+    if backend == "cuda" and sys.platform != "darwin":
+        mib = _cuda_gpu_total_mib(cfg)
+        return (float(mib) if mib else None), None
+    return None, None
+
+
 def _darwin_total_ram_bytes() -> int | None:
     """Total physical host RAM in bytes on macOS, or None when unavailable."""
     if sys.platform != "darwin":
@@ -20833,41 +24385,296 @@ def _darwin_total_ram_bytes() -> int | None:
     return None
 
 
+WIN_SM120_8G_VRAM_MIN_MIB = 7 * 1024
+WIN_SM120_8G_VRAM_MAX_MIB = 10 * 1024
+WIN_SM120_8G_MIN_HOST_RAM_GIB = 28.0
+WIN_SM120_8G_LOW_RAM_MIN_HOST_RAM_GIB = 12.0
+_CUDA_MULTI_GPU_ARGS = (
+    "--layer-split",
+    "--peer-device",
+    "--expert-gpu",
+    "--expert-cache-device1",
+    "--expert-cache-device2",
+    "--expert-cache-device3",
+)
+
+
+def _effective_env(cfg: dict | None, env: dict | None) -> dict | None:
+    if env is not None:
+        return env
+    if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict):
+        return cfg["env"]
+    return None
+
+
+def _cfg_gpu_list(cfg: dict | None) -> list[int]:
+    """GPU index list for a run config; ignores vision sub-config boolean `gpu=True/False`."""
+    if not isinstance(cfg, dict) or isinstance(cfg.get("gpu"), bool):
+        return []
+    return gpu_list(cfg)
+
+
+def _cuda_visible_devices(cfg: dict, env: dict | None = None) -> tuple[bool, list[str]]:
+    """Effective CUDA_VISIBLE_DEVICES matching child_env precedence (cfg['env'] > env > os.environ)."""
+    cfg_env = cfg.get("env") if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict) else {}
+    if "CUDA_VISIBLE_DEVICES" in cfg_env:
+        raw = str(cfg_env["CUDA_VISIBLE_DEVICES"] or "").strip()
+        return True, [t.strip() for t in raw.split(",") if t.strip()]
+    if isinstance(env, dict) and "CUDA_VISIBLE_DEVICES" in env:
+        raw = str(env["CUDA_VISIBLE_DEVICES"] or "").strip()
+        return True, [t.strip() for t in raw.split(",") if t.strip()]
+    if "CUDA_VISIBLE_DEVICES" in os.environ:
+        raw = str(os.environ.get("CUDA_VISIBLE_DEVICES") or "").strip()
+        return True, [t.strip() for t in raw.split(",") if t.strip()]
+    return False, []
+
+
+def _cuda_gpu_info(cfg: dict, env: dict | None = None) -> dict | None:
+    """Probe the configured NVIDIA GPU via nvidia-smi: total_mib, and on Windows compute_cap + driver_model."""
+    if sys.platform == "darwin":
+        return None
+    try:
+        selector: str | None = None
+        if isinstance(cfg, dict) and cfg.get("cuda_device") is not None:
+            raw_cd = str(cfg["cuda_device"]).strip()
+            if raw_cd:
+                selector = raw_cd
+        if selector is None:
+            gpus = _cfg_gpu_list(cfg)
+            if gpus:
+                selector = str(gpus[0])
+            else:
+                cvd_set, cvd_tokens = _cuda_visible_devices(cfg, env=env)
+                if cvd_set:
+                    if not cvd_tokens or cvd_tokens[0].lower() in ("-1", "none"):
+                        return None
+                    selector = cvd_tokens[0]
+                else:
+                    selector = "0"
+        query = "memory.total,compute_cap,driver_model.current" if sys.platform == "win32" else "memory.total"
+        r = subprocess.run(
+            ["nvidia-smi", "-i", selector, f"--query-gpu={query}", "--format=csv,noheader,nounits"],
+            capture_output=True, stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=5,
+            **windows_no_window_kwargs(),
+        )
+        if r.returncode != 0:
+            return None
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        if not lines:
+            return None
+        parts = [p.strip() for p in lines[0].split(",")]
+        total_mib = int(round(float(parts[0])))
+        if total_mib <= 0:
+            return None
+        compute_cap: tuple[int, int] | None = None
+        if len(parts) >= 2 and "." in parts[1]:
+            maj_s, min_s = parts[1].split(".", 1)
+            try:
+                compute_cap = (int(maj_s.strip()), int(min_s.strip()))
+            except ValueError:
+                compute_cap = None
+        driver_model = parts[2].upper() if len(parts) >= 3 and parts[2] else None
+        return {"total_mib": total_mib, "compute_cap": compute_cap, "driver_model": driver_model}
+    except Exception:
+        return None
+
+
+def _cuda_gpu_total_mib(cfg: dict) -> int | None:
+    """Total VRAM in MiB of the configured NVIDIA GPU via nvidia-smi, or None when unavailable."""
+    info = _cuda_gpu_info(cfg)
+    return info["total_mib"] if info else None
+
+
+def _win8g_vision_default_allowed(cfg: dict, vcfg: dict | None = None) -> bool:
+    """True when a top-level run config (and optional vision sub-config) is eligible for
+    Windows 8 GiB sm_120 WDDM vision defaults (single-GPU strata-poly CUDA, no split/replicas/pinned cuda_device)."""
+    if not isinstance(cfg, dict):
+        return False
+    if not poly_engine(cfg):
+        return False
+    if cfg.get("backend") not in (None, "cuda"):
+        return False
+    if cfg.get("replicas") or cfg.get("split_serve"):
+        return False
+    try:
+        gpus = _cfg_gpu_list(cfg)
+    except (TypeError, ValueError):
+        return False
+    if len(gpus) > 1:
+        return False
+    if "args" in cfg and layer_split_of(cfg):
+        return False
+    vis = vcfg if isinstance(vcfg, dict) else (cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None)
+    if vis and vis.get("cuda_device") is not None:
+        return False
+    if any(str(a).split("=", 1)[0] in _CUDA_MULTI_GPU_ARGS for a in (cfg.get("args") or ())):
+        return False
+    return True
+
+
+def _is_win_sm120_8g_wddm_gpu(cfg: dict | None = None, env: dict | None = None) -> bool:
+    """Strict hardware-tier whitelist matching engine/src/poly/cuda_hw_topo.hpp:is_cuda_sm120_8g_wddm_tier
+    (and opt-in is_cuda_sm120_8g_wddm_16g_tier under STRATA_CUDA_WIN8G_LOW_RAM=1).
+    Fail-closed on any missing or unknown field; zero subprocess calls off Windows."""
+    if sys.platform != "win32":
+        return False
+    eff_env = _effective_env(cfg, env)
+    if _cuda_autotune_off(eff_env):
+        return False
+    if vision_reader.shared_memory_nvidia_host():
+        return False
+    if isinstance(cfg, dict):
+        if cfg.get("backend") not in (None, "cuda"):
+            return False
+        if cfg.get("replicas") or cfg.get("split_serve"):
+            return False
+        if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("cuda_device") is not None:
+            return False
+        try:
+            gpus = _cfg_gpu_list(cfg)
+        except (TypeError, ValueError):
+            return False
+        if len(gpus) > 1:
+            return False
+        if cfg.get("cuda_device") is None and not gpus:
+            cvd_set, cvd_tokens = _cuda_visible_devices(cfg, env=env)
+            if cvd_set and len(cvd_tokens) != 1:
+                return False
+        if any(str(a).split("=", 1)[0] in _CUDA_MULTI_GPU_ARGS for a in (cfg.get("args") or ())):
+            return False
+    host_ram_gib = _qwen4_host_ram_gib()
+    if host_ram_gib < WIN_SM120_8G_MIN_HOST_RAM_GIB:
+        if not (
+            host_ram_gib >= WIN_SM120_8G_LOW_RAM_MIN_HOST_RAM_GIB
+            and _parse_tri_bool_env("STRATA_CUDA_WIN8G_LOW_RAM", eff_env) is True
+        ):
+            return False
+    info = _cuda_gpu_info(cfg or {}, env=env)
+    if not info:
+        return False
+    return (
+        info.get("compute_cap") == (12, 0)
+        and info.get("driver_model") == "WDDM"
+        and WIN_SM120_8G_VRAM_MIN_MIB <= int(info.get("total_mib") or 0) <= WIN_SM120_8G_VRAM_MAX_MIB
+    )
+
+
+def _cuda_elastic_budget_enabled(cfg: dict | None = None, env: dict | None = None) -> bool:
+    """Tighter CUDA elastic vision sizing and on-demand coexistence: explicit env var wins
+    (even over STRATA_CUDA_AUTOTUNE=0), else default ON strictly on Windows 8 GiB sm_120 WDDM."""
+    ov = _parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", _effective_env(cfg, env))
+    if ov is not None:
+        return ov
+    return _is_win_sm120_8g_wddm_gpu(cfg, env)
+
+
+def _cuda_fast_handoff_enabled(cfg: dict | None = None, env: dict | None = None) -> bool:
+    """Skip the 0.2 s post-shrink sleep when engine reports enough free VRAM: explicit env var wins
+    (even over STRATA_CUDA_AUTOTUNE=0), else default ON strictly on Windows 8 GiB sm_120 WDDM."""
+    ov = _parse_tri_bool_env("STRATA_VISION_CUDA_FAST_HANDOFF", _effective_env(cfg, env))
+    if ov is not None:
+        return ov
+    return _is_win_sm120_8g_wddm_gpu(cfg, env)
+
+
+def _cuda_vit_fast_enabled(cfg: dict | None = None, env: dict | None = None) -> bool:
+    """CUDA vision fast path (no dead 1 GiB score buffer): explicit env var wins
+    (even over STRATA_CUDA_AUTOTUNE=0), else default ON strictly on Windows 8 GiB sm_120 WDDM."""
+    ov = _parse_tri_bool_env("STRATA_VIT_CUDA_FAST", _effective_env(cfg, env))
+    if ov is not None:
+        return ov
+    return _is_win_sm120_8g_wddm_gpu(cfg, env)
+
+
+def _service_vision_fast_handoff(v) -> bool:
+    """Resolve fast VRAM handoff for Service._vision_up using explicit env > STRATA_CUDA_AUTOTUNE=0 >
+    cached Vision._cuda_fast_handoff_default > tier probe for test doubles."""
+    v_cfg = getattr(v, "_vision_cfg", None)
+    v_env = getattr(v, "_vision_env", None)
+    eff_env = _effective_env(v_cfg, v_env)
+    ov = _parse_tri_bool_env("STRATA_VISION_CUDA_FAST_HANDOFF", eff_env)
+    if ov is not None:
+        return ov
+    if _cuda_autotune_off(eff_env):
+        return False
+    cached = getattr(v, "_cuda_fast_handoff_default", None)
+    if isinstance(cached, bool):
+        return cached
+    return bool(
+        getattr(v, "elastic", False)
+        and not getattr(v, "on_cpu", False)
+        and _cuda_fast_handoff_enabled(v_cfg, v_env)
+    )
+
+
+def _vision_on_demand_decision(cfg: dict) -> tuple[bool, bool]:
+    """Return `(on_demand, is_win8g_poly)` with at most one nvidia-smi probe."""
+    vis = cfg.get("vision")
+    if not VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("gpu") is not True or "elastic" in vis:
+        return False, False
+    if vis.get("cuda_device") is not None:
+        return False, False
+    backend = cfg.get("backend")
+    name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
+    if sys.platform == "darwin":
+        if backend not in (None, "metal"):
+            return False, False
+        if name != vision_reader.CPU_READER:
+            return False, False
+        ram = _darwin_total_ram_bytes()
+        return (ram is not None and ram <= DARWIN_SMALL_RAM_VISION_MAX_BYTES), False
+    if backend not in (None, "cuda", "hip"):
+        return False, False
+    args = [str(a) for a in (cfg.get("args") or [])]
+    gpus = gpu_list(cfg)
+    if (
+        backend in (None, "cuda")
+        and len(gpus) <= 1
+        and not vision_reader.shared_memory_nvidia_host()
+        and name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+    ):
+        ov = _parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", _effective_env(cfg, None))
+        if ov is True:
+            if cfg.get("replicas") or cfg.get("split_serve"):
+                return False, False
+            if not gpus:
+                cvd_set, cvd_tokens = _cuda_visible_devices(cfg)
+                if cvd_set and len(cvd_tokens) > 1:
+                    return False, False
+            if any(a.split("=", 1)[0] in _CUDA_MULTI_GPU_ARGS for a in args):
+                return False, False
+            if poly_engine(cfg):
+                total_mib = _cuda_gpu_total_mib(cfg)
+                if total_mib is not None and total_mib <= 25 * 1024:
+                    return True, False
+        elif ov is None and sys.platform == "win32" and poly_engine(cfg):
+            if _cuda_elastic_budget_enabled(cfg):
+                return True, True
+    if len(gpus) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
+        return False, False
+    if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
+        return (
+            VISION_ON_DEMAND_AMD_BY_DEFAULT
+            and name in (vision_reader.GPU_READER, vision_reader.GPU_READER + ".exe")
+            and bool(vis.get("cpu_exe"))
+        ), False
+    if vision_reader.shared_memory_nvidia_host():      # a DGX Spark: the reader stays loaded (owner 2026-11-11; vision_reader.shared_memory_nvidia_host)
+        return False, False
+    return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe"), False
+
+
 def vision_on_demand_by_default(cfg: dict) -> bool:
     """True when this config's GPU reader should start on demand without the config saying so: a GPU reader (vision.gpu) of the NVIDIA
     kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise;
     or on <= 24 GiB macOS Metal (strata-vision, where the encoder unloads immediately after encoding before prompt prefill).  Not Intel, not > 24 GiB Macs,
     not a reader pinned to another card (vision.cuda_device)."""
-    vis = cfg.get("vision")
-    if not VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("gpu") is not True or "elastic" in vis:
-        return False
-    if vis.get("cuda_device") is not None:
-        return False
-    backend = cfg.get("backend")
-    name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
-    if sys.platform == "darwin":
-        if backend not in (None, "metal"):
-            return False
-        if name != vision_reader.CPU_READER:
-            return False
-        ram = _darwin_total_ram_bytes()
-        return ram is not None and ram <= DARWIN_SMALL_RAM_VISION_MAX_BYTES
-    if backend not in (None, "cuda", "hip"):
-        return False
-    args = [str(a) for a in (cfg.get("args") or [])]
-    if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
-        return False
-    if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
-        return VISION_ON_DEMAND_AMD_BY_DEFAULT and name in (vision_reader.GPU_READER, vision_reader.GPU_READER + ".exe") and bool(vis.get("cpu_exe"))
-    if vision_reader.shared_memory_nvidia_host():      # a DGX Spark: the reader stays loaded (owner 2026-11-11; vision_reader.shared_memory_nvidia_host)
-        return False
-    return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+    return _vision_on_demand_decision(cfg)[0]
 
 
 def apply_vision_defaults(cfg: dict) -> dict:
     """cfg with the on-demand reader switched on (vision.elastic) where vision_on_demand_by_default says so; the same dict.
-    macOS <= 24 GiB: turns on vision.elastic and vision.elastic_release_after_encode (unless already set) without injecting
-    --vram-reserve-mib or vram_elastic (strata-poly on Metal already supports VRAM natively).
+    macOS <= 24 GiB: turns on vision.elastic, vision.elastic_release_after_encode and vision.fast_warmup (unless already
+    set) without injecting --vram-reserve-mib or vram_elastic (strata-poly on Metal already supports VRAM natively).
     NVIDIA (owner 11-11, "picture reader loaded on demand with no memory reserve": Ok): no room is held back for the reader before the first
     picture.  The expert cache is started in segments ("vram_elastic": the engine's --vram-elastic) and makes the reader's room when a picture
     arrives, then takes it back after vision.elastic_idle_s; the reserve setup wrote (700 MiB, or none) stays as it is.  Measured on an RTX A6000
@@ -20875,15 +24682,30 @@ def apply_vision_defaults(cfg: dict) -> dict:
     A config that says "vram_elastic" itself, and AMD (no shrinking expert cache on HIP), keep the room in the reserve as before: the reserve
     setup writes for a GPU reader that stays on the card (700 MiB, or none) becomes VISION_RESERVE_MIB; a reserve the person or the app chose
     (any other number) is kept."""
-    if not vision_on_demand_by_default(cfg):
+    on_demand, is_win8g_poly = _vision_on_demand_decision(cfg)
+    if not on_demand:
         return cfg
     if sys.platform == "darwin":
         vis = {**cfg["vision"], "elastic": True}
         if "elastic_release_after_encode" not in vis:
             vis["elastic_release_after_encode"] = True
+        vis.setdefault("fast_warmup", True)
         cfg["vision"] = vis
         return cfg
     cfg["vision"] = {**cfg["vision"], "elastic": True}
+    if (
+        sys.platform == "win32"
+        and poly_engine(cfg)
+        and "elastic_release_after_encode" not in cfg["vision"]
+        and (
+            is_win8g_poly
+            or (
+                _parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", _effective_env(cfg, None)) is True
+                and _is_win_sm120_8g_wddm_gpu(cfg)
+            )
+        )
+    ):
+        cfg["vision"]["elastic_release_after_encode"] = True
     if VISION_NO_RESERVE_BY_DEFAULT and cfg.get("backend") != "hip" and "vram_elastic" not in cfg:
         cfg["vram_elastic"] = True                     # the cache gives the reader its room when a picture comes; nothing is held back before
         return cfg
@@ -21020,10 +24842,12 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         min_answer = number("min_answer_tokens", int, "a whole number of tokens")
     if isinstance(min_answer, bool) or min_answer < 0:
         raise ValueError(f'"min_answer_tokens" must be 0 or more, not {min_answer!r}')
+    proactive_precommit = parse_proactive_turn_precommit(cfg, over)
     return {
         # on unless the command line or the config turns it off (0.2.17: a max_tokens that does not fit is shortened, not a 400)
         "fit_max_tokens": over["fit_max_tokens"] if "fit_max_tokens" in over else cfg.get("fit_max_tokens") is not False,
         "min_answer_tokens": min_answer,
+        "proactive_turn_precommit": proactive_precommit,
         "reasoning_close_retry": cfg.get("reasoning_close_retry") is True,   # #1053: opt-in, off by default
         "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
         "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
@@ -21081,7 +24905,38 @@ def engine_exe(cfg: dict) -> str:
     return cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
 
 
-_start_options = {"offline": False, "batch_telemetry": None}   # the command line's: the same for every model this process starts
+_start_options = {"offline": False, "batch_telemetry": None, "_prof": None}   # the command line's: the same for every model this process starts
+
+
+def _resolve_cfg_exe_safe(cfg: dict) -> str:
+    """Resolve cfg['exe'] with the same component/relative-path logic as start_model() without failing."""
+    raw = cfg.get("exe")
+    if not raw:
+        return ""
+    if engine_component.is_reference(raw):
+        try:
+            return _component_exe(raw, cfg)
+        except BaseException:
+            return str(raw)
+    return raw if os.path.isabs(raw) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", raw))
+
+
+def _startup_needs_tok_before_spawn(cfg: dict) -> bool:
+    """True when start_model() needs the real tokenizer before spawning the engine
+    (legacy non-poly strata binaries with effort_position == 'end')."""
+    if cfg.get("effort_position") != "end":
+        return False
+    exe = _resolve_cfg_exe_safe(cfg)
+    if not _is_poly_binary(cfg, exe):
+        return True
+    fb = cfg.get("split_fallback")
+    if isinstance(fb, dict) and fb.get("exe"):
+        cfg2 = {k: v for k, v in cfg.items() if k not in SPLIT_KEYS + ("exe", "args", "env", "layer_split", "replicas", "user_args", "drafting")}
+        cfg2.update(fb)
+        exe2 = _resolve_cfg_exe_safe(cfg2)
+        if not _is_poly_binary(cfg2, exe2):
+            return True
+    return False
 
 
 def start_model(cfg: dict, tok, lazy: bool = False):
@@ -21090,7 +24945,11 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     card groups).  SystemExit for
     a config that cannot be used, RuntimeError for an engine that does not start."""
     offline, batch_telemetry = _start_options["offline"], _start_options["batch_telemetry"]
+    prof_box = _start_options.get("_prof")
     vision = None
+    vision_init_ms = 0.0
+    vision_mode = "none"
+    vision_async = False
     # The engine's own environment. It carries the offline policy too: an engine that fetched a
     # missing shard or a plugin would break the promise the flag makes.
     env = child_env(cfg, offline=offline)
@@ -21102,10 +24961,6 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
         print(line, flush=True)
     if cfg.get("vision"):
-        elastic = cfg["vision"].get("elastic") is True
-        print("the vision encoder starts with the first picture (elastic) ..." if elastic else
-              "loading the vision encoder ..." if not lazy else
-              "vision encoder unloaded; it starts with the model ...", flush=True)
         # relative paths are the config's cwd's, as for the engine below
         vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
@@ -21115,6 +24970,17 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         pw_cap = _configured_pool_workers(cfg)
         if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
             vcfg["threads"] = pw_cap
+        elastic = (
+            Vision.elastic_of(vcfg)
+            if hasattr(Vision, "elastic_of")
+            else (vcfg.get("elastic") is True or ("elastic" not in vcfg and not vcfg.get("gpu")))
+        )
+        vision_async = (not lazy) and (not elastic) and server_parallel_startup_enabled()
+        vision_mode = "elastic" if elastic else ("lazy" if lazy else ("async" if vision_async else "sync"))
+        if not vision_async:
+            print("the vision encoder starts with the first picture (elastic) ..." if elastic else
+                  "loading the vision encoder ..." if not lazy else
+                  "vision encoder unloaded; it starts with the model ...", flush=True)
         # strata-poly: an elastic GPU encoder works as with the Strata project's engine.  Its image turns ask the
         # VRAM command for the startup reserve plus elastic_mib and give it back with a bare VRAM (Service._vision_up,
         # _engine_reserve, _poly_startup_reserve), so the reserve of 0 that once kept it off is not asked any more.
@@ -21126,8 +24992,12 @@ def start_model(cfg: dict, tok, lazy: bool = False):
                   "encoder's GPU, or the first picture may not get it", flush=True)
         if shm_enabled() and shm_available():
             sweep_orphan_linux_shm()
+        t_vi0 = time.perf_counter() if isinstance(prof_box, dict) else 0.0
         vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                        env=vision_env(cfg, env), lazy=lazy)
+                        env=vision_env(cfg, env), lazy=lazy or vision_async,
+                        allow_win8g_default=_win8g_vision_default_allowed(cfg, vcfg))
+        if isinstance(prof_box, dict):
+            vision_init_ms = (time.perf_counter() - t_vi0) * 1000.0
     print("model unloaded; the first request loads it ..." if lazy else
           "loading the model (the first start takes a minute or two) ...", flush=True)
     warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])      # #1080
@@ -21178,12 +25048,22 @@ def start_model(cfg: dict, tok, lazy: bool = False):
             split_mod.check_cfg(cfg, split)
     except split_mod.SplitConfigError as e:
         raise SystemExit(f"[strata] config {e}")
+    t_eng0 = time.perf_counter() if isinstance(prof_box, dict) else 0.0
     if groups:
         engine = start_replicas(cfg, groups, exe, effort_cli or [], lazy, offline=offline)
     elif split:
         engine = start_split(cfg, split, exe, effort_cli or [], lazy, offline=offline)
     else:
         engine = start_engine_or_fallback(cfg, exe, effort_cli, env, lazy, tok, offline=offline, batch_telemetry=batch_telemetry)
+    engine_start_ms = (time.perf_counter() - t_eng0) * 1000.0 if isinstance(prof_box, dict) else 0.0
+    # Start non-elastic Vision AFTER engine READY so strata-poly's fill_expert_cache() never races Vision VRAM.
+    if vision_async and vision is not None and not getattr(vision, "elastic", False) and hasattr(vision, "start_async"):
+        print("starting the vision encoder in the background ...", flush=True)
+        vision.start_async()
+    if isinstance(prof_box, dict):
+        prof_box["vision_init_ms"] = vision_init_ms
+        prof_box["vision_mode"] = vision_mode
+        prof_box["engine_start_ms"] = engine_start_ms
     effort_end = effort_cli if effort_cli is not None else (True if effort_end_on else None)
     engine.silence_s = silence                      # an attribute of its own: restart() keeps it
     for target in (getattr(engine, "engines", None) or ([engine.decode] if hasattr(engine, "decode") else [engine])):
@@ -21211,7 +25091,8 @@ def shutdown(svc: Service, httpd, hub=None) -> None:
     ones the server started with (#37) - and the MCP servers PolyStrata started."""
     engine, vision = svc.engine, svc.vision
     svc.idle_stop.set()                                 # no idle unload of an engine that is being closed
-    closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+    precommit_shutdown = svc._turn_precommit.shutdown if hasattr(svc, "_turn_precommit") else None
+    closers = [httpd.shutdown, precommit_shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
                hub.close if hub is not None else None]
     for close in filter(None, closers):
         try:
@@ -21333,6 +25214,13 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
 
 
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
+    startup_prof = startup_prof_enabled()
+    t_main_start = time.perf_counter() if startup_prof else 0.0
+    prof_tok_ms = 0.0
+    prof_tok_wait_ms = 0.0
+    prof_vision_init_ms = 0.0
+    prof_vision_mode = "none"
+    prof_engine_start_ms = 0.0
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
         _pf.adopt_user_defaults()
@@ -21374,6 +25262,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt-in graceful drain deadline in seconds (0..300) before owned requests are cancelled")
     ap.add_argument("--parallel", type=int, default=None,
                     help="request this many simultaneous engine slots without changing the saved config")
+    ap.add_argument("--batch-mtp", action="store_true", default=False,
+                    help="enable multi-slot MTP speculative drafting alongside --parallel 2..N")
     ap.add_argument("--max-active-decode", default=None,
                     help="opt-in cap on simultaneously active decode slots decoupled from resident --batch slots "
                          "('auto', 0/off, or 1..1024; also \"max_active_decode\" in config or $STRATA_MAX_ACTIVE_DECODE)")
@@ -21409,6 +25299,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "fit_max_tokens; prompts leaving fewer tokens return 400 so IDE clients can compact "
                          "before hitting the hard context limit (also \"min_answer_tokens\" in the config; "
                          "default 0 = built-in floor of 1024, or 1/4 of a small context)")
+    add_proactive_turn_precommit_arg(ap)
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
@@ -21569,6 +25460,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if parallel_flag_conflicts(cfg):
             ap.error("--parallel conflicts with an explicit --batch/--slots in the saved engine args")
         cfg["parallel"] = cfg_overrides["parallel"] = a.parallel
+    if a.batch_mtp:
+        cfg["batch_mtp"] = cfg_overrides["batch_mtp"] = True
     if a.max_active_decode is not None:
         try:
             parsed_mad = parse_max_active_decode(a.max_active_decode)
@@ -21707,16 +25600,33 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         _ensure_shape_tokenizer(cfg, tpath)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
-        import strata_tokenizer as ST
+
+    def _load_tok_sync(path: Path):
+        tcfg_local = {}
         try:                                            # the pack's pre-tokenizer name and special ids
-            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+            tcfg_local = json.loads((path / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
+        tok_local = load_tokenizer(path)                # as a switch reads it: Tokenizer.from_dir, which takes merges.json too
+        return tok_local, tcfg_local
+
+    has_vocab = (tpath / "vocab.json").exists()
+    defer_tok = (
+        server_parallel_startup_enabled()
+        and a.engine == "strata"
+        and bool(cfg)
+        and has_vocab
+        and not (a.lazy or cfg.get("lazy_load") is True)
+    )
+    if has_vocab and not defer_tok:
+        import strata_tokenizer as ST
+        t_tok0 = time.perf_counter() if startup_prof else 0.0
         try:
-            tok = load_tokenizer(tpath)                 # as a switch reads it: Tokenizer.from_dir, which takes merges.json too
+            tok, tcfg = _load_tok_sync(tpath)
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
+        if startup_prof:
+            prof_tok_ms = (time.perf_counter() - t_tok0) * 1000.0
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
@@ -21737,6 +25647,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         overrides["pin_dir"] = a.pin_dir
     if a.min_answer_tokens is not None:
         overrides["min_answer_tokens"] = a.min_answer_tokens
+    if a.proactive_turn_precommit is not None:
+        overrides["proactive_turn_precommit"] = a.proactive_turn_precommit
     if a.cache_dir is not None:
         overrides["cache_dir"] = a.cache_dir
     if a.pin_cache_mib is not None:
@@ -21757,6 +25669,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         settings = model_settings(cfg, overrides)       # #37: the model's own settings, read again at every switch
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
+    env_audit_ev = trace_env_audit.audit_startup_envs(
+        os.environ,
+        cfg=cfg,
+        args=cfg.get("args") or (),
+        register_path=ROOT / "data" / "settings-register.json",
+        stderr=sys.stderr,
+    )
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
@@ -21764,8 +25683,92 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         _start_options.update(offline=a.offline, batch_telemetry=a.batch_telemetry)
         lazy = a.lazy or cfg.get("lazy_load") is True
         env = child_env(cfg, offline=a.offline)        # for the monitor's lines below; start_model() makes the engine's own
-        # one start for the first model and for a switch to another: start_model()
-        engine, vision, sampling_defaults, effort_end, groups = start_model(cfg, tok, lazy)
+        tok_thread = None
+        tok_box: dict = {"tok": tok, "tcfg": tcfg, "err": None, "ms": 0.0}
+        if defer_tok:
+            if lazy or _startup_needs_tok_before_spawn(cfg):
+                import strata_tokenizer as ST
+                t_tok0 = time.perf_counter() if startup_prof else 0.0
+                try:
+                    tok, tcfg = _load_tok_sync(tpath)
+                except ST.UnknownPreTokenizer as e:
+                    ap.error(f"the model's tokenizer ({tpath}): {e}")
+                if startup_prof:
+                    prof_tok_ms = (time.perf_counter() - t_tok0) * 1000.0
+            else:
+                def _bg_load_tok():
+                    t_bg0 = time.perf_counter() if startup_prof else 0.0
+                    try:
+                        tok_box["tok"], tok_box["tcfg"] = _load_tok_sync(tpath)
+                    except BaseException as exc:  # noqa: BLE001
+                        tok_box["err"] = exc
+                    finally:
+                        if startup_prof:
+                            tok_box["ms"] = (time.perf_counter() - t_bg0) * 1000.0
+
+                tok_thread = threading.Thread(target=_bg_load_tok, daemon=True, name="strata-tok-load")
+                tok_thread.start()
+        prof_box = {} if startup_prof else None
+        _start_options["_prof"] = prof_box
+        t_sm0 = time.perf_counter() if startup_prof else 0.0
+        if tok_thread is not None:
+            def _resolve_bg_tok():
+                tok_thread.join()
+                if tok_box["err"] is not None:
+                    raise tok_box["err"]
+                return tok_box["tok"]
+
+            start_tok = _DeferredTokenizer(_resolve_bg_tok)
+        else:
+            start_tok = tok
+        try:
+            # one start for the first model and for a switch to another: start_model()
+            engine, vision, sampling_defaults, effort_end, groups = start_model(cfg, start_tok, lazy)
+        except BaseException as exc:
+            if tok_thread is not None:
+                tok_thread.join()
+                if tok_box["err"] is not None and exc is tok_box["err"] and isinstance(exc, Exception):
+                    ap.error(f"the model's tokenizer ({tpath}): {exc}")
+            raise
+        finally:
+            _start_options["_prof"] = None
+        if startup_prof and isinstance(prof_box, dict):
+            prof_vision_init_ms = float(prof_box.get("vision_init_ms", 0.0))
+            prof_vision_mode = str(prof_box.get("vision_mode", "none"))
+            prof_engine_start_ms = float(prof_box.get("engine_start_ms", (time.perf_counter() - t_sm0) * 1000.0))
+        if tok_thread is not None:
+            def _close_started() -> None:
+                for closer in (
+                    getattr(engine, "close", None),
+                    (vision.shutdown if hasattr(vision, "shutdown") else getattr(vision, "close", None))
+                    if vision is not None else None,
+                ):
+                    if closer is not None:
+                        try:
+                            closer()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+            try:
+                t_tw0 = time.perf_counter() if startup_prof else 0.0
+                tok_thread.join()
+                if startup_prof:
+                    prof_tok_wait_ms = (time.perf_counter() - t_tw0) * 1000.0
+                    prof_tok_ms = float(tok_box["ms"])
+                if tok_box["err"] is not None:
+                    err = tok_box["err"]
+                    if isinstance(err, Exception):
+                        ap.error(f"the model's tokenizer ({tpath}): {err}")
+                    raise err
+                tok, tcfg = tok_box["tok"], tok_box["tcfg"]
+                if cfg.get("effort_position") == "end":
+                    eff_exe = _resolve_cfg_exe_safe(cfg)
+                    if _is_qwen4_effort_config(cfg, eff_exe, tok) != _is_qwen4_effort_config(cfg, eff_exe, None):
+                        effort_end_on, effort_cli = resolve_effort_end(cfg, eff_exe, tok, announce=False)
+                        effort_end = effort_cli if effort_cli is not None else (True if effort_end_on else None)
+            except BaseException:
+                _close_started()
+                raise
         from serve import split as split_mod
         split = None if groups else split_mod.split_spec(cfg)     # (start_model() has checked it)
     else:
@@ -21780,6 +25783,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    if env_audit_ev is not None:
+        svc.record_env_audit(env_audit_ev)
     svc.launch_attestation = launch_attestation
     svc.offline = a.offline
     svc.max_queue = max_queue
@@ -21983,6 +25988,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.apply_settings(settings)                        # #37: the model's own settings last, as a switch to it applies them
     svc.start_warm()                                    # before serve(): a first request finds its stop event
     httpd = serve(svc, host=a.host, port=a.port)
+    if startup_prof:
+        total_ready_ms = (time.perf_counter() - t_main_start) * 1000.0
+        print(
+            f"[strata-startup-prof] server: tok_ms={prof_tok_ms:.1f} "
+            f"vision_init_ms={prof_vision_init_ms:.1f} vision_mode={prof_vision_mode} "
+            f"engine_start_ms={prof_engine_start_ms:.1f} tok_wait_ms={prof_tok_wait_ms:.1f} "
+            f"total_ready_ms={total_ready_ms:.1f}",
+            file=sys.stderr, flush=True,
+        )
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
     svc.start_vision_idle()
@@ -22058,7 +26072,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+        precommit_shutdown = svc._turn_precommit.shutdown if hasattr(svc, "_turn_precommit") else None
+        closers = [httpd.shutdown, precommit_shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:
             for close in filter(None, closers):

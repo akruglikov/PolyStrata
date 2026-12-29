@@ -34,14 +34,6 @@ bool metal_a10_batch_r32_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_A10_BATCH_R32 (-1 = env default, 0 = off, 1 = on).
 void metal_a10_batch_r32_set_override(int v) noexcept;
 
-/// Independent ablation gate (STRATA_METAL_DENSE_A10_TM32, default OFF / opt-in =1 when metal_dense_a10_enabled()).
-/// Enables register-level weight reuse (TM=32, grid.z=1) for 17 <= rows <= 32 across Q8_0, Q6_K, Q4_K, Q5_K.
-/// Default OFF uses grid.z = m_tiles = 2 (measured +15.0 agg_dec on M5 Ultra 4x32K_shared, task-3776/task-3784).
-bool metal_dense_a10_tm32_enabled() noexcept;
-
-/// Test-only runtime override for STRATA_METAL_DENSE_A10_TM32 (-1 = env default, 0 = off, 1 = on).
-void metal_dense_a10_tm32_set_override(int v) noexcept;
-
 /// Opt-in gate (STRATA_METAL_DENSE_A10_TM32_LARGE, default OFF):
 /// Enables register-level weight reuse (TM=32, grid.z=1) strictly for Q8_0 (type=8) {32, 4, 1}
 /// with rows in [17, 32], total_no >= 8192, ni >= 1024, and ni % 128 == 0.
@@ -54,7 +46,7 @@ void metal_dense_a10_tm32_large_set_override(int v) noexcept;
 ///   0 = off (v1 poly_dense_a10 path, bit-identical to previous releases)
 ///   1 = NW=4, K_SG=1, fast_math=true, 2-half-SB pipelined (nw4_pipe)
 ///   2 = NW=4, K_SG=1, fast_math=true, low-register 1-half-SB (nw4_lopipe, 18 fewer live 32-bit regs)
-/// Planar Q6_K dispatches v2 for rows >= 1 (no >= 4096); Raw Q6_K dispatches v2 for rows >= 12 (no >= 4096).
+/// Raw Q6_K dispatches v2 for rows >= 12 (no >= 4096).
 /// Returns 0 on non-Apple10, when metal_dense_a10_enabled() is false, or if pipelines are not ready.
 int metal_dense_a10_q6k_v2_mode() noexcept;
 
@@ -66,7 +58,7 @@ bool metal_dense_a10_tn32_hoist_enabled() noexcept;
 void metal_dense_a10_tn32_hoist_set_override(int v) noexcept;
 
 /// Opt-in gate (STRATA_METAL_DENSE_A10_FAST_MATH, default 0): compiles GEMM pipelines with fast_math=true
-/// (utility pipelines f32_to_half, swiglu_to_half, repack_q6k_planar remain strictly fast_math=false).
+/// (utility pipelines f32_to_half, swiglu_to_half remain strictly fast_math=false).
 bool metal_dense_a10_fast_math_enabled() noexcept;
 void metal_dense_a10_fast_math_set_override(int v) noexcept;
 
@@ -84,14 +76,28 @@ void metal_dense_a10_no_sk2_set_override(int v) noexcept;
 bool metal_dense_a10_bf16_enabled() noexcept;
 void metal_dense_a10_bf16_set_override(int v) noexcept;
 
+/// Opt-in gate (STRATA_METAL_DENSE_A10_BF16_ALL, default 0): Apple10 Metal 4 hoisted TN=16, K_SG=8 BF16 MPP
+/// acceleration for all BF16 dense projections (rows >= 3; keeps rows <= 2 on poly_gemv_v4_sg).
+/// Active only when metal_dense_a10_enabled() AND STRATA_METAL_DENSE_A10_BF16_ALL=1 (fails closed on non-Apple10).
+bool metal_dense_a10_bf16_all_enabled() noexcept;
+void metal_dense_a10_bf16_all_set_override(int v) noexcept;
+
+/// Maximum FP16 byte capacity of the shared-FFN activation scratch slot (`xh_sh`).
+size_t metal_dense_a10_xh_sh_cap_bytes() noexcept;
+
 /// Opt-in gate (STRATA_METAL_DENSE_A10_SIMT_K8, default 0): pure-SIMT TileQ8_0_K8
 /// dense GEMM (zero TGSM for K_SG==1, zero simdgroup_load, sk=1, 0 atomics) for rows in [1, 8].
 bool metal_dense_a10_simt_k8_enabled() noexcept;
 void metal_dense_a10_simt_k8_set_override(int v) noexcept;
 
-/// Standalone pure-SIMT TileQ8_0_K8 opt-in gate for non-Apple10 Apple9+ (M4+) GPUs.
-/// Strictly default OFF (requires STRATA_METAL_DENSE_A10_SIMT_K8=1, gpu_gen >= 16, !metal_dense_a10_enabled(),
-/// optimize, and ready SIMT+util pipelines). Allocates 0 bytes and compiles 0 pipelines when OFF.
+/// Standalone pure-MSL-3.2 SIMT TileQ8_0_K8 gate when metal_dense_a10_enabled() is false.
+/// Activates on Apple9+ (gpu_gen >= 16) with optimize and ready SIMT+util pipelines when either:
+///   1) Explicitly opted in via override or STRATA_METAL_DENSE_A10_SIMT_K8=1 (default OFF on Apple9), or
+///   2) On Apple10 where dense_a10, dense_a10_simt_k8, and dense TileQ8_0_K8 (planar_q8_k8_mode)
+///      are enabled (not rolled back via STRATA_METAL_DENSE_A10=0, STRATA_METAL_DENSE_A10_SIMT_K8=0,
+///      STRATA_METAL_PLANAR_Q8_K8=0/hc, or STRATA_METAL_AUTOTUNE=0) and dense_a10 is inactive
+///      solely because Metal 4 COOP_K4 is unavailable (e.g., macOS 15 or STRATA_METAL_MM_BACKEND=m3).
+/// Allocates 0 bytes and compiles 0 pipelines when OFF.
 bool metal_dense_simt_k8_standalone_enabled() noexcept;
 
 /// Opt-in Apple10 small-N (rows 1..3) decode gate (STRATA_METAL_A10_SMALL_N, default 0):
@@ -142,13 +148,26 @@ void metal_widem_verify_set_override(int v) noexcept;
 bool metal_step_r64_enabled() noexcept;
 void metal_step_r64_set_override(int v) noexcept;
 
+/// Opt-in Metal concurrent batch step_windows() R=65..256 unlock (STRATA_METAL_STEP_R256=1, default OFF).
+/// Requires host_ram_bytes >= 96 GiB (logs once and fails closed on <= 64 GiB Macs; 0 extra bytes when OFF).
+bool metal_step_r256_enabled() noexcept;
+void metal_step_r256_set_override(int v) noexcept;
+
 /// Opt-in Apple10 Wide-M & software-pipelined TileQ8_0_K8 dense decode path
 /// (STRATA_METAL_DENSE_A10_WIDEM, default 0). Routes M in {4, 6, 8}..16 TileQ8_0_K8 dense projections
-/// through FP16-FMA pure-SIMT (`simt_k8_h16` k4_r4/k1_r6/k4_r6/k1_r8) and software-pipelined
+/// through FP32-FMA pure-SIMT (`simt_k8_h16` k4_r4/k1_r6/k4_r6/k1_r8) and software-pipelined
 /// `pipe16_k8_d` (`& 63` pair-aligned fast path, sk=1, 0 atomics). Strictly default OFF and fail-closed
 /// on non-Apple10 / gpu_gen < 17 (0 extra scratch, 0 extra Metal pipelines compiled when OFF or on non-Apple10).
 bool metal_dense_a10_widem_enabled() noexcept;
 void metal_dense_a10_widem_set_override(int v) noexcept;
+
+/// Opt-in Apple10 K-quant (Q4_K/Q5_K/Q6_K) dense_a10 minimum-rows threshold
+/// (STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS, default 0 = disabled / legacy rows >= 4).
+/// Positive values are clamped into [4, 64] (e.g. 9 or 12); non-positive or malformed values return 0.
+int metal_dense_a10_kquant_min_rows() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS (-1 = env default, 0 = off, >0 = clamped to [4, 64]).
+void metal_dense_a10_set_kquant_min_rows_override(int v) noexcept;
 
 /// Compile all dense_a10 Metal 4 pipelines and pre-allocate fixed scratch (~2.75 MiB) once on Apple10
 /// when enabled. Zero-cost immediate return when disabled or on non-Apple10. Safe before ICB capture.
@@ -160,13 +179,9 @@ bool metal_dense_a10_fits(int type, int ni, int no, int rows) noexcept;
 /// Eligibility check for multi-matrix single-dispatch dense_a10 GEMM (count = 1..8, shared x_h).
 bool metal_dense_a10_many_fits(int type, int ni, const int* n_outs, int count, int rows) noexcept;
 
-/// Eligibility check for Private 16B-aligned per-row SoA Planar Q6_K GEMM (requires ni % 2048 == 0).
-/// Supports rows = 1..metal_a10_max_decode_rows() (ksg_coop for <=16, tm32 for 17..32).
-bool metal_dense_a10_planar_q6k_fits(int ni, int no, int rows) noexcept;
-
-/// Eligibility check for DFlash2 draft LM head GEMM (allows rows >= 4 for raw Q6_K even when no >= 65536,
-/// and rows >= 1 for Planar Q6_K). Keeps metal_dense_a10_fits() rows >= 9 unchanged for Target 248K LM head.
-bool metal_dense_a10_head_fits(int type, int ni, int no, int rows, bool planar_q6k) noexcept;
+/// Eligibility check for DFlash2 draft LM head GEMM (allows rows >= 4 for raw Q6_K even when no >= 65536).
+/// Keeps metal_dense_a10_fits() rows >= 9 unchanged for Target 248K LM head.
+bool metal_dense_a10_head_fits(int type, int ni, int no, int rows) noexcept;
 
 /// Convert FP32 x[rows, ni] -> internal FP16 scratch (xh_main or xh_sh) and return device half*.
 /// Returns nullptr if disabled, out of scratch bounds, or allocation fails.
@@ -190,18 +205,9 @@ bool metal_dense_a10_mul_f16(int type, const void* w, const void* x_h, float* y,
 bool metal_dense_a10_mul_many_f16(int type, const void* const* ws, const void* x_h, float* const* ys,
                                   const int* n_outs, int count, int ni, int rows, void* stream);
 
-/// Single-matrix COOP_K4 GEMM for Private 16B-aligned per-row SoA Planar Q6_K weights (0 extra bytes).
-bool metal_dense_a10_mul_f16_planar_q6k(const void* w_planar, const void* x_h, float* y,
-                                        int ni, int no, int rows, void* stream);
-
-/// Single-matrix COOP_K4 GEMM for DFlash2 draft LM head (Planar Q6_K when planar_q6k == true, else raw).
+/// Single-matrix COOP_K4 GEMM for DFlash2 draft LM head (or TileQ6K_N8 when registered in planar registry).
 bool metal_dense_a10_mul_f16_head(int type, const void* w, const void* x_h, float* y,
-                                  int ni, int no, int rows, bool planar_q6k, void* stream);
-
-/// Gather (optional row_idx) and repack raw Q6_K rows into 16B-aligned per-row SoA Planar Q6_K
-/// (0 extra bytes; requires ni % 2048 == 0). Pure-Metal utility kernel safe on all Metal GPUs.
-bool metal_dense_a10_repack_q6k_planar(const void* src_q6k, const int32_t* row_idx,
-                                       void* dst_planar, int ni, int n_rows, void* stream);
+                                  int ni, int no, int rows, void* stream);
 
 namespace metal_detail {
 
@@ -228,16 +234,11 @@ bool dense_a10_mul_f16_cfg(int type, const void* w, const void* x_h, float* y,
 bool dense_a10_mul_many_f16_cfg(int type, const void* const* ws, const void* x_h, float* const* ys,
                                 const int* n_outs, int count, int ni, int rows,
                                 int tn, int k_sg, int sk, void* stream);
-bool dense_a10_mul_f16_planar_q6k_cfg(const void* w_planar, const void* x_h, float* y,
-                                      int ni, int no, int rows, int k_sg, void* stream);
 bool dense_a10_mul_f16_q6k_v2_cfg(const void* w, const void* x_h, float* y,
-                                  int ni, int no, int rows, int mode, bool planar_q6k, void* stream);
+                                  int ni, int no, int rows, int mode, void* stream);
 
 /// Pure env/override check for STRATA_METAL_SPLITK_A10 (default true unless explicitly set to 0).
 bool splitk_a10_flag_on() noexcept;
-
-/// Pure env/override check for STRATA_METAL_DENSE_A10_TM32 (default false unless explicitly set to 1).
-bool dense_a10_tm32_flag_on() noexcept;
 
 /// Pure env/override check for STRATA_METAL_DENSE_A10_TM32_LARGE (default false unless explicitly set to 1).
 bool dense_a10_tm32_large_flag_on() noexcept;
@@ -251,6 +252,7 @@ bool dense_a10_fast_math_flag_on() noexcept;
 bool dense_a10_pad_arrive_flag_on() noexcept;
 int dense_a10_no_sk2_flag_val() noexcept;
 bool dense_a10_bf16_flag_on() noexcept;
+bool dense_a10_bf16_all_flag_on() noexcept;
 bool dense_a10_bf16_k8_r16_flag_on() noexcept;
 bool dense_a10_bf16_k8_r32_flag_on() noexcept;
 
@@ -269,6 +271,9 @@ bool widem_verify_flag_on() noexcept;
 bool dense_a10_widem_flag_on() noexcept;
 bool dense_a10_widem_ready_probed() noexcept;
 
+/// Pure string parser for STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS (for policy tests on all Macs).
+int parse_dense_a10_kquant_min_rows_str(const char* raw) noexcept;
+
 /// Direct pure-SIMT TileQ8_0_K8 launcher for live parity & micro-benchmark sweeping on all Macs.
 bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const* ys,
                            const int* n_outs, int count, int ni, int rows,
@@ -278,7 +283,11 @@ bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const*
 bool dense_a10_mul_many_f16_pipe16_k8_d(const void* const* ws, const void* x_h, float* const* ys,
                                         const int* n_outs, int count, int ni, int rows, void* stream);
 
-/// Direct FP16-FMA pure-SIMT TileQ8_0_K8 launcher (`simt_k8_h16`: k4_r4, k1_r6, k4_r6, k1_r8; sk=1).
+/// Direct hoisted BF16 cooperative matmul2d launcher (`hoist_bf16_16_k8[_many]_d`, TN=16, K_SG=8, sk=1, 0 atomics).
+bool dense_a10_mul_many_f16_hoist_bf16_16_k8_d(const void* const* ws, const void* x_h, float* const* ys,
+                                               const int* n_outs, int count, int ni, int rows, void* stream);
+
+/// Direct FP32-FMA pure-SIMT TileQ8_0_K8 launcher (`simt_k8_h16`: k4_r4, k1_r6, k4_r6, k1_r8; sk=1).
 bool dense_a10_simt_k8_h16_raw(const void* const* ws, const void* x_h, float* const* ys,
                                const int* n_outs, int count, int ni, int rows,
                                int k_sg, void* stream);

@@ -1,9 +1,12 @@
 // metal/src/poly/gdn_a10.cpp - Opt-in Apple10 fused GDN decode + direct FP16 output for dense_a10 B.wo.
 #include "gdn_a10.hpp"
 #include "dense_a10.hpp"
+#include "gr_a10_b32.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "poly_tree.hpp"
+#include "quantized.hpp"
 #include "qwen4_kernels.hpp"
 
 #include <atomic>
@@ -26,6 +29,11 @@ constexpr const char* kLibNameAdjoint = "poly_gdn_adjoint";
 constexpr const char* kLibNameAdjointBf16 = "poly_gdn_adjoint_bf16";
 constexpr const char* kLibNameAdjointSeqs = "poly_gdn_adjoint_seqs";
 constexpr const char* kLibNameAdjointSeqsBf16 = "poly_gdn_adjoint_seqs_bf16";
+constexpr const char* kLibNameRoSeqsP8 = "poly_gdn_ro_seqs_p8";
+constexpr const char* kKernelNameRoSeqsP8 = "q4_gdn_state_reg_ro_128_seqs_p8_f4";
+constexpr const char* kLibNameRoSeqsHalf = "poly_gdn_ro_seqs_half";
+constexpr const char* kKernelNameRoSeqsS1 = "q4_gdn_conv_l2_gates_ro_seqs_s1";
+constexpr const char* kKernelNameRoSeqsS3 = "q4_gdn_out_sigmoid_half_s3";
 constexpr int kMaxVHeads = 64;
 constexpr size_t kHeadDoneCount = 1024ULL;  // up to 16 seqs * 64 v_heads
 constexpr size_t kHeadDoneBytes = kHeadDoneCount * sizeof(uint32_t);  // 4 KiB
@@ -39,12 +47,16 @@ std::atomic<int> g_override_gdn_a10{-1};
 std::atomic<int> g_override_gdn_a10_seqs{-1};
 std::atomic<int> g_override_gdn_commit_v2{-1};
 std::atomic<int> g_override_gdn_a10_pad_head_done{-1};
-std::atomic<int> g_override_gdn_a10_tree16_compact{-1};
 std::atomic<int> g_override_gdn_a10_tree_adjoint{-1};
 std::atomic<int> g_override_gdn_a10_seqs_adjoint{-1};
 std::atomic<int> g_override_gdn_state_bf16{-1};
+std::atomic<int> g_override_gdn_ro_seqs_p8{-1};
 std::atomic<uint64_t> g_adjoint_dispatch_count{0};
 std::atomic<uint64_t> g_adjoint_seqs_dispatch_count{0};
+std::atomic<uint64_t> g_ro_seqs_p8_dispatch_count{0};
+std::atomic<uint64_t> g_ro_seqs_to_half_dispatch_count{0};
+std::atomic<int> g_ro_seqs_half_ready_state{-1};  // -1 = uncompiled, 0 = failed, 1 = ready
+std::mutex g_ro_seqs_half_ready_mu;
 
 bool gdn_a10_seqs_flag_on() noexcept {
     const int ov = g_override_gdn_a10_seqs.load(std::memory_order_relaxed);
@@ -171,6 +183,115 @@ struct GdnA10CommitV2Args {
     int32_t pad = 0;
 };
 static_assert(sizeof(GdnA10CommitV2Args) == 48);
+
+static_assert(Q4GdnRoSeqs::kMaxSeqs == 64);
+
+struct GdnRoSeqsP8Args {
+    const float* ro_qkv = nullptr;
+    const float* ro_alpha = nullptr;
+    const float* ro_beta = nullptr;
+    float* out = nullptr;
+    const void* state[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t first[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t rows[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t v_heads = 0;
+    int32_t k_heads = 0;
+    int32_t n_seqs = 0;
+    int32_t pad = 0;
+};
+static_assert(sizeof(GdnRoSeqsP8Args) == 1072);
+static_assert(sizeof(GdnRoSeqsP8Args) < 4096);
+static_assert(offsetof(GdnRoSeqsP8Args, state) == 32);
+static_assert(offsetof(GdnRoSeqsP8Args, first) == 544);
+static_assert(offsetof(GdnRoSeqsP8Args, rows) == 800);
+static_assert(offsetof(GdnRoSeqsP8Args, v_heads) == 1056);
+
+struct GdnRoSeqsS1Args {
+    const float* qkv_gate = nullptr;
+    const float* beta_alpha = nullptr;
+    const float* conv_w = nullptr;
+    float* ro_raw_qkv = nullptr;
+    float* ro_qkv = nullptr;
+    float* ro_alpha = nullptr;
+    float* ro_beta = nullptr;
+    const float* dt = nullptr;
+    const float* a_vec = nullptr;
+    const void* past[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t first[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t rows[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t s_dim = 0;
+    int32_t v_heads = 0;
+    int32_t k_heads = 0;
+    int32_t total_rows = 0;
+    int32_t n_seqs = 0;
+    int32_t conv_dim = 0;
+    float eps = 0.0f;
+    int32_t pad = 0;
+};
+static_assert(sizeof(GdnRoSeqsS1Args) == 1128);
+static_assert(sizeof(GdnRoSeqsS1Args) < 4096);
+static_assert(offsetof(GdnRoSeqsS1Args, past) == 72);
+static_assert(offsetof(GdnRoSeqsS1Args, first) == 584);
+static_assert(offsetof(GdnRoSeqsS1Args, rows) == 840);
+static_assert(offsetof(GdnRoSeqsS1Args, s_dim) == 1096);
+
+struct GdnRoSeqsS3Args {
+    const float* qkv_gate = nullptr;
+    const float* o_norm = nullptr;
+    const float* gated_in = nullptr;
+    void* out_xh = nullptr;
+    int32_t s_dim = 0;
+    int32_t v_heads = 0;
+    int32_t conv_dim = 0;
+    float eps = 0.0f;
+};
+static_assert(sizeof(GdnRoSeqsS3Args) == 48);
+
+// Lazy process-lifetime 2.0 MiB FP16 scratch shared by Apple10 serial B.wo fusions (QSA & GDN, up to 256 x 4096).
+// Strictly 0 bytes allocated when STRATA_METAL_A10_SERIAL_FUSE is OFF or on non-Apple10; never allocates inside capture.
+struct GdnSerialXhScratch {
+    static constexpr uint64_t kMaxElems = 1048576ULL;
+    static constexpr size_t kBytes = 2097152ULL;
+
+    std::mutex mu;
+    std::atomic<void*> buf{nullptr};
+    std::atomic<size_t> alloc_bytes{0};
+    bool failed = false;
+
+    ~GdnSerialXhScratch() {
+        if (void* p = buf.load(std::memory_order_relaxed)) {
+            gpu::device_synchronize();
+            gpu::free_device(p);
+        }
+    }
+
+    void* ensure(void* stream = nullptr) {
+        if (void* p = buf.load(std::memory_order_acquire)) return p;
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        if (void* p = buf.load(std::memory_order_relaxed)) return p;
+        if (failed) return nullptr;
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return nullptr;
+        void* p = nullptr;
+        if (gpu::malloc_device_raw(&p, kBytes) != gpu::kSuccess || !p) {
+            failed = true;
+            return nullptr;
+        }
+        if ((reinterpret_cast<uintptr_t>(p) & 15ULL) != 0ULL) {
+            gpu::free_device(p);
+            failed = true;
+            return nullptr;
+        }
+        alloc_bytes.store(kBytes, std::memory_order_relaxed);
+        buf.store(p, std::memory_order_release);
+        return p;
+    }
+};
+
+GdnSerialXhScratch& gdn_serial_xh_scratch() {
+    static GdnSerialXhScratch s;
+    return s;
+}
 
 // Lazy, process-lifetime per-head arrival counter buffers (never freed mid-capture).
 // - head_done: 4 KiB unpadded (used when STRATA_METAL_GDN_A10_PAD_HEAD_DONE=0 and by multi-seq RO_SEQS).
@@ -374,6 +495,48 @@ bool gdn_a10_adjoint_seqs_ready(bool state_bf16 = false) noexcept {
     return ok;
 }
 
+bool gdn_ro_seqs_p8_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = metal_detail::gdn_ro_seqs_p8_source();
+            // CRITICAL: fast_math=false (MTL::MathModeSafe) is mandatory; fast_math=true regresses 2.15x on Apple10.
+            auto* p = strata::poly::metal_detail::pipeline(
+                kLibNameRoSeqsP8, src.c_str(), kKernelNameRoSeqsP8, err, /*fast_math=*/false);
+            return p != nullptr && gpu::metal::max_threads(p) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool gdn_ro_seqs_half_ready(void* stream = nullptr) noexcept {
+    const int st = g_ro_seqs_half_ready_state.load(std::memory_order_acquire);
+    if (st >= 0) return st != 0;
+    if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return false;
+    try {
+        std::lock_guard<std::mutex> lk(g_ro_seqs_half_ready_mu);
+        const int st2 = g_ro_seqs_half_ready_state.load(std::memory_order_relaxed);
+        if (st2 >= 0) return st2 != 0;
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return false;
+        std::string err;
+        const auto& src = metal_detail::gdn_ro_seqs_half_source();
+        auto* p1 = strata::poly::metal_detail::pipeline(
+            kLibNameRoSeqsHalf, src.c_str(), kKernelNameRoSeqsS1, err, /*fast_math=*/false);
+        auto* p3 = strata::poly::metal_detail::pipeline(
+            kLibNameRoSeqsHalf, src.c_str(), kKernelNameRoSeqsS3, err, /*fast_math=*/false);
+        const bool ok = p1 != nullptr && p3 != nullptr &&
+                        gpu::metal::max_threads(p1) >= 128u &&
+                        gpu::metal::max_threads(p3) >= 128u;
+        g_ro_seqs_half_ready_state.store(ok ? 1 : 0, std::memory_order_release);
+        return ok;
+    } catch (...) {
+        g_ro_seqs_half_ready_state.store(0, std::memory_order_release);
+        return false;
+    }
+}
+
 bool gdn_state_bf16_probe_ok() noexcept {
     static const bool ok = [] {
         static constexpr const char* kProbeSrc = R"(
@@ -416,54 +579,6 @@ bool gdn_a10_tree16_ready(bool state_bf16 = false) noexcept {
     }
     static const bool ok = compile(false);
     return ok;
-}
-
-bool gdn_a10_tree16_compact_ready(int mode, bool state_bf16 = false) noexcept {
-    auto compile_one = [](const char* kname, bool bf16) -> bool {
-        try {
-            std::string err;
-            const char* lib = bf16 ? kLibNameBf16 : kLibName;
-            const auto& src = bf16 ? metal_detail::gdn_a10_bf16_source() : metal_detail::gdn_a10_source();
-            auto* p = strata::poly::metal_detail::pipeline(lib, src.c_str(), kname, err);
-            return p != nullptr && gpu::metal::max_threads(p) >= 128u;
-        } catch (...) {
-            return false;
-        }
-    };
-    if (state_bf16) {
-        switch (mode) {
-        case 1: {
-            static const bool ok1b = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p16_b2_bf16", true);
-            return ok1b;
-        }
-        case 2: {
-            static const bool ok2b = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p32_b2_bf16", true);
-            return ok2b;
-        }
-        case 3: {
-            static const bool ok3b = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p16_b4_bf16", true);
-            return ok3b;
-        }
-        default:
-            return false;
-        }
-    }
-    switch (mode) {
-    case 1: {
-        static const bool ok1 = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p16_b2", false);
-        return ok1;
-    }
-    case 2: {
-        static const bool ok2 = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p32_b2", false);
-        return ok2;
-    }
-    case 3: {
-        static const bool ok3 = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p16_b4", false);
-        return ok3;
-    }
-    default:
-        return false;
-    }
 }
 
 bool gdn_a10_seqs_tree_ready(bool state_bf16 = false) noexcept {
@@ -576,6 +691,15 @@ const std::string& gdn_a10_adjoint_seqs_bf16_source() {
     return src;
 }
 
+const std::string& gdn_ro_seqs_half_source() {
+    static const std::string src = std::string("#define STRATA_GDN_RO_SEQS_HALF 1\n") + gdn_a10_source();
+    return src;
+}
+
+size_t gdn_serial_xh_scratch_allocated_bytes() noexcept {
+    return gdn_serial_xh_scratch().alloc_bytes.load(std::memory_order_relaxed);
+}
+
 size_t gdn_a10_scratch_allocated_bytes() noexcept {
     return gdn_a10_scratch().alloc_bytes.load(std::memory_order_relaxed);
 }
@@ -587,15 +711,6 @@ int parse_gdn_a10_mode_str(const char* raw) noexcept {
     if (sv == "2") return 2;
     if (sv == "16") return 16;
     if (sv == "1" || sv == "on" || sv == "true" || sv == "yes") return 1;
-    return 0;
-}
-
-int parse_gdn_a10_tree16_compact_str(const char* raw) noexcept {
-    if (!raw || !*raw) return 0;
-    const std::string_view sv(raw);
-    if (sv == "1") return 1;
-    if (sv == "2") return 2;
-    if (sv == "3") return 3;
     return 0;
 }
 
@@ -630,6 +745,105 @@ bool gdn_state_bf16_flag_on() noexcept {
         return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_STATE_BF16") == 1;
     }();
     return env_on;
+}
+
+const std::string& gdn_ro_seqs_p8_source() {
+    static const std::string src = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct GdnRoSeqsP8Args {
+    device const float* ro_qkv;
+    device const float* ro_alpha;
+    device const float* ro_beta;
+    device float* out;
+    device const float* state[64];
+    int first[64];
+    int rows[64];
+    int v_heads;
+    int k_heads;
+    int n_seqs;
+    int pad;
+};
+static_assert(sizeof(GdnRoSeqsP8Args) == 1072, "GdnRoSeqsP8Args size mismatch");
+
+// Apple10 vectorized P=8 (RPSG=4) float4 multi-sequence read-only GDN state kernel (s_dim == 128, FP32 state).
+// Compiled strictly with fast_math=false (MTL::MathModeSafe); fast_math=true regresses 2.15x on Apple10.
+kernel void q4_gdn_state_reg_ro_128_seqs_p8_f4(
+    constant GdnRoSeqsP8Args& a [[buffer(0)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int si = int(group.y);
+    if (si >= a.n_seqs) return;
+    const int first = a.first[si];
+    const int m = a.rows[si];
+    if (m <= 0) return;
+
+    const int n_head = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int tg = int(group.x);
+    const int h = tg >> 3;
+    if (h >= n_head) return;
+    const int p = tg & 7;
+    const int hk = h % k_heads;
+    const int j0 = p * 16 + int(sg) * 4;
+
+    device const float* qkv = a.ro_qkv;
+    device const float* decay = a.ro_alpha;
+    device const float* share = a.ro_beta;
+    device const float* s = a.state[si];
+    device float* out = a.out;
+
+    const ulong keys = 128ul * ulong(k_heads);
+    const ulong d_inner = 128ul * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+
+    float4 c[4];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+        const ulong mine = (ulong(h) * 128ul + ulong(j0 + r)) * 128ul;
+        c[r] = reinterpret_cast<device const float4*>(s + mine)[lane];
+    }
+
+    const ulong q_off = ulong(hk) * 128ul + ulong(lane) * 4ul;
+    const ulong k_off = keys + ulong(hk) * 128ul + ulong(lane) * 4ul;
+    const ulong v_off = 2ul * keys + ulong(h) * 128ul + ulong(j0);
+    const ulong out_h_j0 = ulong(h) * 128ul + ulong(j0);
+
+    for (int t = 0; t < m; ++t) {
+        const int row = first + t;
+        device const float* x = qkv + ulong(row) * row_n;
+        const float4 q4 = *reinterpret_cast<device const float4*>(x + q_off);
+        const float4 k4 = *reinterpret_cast<device const float4*>(x + k_off);
+        const float4 v4 = *reinterpret_cast<device const float4*>(x + v_off);
+        const float dc = decay[ulong(row) * ulong(n_head) + ulong(h)];
+        const float sh = share[ulong(row) * ulong(n_head) + ulong(h)];
+
+        float out_r[4];
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+            const float sk = simd_sum(dot(c[r], k4)) * dc;
+            const float dl = (v4[r] - sk) * sh;
+            c[r] = fma(float4(dc), c[r], k4 * dl);
+            out_r[r] = simd_sum(dot(c[r], q4));
+        }
+        if (lane == 0u) {
+            *reinterpret_cast<device float4*>(out + ulong(row) * d_inner + out_h_j0) =
+                float4(out_r[0], out_r[1], out_r[2], out_r[3]);
+        }
+    }
+}
+)MSL";
+    return src;
+}
+
+bool gdn_ro_seqs_p8_flag_on() noexcept {
+    const int ov = g_override_gdn_ro_seqs_p8.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_RO_SEQS_P8");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_ro_seqs_p8;
 }
 
 bool gdn_a10_fused_ro_raw(int p_tiles, const float* qkv_gate, const float* beta_alpha, const float* conv_w,
@@ -688,13 +902,13 @@ bool gdn_a10_fused_ro_raw(int p_tiles, const float* qkv_gate, const float* beta_
     const size_t xh_b = 2ULL * size_t(rows) * size_t(d_inner);
     const size_t hd_b = 4ULL * size_t(v_heads) * size_t(head_done_stride);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = qg_b + ba_b + cw_b + past_b + 2ULL * qkv_b + 2ULL * ab_b + 2ULL * vh_b +
                                st_b + on_b + 2ULL * gated_b + xh_b;
         const uint64_t flops = 10ULL * uint64_t(rows) * uint64_t(conv_dim) +
                                6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     const void* ptrs[15] = {
@@ -803,13 +1017,13 @@ bool gdn_a10_fused_ro_seqs_raw(int p_tiles, const float* qkv_gate, const float* 
     const size_t xh_b = 2ULL * size_t(total_rows) * size_t(d_inner);
     const size_t hd_b = 4ULL * size_t(segs.n) * size_t(v_heads);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = qg_b + ba_b + cw_b + past_b * uint64_t(segs.n) + 2ULL * qkv_b + 2ULL * ab_b +
                                2ULL * vh_b + st_b * uint64_t(segs.n) + on_b + 2ULL * gated_b + xh_b;
         const uint64_t flops = 10ULL * uint64_t(total_rows) * uint64_t(conv_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     constexpr size_t kMaxRes = 13 + 2 * Q4GdnRoSeqs::kMaxSeqs;
@@ -962,13 +1176,13 @@ bool gdn_a10_fused_ro_seqs_tree_variant_raw(int variant, const float* qkv_gate, 
     const size_t hd_b = 4ULL * size_t(segs.n) * size_t(v_heads);
     const size_t trees_b = (static_cast<size_t>(max_tree_idx) + 1u) * sizeof(PolyTreeSpec);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = qg_b + ba_b + cw_b + past_b * uint64_t(segs.n) + 2ULL * qkv_b + 2ULL * ab_b +
                                2ULL * vh_b + st_b * uint64_t(segs.n) + on_b + 2ULL * gated_b + xh_b + trees_b;
         const uint64_t flops = 10ULL * uint64_t(total_rows) * uint64_t(conv_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     constexpr size_t kMaxRes = 14 + 2 * Q4GdnRoSeqs::kMaxSeqs;
@@ -1072,11 +1286,11 @@ bool gdn_a10_state_out_h_raw(bool ro, const float* qkv_gate, const float* qkv,
     const size_t xh_b = 2ULL * size_t(rows) * size_t(d_inner);
     const size_t hd_b = 4ULL * size_t(v_heads) * size_t(head_done_stride);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = (ro ? st_b : 2ULL * st_b) + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b;
         const uint64_t flops = 6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     const void* ptrs[9] = {qkv_gate, qkv, alpha, beta, state, o_norm, gated_io, out_xh, head_done};
@@ -1144,11 +1358,11 @@ bool gdn_a10_state_out_h_ro_tree16_raw(const float* qkv_gate, const float* qkv,
     const size_t hd_b = 4ULL * size_t(v_heads) * size_t(head_done_stride);
     const size_t tree_b = sizeof(PolyTreeSpec16);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = st_b + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b + tree_b;
         const uint64_t flops = 6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     const void* ptrs[10] = {qkv_gate, qkv, alpha, beta, state, o_norm, gated_io, out_xh, head_done, d_tree};
@@ -1163,88 +1377,6 @@ bool gdn_a10_state_out_h_ro_tree16_raw(const float* qkv_gate, const float* qkv,
     const auto& src = state_bf16 ? gdn_a10_bf16_source() : gdn_a10_source();
     const char* kname = state_bf16 ? "poly_a10_gdn_state_out_h_ro_tree16_p32_bf16"
                                    : "poly_a10_gdn_state_out_h_ro_tree16_p32";
-    dispatch(lib, src, kname, a, stream,
-             {uint32_t(v_heads * kP), 1u, 1u}, 128u,
-             {ptrs, 10u, true, nullptr, modes, sizes});
-    return true;
-}
-
-bool gdn_a10_state_out_h_ro_tree16_compact_raw(int compact_mode, const float* qkv_gate, const float* qkv,
-                                               const float* alpha, const float* beta, const float* state,
-                                               const float* o_norm, float* gated_io, void* out_xh, uint32_t* head_done,
-                                               const PolyTreeSpec16* d_tree,
-                                               int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
-                                               uint32_t head_done_stride, bool state_bf16) {
-    if (compact_mode < 1 || compact_mode > 3) return false;
-    if (head_done_stride < 1u || head_done_stride > 64u) return false;
-    if (!gdn_a10_shape_fits(s_dim, v_heads, k_heads, rows) || rows > 16) return false;
-    if (!qkv_gate || !qkv || !alpha || !beta || !state || !o_norm || !gated_io || !out_xh || !head_done || !d_tree) {
-        return false;
-    }
-    if (state_bf16 && !gdn_a10_tree16_compact_ready(compact_mode, true)) return false;
-
-    int kP = 16;
-    const char* kname = state_bf16 ? "poly_a10_gdn_state_out_h_ro_tree16_p16_b2_bf16"
-                                   : "poly_a10_gdn_state_out_h_ro_tree16_p16_b2";
-    if (compact_mode == 2) {
-        kP = 32;
-        kname = state_bf16 ? "poly_a10_gdn_state_out_h_ro_tree16_p32_b2_bf16"
-                           : "poly_a10_gdn_state_out_h_ro_tree16_p32_b2";
-    } else if (compact_mode == 3) {
-        kP = 16;
-        kname = state_bf16 ? "poly_a10_gdn_state_out_h_ro_tree16_p16_b4_bf16"
-                           : "poly_a10_gdn_state_out_h_ro_tree16_p16_b4";
-    }
-
-    const int conv_heads = 2 * k_heads + v_heads;
-    const int conv_dim = conv_heads * s_dim;
-    const int d_inner = v_heads * s_dim;
-
-    GdnA10Args a{};
-    a.qkv_gate = qkv_gate;
-    a.ro_qkv = const_cast<float*>(qkv);
-    a.ro_alpha = const_cast<float*>(alpha);
-    a.ro_beta = const_cast<float*>(beta);
-    a.state = const_cast<float*>(state);
-    a.o_norm = o_norm;
-    a.gated_io = gated_io;
-    a.out_xh = out_xh;
-    a.head_done = head_done;
-    a.d_tree = d_tree;
-    a.v_heads = v_heads;
-    a.k_heads = k_heads;
-    a.rows = rows;
-    a.conv_dim = conv_dim;
-    a.eps = eps;
-    a.head_done_stride = head_done_stride;
-
-    const size_t qg_b = 4ULL * size_t(rows) * size_t(conv_dim + d_inner);
-    const size_t qkv_b = 4ULL * size_t(rows) * size_t(conv_dim);
-    const size_t ab_b = 4ULL * size_t(rows) * size_t(v_heads);
-    const size_t st_b = (state_bf16 ? 2ULL : 4ULL) * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
-    const size_t on_b = 4ULL * size_t(s_dim);
-    const size_t gated_b = 4ULL * size_t(rows) * size_t(d_inner);
-    const size_t xh_b = 2ULL * size_t(rows) * size_t(d_inner);
-    const size_t hd_b = 4ULL * size_t(v_heads) * size_t(head_done_stride);
-    const size_t tree_b = sizeof(PolyTreeSpec16);
-
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t bytes = st_b + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b + tree_b;
-        const uint64_t flops = 6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
-                               6ULL * uint64_t(rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
-    }
-
-    const void* ptrs[10] = {qkv_gate, qkv, alpha, beta, state, o_norm, gated_io, out_xh, head_done, d_tree};
-    const gpu::metal::Access modes[10] = {
-        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW, gpu::metal::Access::W,
-        gpu::metal::Access::RW, gpu::metal::Access::R,
-    };
-    const size_t sizes[10] = {qg_b, qkv_b, ab_b, ab_b, st_b, on_b, gated_b, xh_b, hd_b, tree_b};
-
-    const char* lib = state_bf16 ? kLibNameBf16 : kLibName;
-    const auto& src = state_bf16 ? gdn_a10_bf16_source() : gdn_a10_source();
     dispatch(lib, src, kname, a, stream,
              {uint32_t(v_heads * kP), 1u, 1u}, 128u,
              {ptrs, 10u, true, nullptr, modes, sizes});
@@ -1276,10 +1408,10 @@ bool gdn_a10_commit_all_layers_v2_dispatch(const void* dev_layers, uint64_t path
     a.state_blocks = state_blocks;
     a.use_path = use_path ? 1 : 0;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t st_b = (state_bf16 ? 2ULL : 4ULL) * uint64_t(n_layers) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
-                                    4ULL * uint64_t(n_layers) * uint64_t(n_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
+                                    4ULL * uint64_t(n_layers) * uint64_t(n_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
     }
     const char* lib = state_bf16 ? kLibNameCommitV2Bf16 : kLibNameCommitV2;
     const auto& src = state_bf16 ? gdn_a10_commit_v2_bf16_source() : gdn_a10_commit_v2_source();
@@ -1372,11 +1504,11 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
     const char* s2_name = state_bf16 ? "poly_a10_gdn_adjoint_s2_v2_p16_bf16" : "poly_a10_gdn_adjoint_s2_v2_p16";
 
     // Dispatch 1: Stage-1 TGSM conv4 + SiLU + L2 + gates (no vr[16] stack spill).
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = qg_b + ba_b + cw_b + past_b + 2ULL * qkv_b + 2ULL * ab_b + 2ULL * vh_b +
                                (d_tree ? tree_b : 0ULL);
         const uint64_t flops = 10ULL * uint64_t(rows) * uint64_t(conv_dim);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
     const void* s1_ptrs[11] = {
         qkv_gate, beta_alpha, conv_w, past, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a_vec, d_tree,
@@ -1393,12 +1525,12 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
 
     // Dispatch 2: Stage-2 adjoint query back-propagation + zero-loop-barrier vec4 epilogue (P=16, MAX_M=16).
     constexpr int kP = 16;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = st_b + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b +
                                (d_tree ? tree_b : 0ULL);
         const uint64_t flops = 4ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
     const void* s2_ptrs[10] = {qkv_gate, ro_qkv, ro_alpha, ro_beta, state, o_norm, gated_io, out_xh, head_done, d_tree};
     const gpu::metal::Access s2_modes[10] = {
@@ -1528,11 +1660,11 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
                                                 : "poly_a10_gdn_adjoint_seqs_s2_p16");
 
     // Dispatch 1: Stage-1 TGSM conv4 + SiLU + L2 + gates across all sequences.
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = qg_b + ba_b + cw_b + past_b * uint64_t(segs.n) + 2ULL * qkv_b + 2ULL * ab_b +
                                2ULL * vh_b + (d_trees ? trees_b : 0ULL);
         const uint64_t flops = 10ULL * uint64_t(total_rows) * uint64_t(conv_dim);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
     constexpr size_t kMaxS1Res = 10 + Q4GdnRoSeqs::kMaxSeqs;
     const void* s1_ptrs[kMaxS1Res]{};
@@ -1559,12 +1691,12 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
              {s1_ptrs, s1_nr, true, nullptr, s1_modes, s1_sizes}, 0u, /*fast_math=*/true);
 
     // Dispatch 2: Stage-2 multi-sequence adjoint query back-propagation + zero-loop-barrier vec4 epilogue.
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b +
                                xh_b + (d_trees ? trees_b : 0ULL);
         const uint64_t flops = 4ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
     constexpr size_t kMaxS2Res = 9 + Q4GdnRoSeqs::kMaxSeqs;
     const void* s2_ptrs[kMaxS2Res]{};
@@ -1597,6 +1729,214 @@ uint64_t gdn_a10_adjoint_dispatch_count_for_test() noexcept {
 
 uint64_t gdn_a10_adjoint_seqs_dispatch_count_for_test() noexcept {
     return g_adjoint_seqs_dispatch_count.load(std::memory_order_relaxed);
+}
+
+bool gdn_ro_seqs_p8_dispatch(const float* ro_qkv, const float* ro_alpha, const float* ro_beta,
+                             const void* const* states, const int* first, const int* rows,
+                             float* out, int s_dim, int v_heads, int k_heads, int n_seqs,
+                             void* stream, const gpu::metal::Resources& res) {
+    if (s_dim != 128 || v_heads <= 0 || k_heads <= 0 || n_seqs < 1 || n_seqs > Q4GdnRoSeqs::kMaxSeqs) {
+        return false;
+    }
+    if (!ro_qkv || !ro_alpha || !ro_beta || !states || !first || !rows || !out) return false;
+    if (!is_aligned16(ro_qkv) || !is_aligned16(out)) return false;
+
+    GdnRoSeqsP8Args a{};
+    a.ro_qkv = ro_qkv;
+    a.ro_alpha = ro_alpha;
+    a.ro_beta = ro_beta;
+    a.out = out;
+    a.v_heads = v_heads;
+    a.k_heads = k_heads;
+    a.n_seqs = n_seqs;
+    for (int si = 0; si < n_seqs; ++si) {
+        if (!states[si] || !is_aligned16(states[si]) || first[si] < 0 || rows[si] < 1) {
+            return false;
+        }
+        a.state[si] = states[si];
+        a.first[si] = first[si];
+        a.rows[si] = rows[si];
+    }
+    if (!gdn_ro_seqs_p8_ready()) return false;
+    g_ro_seqs_p8_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+    // CRITICAL: fast_math=false (MTL::MathModeSafe) is mandatory; fast_math=true regresses 2.15x on Apple10.
+    dispatch(kLibNameRoSeqsP8, gdn_ro_seqs_p8_source(), kKernelNameRoSeqsP8, a, stream,
+             {uint32_t(v_heads * 8), uint32_t(n_seqs), 1u}, 128u, res,
+             /*threadgroup_bytes=*/0u, /*fast_math=*/false);
+    return true;
+}
+
+uint64_t gdn_ro_seqs_p8_dispatch_count_for_test() noexcept {
+    return g_ro_seqs_p8_dispatch_count.load(std::memory_order_relaxed);
+}
+
+bool gdn_ro_seqs_to_half_raw(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                             const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
+                             float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
+                             const float* o_norm, float* gated_scratch, void* out_xh,
+                             int s_dim, int v_heads, int k_heads, int total_rows,
+                             float eps, void* stream) {
+    if (s_dim != 128 || v_heads <= 0 || k_heads <= 0 || (v_heads % k_heads) != 0 ||
+        total_rows < 1 || total_rows > 512) {
+        return false;
+    }
+    if (segs.n < 1 || segs.n > Q4GdnRoSeqs::kMaxSeqs) return false;
+    if (!qkv_gate || !beta_alpha || !conv_w || !ro_raw_qkv || !ro_qkv || !ro_alpha || !ro_beta ||
+        !dt || !a_vec || !o_norm || !gated_scratch || !out_xh) {
+        return false;
+    }
+    if (static_cast<const void*>(gated_scratch) == out_xh) return false;
+    if (!is_aligned16(ro_qkv) || !is_aligned16(gated_scratch) || !is_aligned16(out_xh)) return false;
+
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+    const int d_inner = v_heads * s_dim;
+
+    GdnRoSeqsS1Args a1{};
+    a1.qkv_gate = qkv_gate;
+    a1.beta_alpha = beta_alpha;
+    a1.conv_w = conv_w;
+    a1.ro_raw_qkv = ro_raw_qkv;
+    a1.ro_qkv = ro_qkv;
+    a1.ro_alpha = ro_alpha;
+    a1.ro_beta = ro_beta;
+    a1.dt = dt;
+    a1.a_vec = a_vec;
+    a1.s_dim = s_dim;
+    a1.v_heads = v_heads;
+    a1.k_heads = k_heads;
+    a1.total_rows = total_rows;
+    a1.n_seqs = segs.n;
+    a1.conv_dim = conv_dim;
+    a1.eps = eps;
+
+    const void* dev_states[Q4GdnRoSeqs::kMaxSeqs]{};
+    for (int si = 0; si < segs.n; ++si) {
+        const int first = segs.first[si];
+        const int srows = segs.rows[si];
+        if (first < 0 || srows < 1 || int64_t(first) + int64_t(srows) > int64_t(total_rows) ||
+            !segs.past[si] || !segs.state[si]) {
+            return false;
+        }
+        for (int sj = 0; sj < si; ++sj) {
+            const int end_i = first + srows;
+            const int end_j = segs.first[sj] + segs.rows[sj];
+            if (!(end_i <= segs.first[sj] || end_j <= first)) return false;
+        }
+        void* dp = nullptr;
+        void* ds = nullptr;
+        if (gpu::host_device_pointer_raw(&dp, const_cast<float*>(segs.past[si])) != gpu::kSuccess || !dp ||
+            gpu::host_device_pointer_raw(&ds, const_cast<float*>(segs.state[si])) != gpu::kSuccess || !ds) {
+            return false;
+        }
+        if (!is_aligned16(segs.state[si]) || !is_aligned16(ds)) return false;
+        a1.past[si] = dp;
+        a1.first[si] = first;
+        a1.rows[si] = srows;
+        dev_states[si] = ds;
+    }
+
+    if (!gdn_ro_seqs_half_ready(stream) || !gdn_ro_seqs_p8_ready()) return false;
+
+    const size_t qg_b = 4ULL * size_t(total_rows) * size_t(conv_dim + d_inner);
+    const size_t ba_b = 4ULL * size_t(total_rows) * size_t(2 * v_heads);
+    const size_t cw_b = 4ULL * size_t(conv_dim) * 4ULL;
+    const size_t past_b = 4ULL * size_t(conv_dim) * 3ULL;
+    const size_t qkv_b = 4ULL * size_t(total_rows) * size_t(conv_dim);
+    const size_t ab_b = 4ULL * size_t(total_rows) * size_t(v_heads);
+    const size_t vh_b = 4ULL * size_t(v_heads);
+    const size_t st_b = 4ULL * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
+    const size_t out_b = 4ULL * size_t(total_rows) * size_t(d_inner);
+    const size_t on_b = 4ULL * size_t(s_dim);
+    const size_t xh_b = 2ULL * size_t(total_rows) * size_t(d_inner);
+
+    dense_i8_clear_prequant_for_x(out_xh);
+
+    // Stage 1: conv4 + SiLU + Q/K L2 norm + alpha/beta gates (strict fast_math=false).
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnOther,
+                                      qg_b + ba_b + cw_b + past_b * uint64_t(segs.n) + 2ULL * qkv_b + 2ULL * ab_b,
+                                      10ULL * uint64_t(total_rows) * uint64_t(conv_dim));
+    }
+    {
+        const void* r1[9 + Q4GdnRoSeqs::kMaxSeqs]{};
+        gpu::metal::Access m1[9 + Q4GdnRoSeqs::kMaxSeqs]{};
+        size_t s1[9 + Q4GdnRoSeqs::kMaxSeqs]{};
+        size_t nr = 0;
+        r1[nr] = qkv_gate;   m1[nr] = gpu::metal::Access::R; s1[nr++] = qg_b;
+        r1[nr] = beta_alpha; m1[nr] = gpu::metal::Access::R; s1[nr++] = ba_b;
+        r1[nr] = conv_w;     m1[nr] = gpu::metal::Access::R; s1[nr++] = cw_b;
+        r1[nr] = ro_qkv;     m1[nr] = gpu::metal::Access::W; s1[nr++] = qkv_b;
+        r1[nr] = ro_raw_qkv; m1[nr] = gpu::metal::Access::W; s1[nr++] = qkv_b;
+        r1[nr] = ro_alpha;   m1[nr] = gpu::metal::Access::W; s1[nr++] = ab_b;
+        r1[nr] = ro_beta;    m1[nr] = gpu::metal::Access::W; s1[nr++] = ab_b;
+        r1[nr] = dt;         m1[nr] = gpu::metal::Access::R; s1[nr++] = vh_b;
+        r1[nr] = a_vec;      m1[nr] = gpu::metal::Access::R; s1[nr++] = vh_b;
+        for (int si = 0; si < segs.n; ++si) {
+            r1[nr] = segs.past[si]; m1[nr] = gpu::metal::Access::R; s1[nr++] = past_b;
+        }
+        dispatch(kLibNameRoSeqsHalf, gdn_ro_seqs_half_source(), kKernelNameRoSeqsS1, a1, stream,
+                 {uint32_t(conv_heads + 1), uint32_t(segs.n), 1u}, 128u,
+                 {r1, nr, true, nullptr, m1, s1}, 0u, /*fast_math=*/false);
+    }
+
+    // Stage 2: P=8 float4 strict RO state scan (reuses gdn_ro_seqs_p8_dispatch).
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan,
+                                      st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + out_b,
+                                      6ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
+    }
+    {
+        const void* r2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
+        gpu::metal::Access m2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
+        size_t s2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
+        size_t nr = 0;
+        r2[nr] = ro_qkv;        m2[nr] = gpu::metal::Access::R; s2[nr++] = qkv_b;
+        r2[nr] = ro_alpha;      m2[nr] = gpu::metal::Access::R; s2[nr++] = ab_b;
+        r2[nr] = ro_beta;       m2[nr] = gpu::metal::Access::R; s2[nr++] = ab_b;
+        r2[nr] = gated_scratch; m2[nr] = gpu::metal::Access::W; s2[nr++] = out_b;
+        for (int si = 0; si < segs.n; ++si) {
+            r2[nr] = segs.state[si]; m2[nr] = gpu::metal::Access::R; s2[nr++] = st_b;
+        }
+        if (!gdn_ro_seqs_p8_dispatch(ro_qkv, ro_alpha, ro_beta, dev_states, a1.first, a1.rows,
+                                     gated_scratch, s_dim, v_heads, k_heads, segs.n, stream,
+                                     {r2, nr, true, nullptr, m2, s2})) {
+            return false;
+        }
+    }
+
+    // Stage 3: RMSNorm + o_norm * sigmoid(z) -> clamped FP16 out_xh directly (no FP32 gated_ write-back).
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem,
+                                      qg_b + on_b + out_b + xh_b,
+                                      6ULL * uint64_t(total_rows) * uint64_t(d_inner));
+    }
+    {
+        GdnRoSeqsS3Args a3{};
+        a3.qkv_gate = qkv_gate;
+        a3.o_norm = o_norm;
+        a3.gated_in = gated_scratch;
+        a3.out_xh = out_xh;
+        a3.s_dim = s_dim;
+        a3.v_heads = v_heads;
+        a3.conv_dim = conv_dim;
+        a3.eps = eps;
+
+        const void* r3[4] = {qkv_gate, o_norm, gated_scratch, out_xh};
+        const gpu::metal::Access m3[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                          gpu::metal::Access::R, gpu::metal::Access::W};
+        const size_t s3[4] = {qg_b, on_b, out_b, xh_b};
+        dispatch(kLibNameRoSeqsHalf, gdn_ro_seqs_half_source(), kKernelNameRoSeqsS3, a3, stream,
+                 {uint32_t(total_rows * v_heads), 1u, 1u}, 128u,
+                 {r3, 4u, true, nullptr, m3, s3}, 0u, /*fast_math=*/false);
+    }
+
+    g_ro_seqs_to_half_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+    return true;
+}
+
+uint64_t gdn_ro_seqs_to_half_dispatch_count_for_test() noexcept {
+    return g_ro_seqs_to_half_dispatch_count.load(std::memory_order_relaxed);
 }
 
 uint32_t* gdn_a10_ensure_head_done_for_test(size_t need_count, void* stream) {
@@ -1656,19 +1996,6 @@ void metal_gdn_a10_set_pad_head_done_override_for_test(int v) noexcept {
     g_override_gdn_a10_pad_head_done.store(v, std::memory_order_relaxed);
 }
 
-int metal_gdn_a10_tree16_compact_mode() noexcept {
-    const int ov = g_override_gdn_a10_tree16_compact.load(std::memory_order_relaxed);
-    if (ov >= 0) return (ov >= 1 && ov <= 3) ? ov : 0;
-    static const int env_mode = [] {
-        return metal_detail::parse_gdn_a10_tree16_compact_str(std::getenv("STRATA_METAL_GDN_A10_TREE16_COMPACT"));
-    }();
-    return env_mode;
-}
-
-void metal_gdn_a10_set_tree16_compact_override(int v) noexcept {
-    g_override_gdn_a10_tree16_compact.store(v, std::memory_order_relaxed);
-}
-
 bool metal_gdn_a10_tree_adjoint_enabled() noexcept {
     if (!metal_detail::gdn_a10_tree_adjoint_flag_on()) return false;
     if (!metal_gdn_a10_enabled()) return false;
@@ -1722,6 +2049,17 @@ void metal_gdn_a10_set_seqs_adjoint_override(int v) noexcept {
     g_override_gdn_a10_seqs_adjoint.store(v, std::memory_order_relaxed);
 }
 
+bool metal_gdn_ro_seqs_p8_enabled() noexcept {
+    if (!metal_detail::gdn_ro_seqs_p8_flag_on()) return false;
+    if (!gpu::metal::optimize()) return false;
+    if (!metal_detail::hw_topo().is_apple10) return false;
+    return gdn_ro_seqs_p8_ready();
+}
+
+void metal_gdn_ro_seqs_p8_set_override(int v) noexcept {
+    g_override_gdn_ro_seqs_p8.store(v, std::memory_order_relaxed);
+}
+
 void warm_gdn_a10_pipelines() {
     const bool warm_bf16 = metal_gdn_state_bf16_enabled();
     if (metal_gdn_a10_enabled()) {
@@ -1762,11 +2100,6 @@ void warm_gdn_a10_pipelines() {
             (void) sc.ensure_padded(nullptr);
         } else {
             (void) sc.ensure(nullptr);
-        }
-        const int compact_mode = metal_gdn_a10_tree16_compact_mode();
-        if (compact_mode != 0) {
-            (void) gdn_a10_tree16_compact_ready(compact_mode, false);
-            if (warm_bf16) (void) gdn_a10_tree16_compact_ready(compact_mode, true);
         }
         if (metal_gdn_a10_tree_adjoint_enabled()) {
             (void) gdn_a10_adjoint_ready(false);
@@ -1818,6 +2151,15 @@ void warm_gdn_a10_pipelines() {
         }();
         (void) warmed_commit_v2;
         if (warm_bf16) (void) gdn_commit_v2_ready(true);
+    }
+    if (metal_gdn_ro_seqs_p8_enabled()) {
+        (void) gdn_ro_seqs_p8_ready();
+    }
+    if (metal_a10_serial_fuse_qsa_enabled() || metal_a10_serial_fuse_gdn_enabled()) {
+        (void) gdn_serial_xh_scratch().ensure(nullptr);
+    }
+    if (metal_a10_serial_fuse_gdn_enabled()) {
+        (void) gdn_ro_seqs_half_ready(nullptr);
     }
 }
 
@@ -1927,15 +2269,6 @@ void* metal_gdn_a10_decode_ro_tree16(const float* qkv_gate, const float* beta_al
     metal_detail::q4_gdn_conv_l2_gates_ro_tree16_launch(qkv_gate, beta_alpha, conv_w, past,
                                                         ro_raw_qkv, ro_qkv, ro_alpha, ro_beta,
                                                         dt, a_vec, d_tree, s_dim, v_heads, k_heads, rows, eps, stream);
-    const int compact_mode = metal_gdn_a10_tree16_compact_mode();
-    if (compact_mode != 0 && gdn_a10_tree16_compact_ready(compact_mode, state_bf16)) {
-        if (metal_detail::gdn_a10_state_out_h_ro_tree16_compact_raw(
-                compact_mode, qkv_gate, ro_qkv, ro_alpha, ro_beta,
-                state, o_norm, gated_io, out_xh, head_done, d_tree,
-                s_dim, v_heads, k_heads, rows, eps, stream, hd_stride, state_bf16)) {
-            return out_xh;
-        }
-    }
     if (!metal_detail::gdn_a10_state_out_h_ro_tree16_raw(qkv_gate, ro_qkv, ro_alpha, ro_beta,
                                                          state, o_norm, gated_io, out_xh, head_done, d_tree,
                                                          s_dim, v_heads, k_heads, rows, eps, stream, hd_stride,
@@ -2082,6 +2415,51 @@ void* metal_gdn_a10_decode_mutable(const float* qkv_gate, const float* beta_alph
     if (!metal_detail::gdn_a10_state_out_h_raw(/*ro=*/false, qkv_gate, qkv_tmp, alpha_tmp, beta_tmp,
                                                state, o_norm, gated_io, out_xh, head_done,
                                                s_dim, v_heads, k_heads, rows, eps, stream, hd_stride, state_bf16)) {
+        return nullptr;
+    }
+    return out_xh;
+}
+
+void* metal_a10_serial_wo_xh_buf(int cols, int rows, void* stream) {
+    if (!(metal_a10_serial_fuse_qsa_for_rows(rows) || metal_a10_serial_fuse_gdn_for_rows(rows))) {
+        return nullptr;
+    }
+    if (cols <= 0 || (cols & 3) != 0 || rows < 1 || rows > 256) return nullptr;
+    if (uint64_t(rows) * uint64_t(cols) > GdnSerialXhScratch::kMaxElems) return nullptr;
+    if (rows <= 32) {
+        if (void* p = metal_dense_a10_xh_buf(cols, rows, /*use_sh_slot=*/false, stream)) {
+            if ((reinterpret_cast<uintptr_t>(p) & 15ULL) == 0ULL) {
+                metal_detail::dense_i8_clear_prequant_for_x(p);
+                return p;
+            }
+        }
+    }
+    void* p = gdn_serial_xh_scratch().ensure(stream);
+    if (p) metal_detail::dense_i8_clear_prequant_for_x(p);
+    return p;
+}
+
+void* metal_gdn_a10_decode_ro_seqs_to_half(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                           const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
+                                           float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
+                                           const float* o_norm, float* gated_scratch,
+                                           int s_dim, int v_heads, int k_heads, int total_rows,
+                                           float eps, void* stream, bool state_bf16) {
+    if (state_bf16 || s_dim != 128) return nullptr;
+    if (!metal_a10_serial_fuse_gdn_for_rows(total_rows)) return nullptr;
+    if (!metal_gdn_ro_seqs_p8_enabled()) return nullptr;
+    if (v_heads <= 0 || k_heads <= 0 || (v_heads % k_heads) != 0 || total_rows < 1 || total_rows > 256) {
+        return nullptr;
+    }
+    if (segs.n < 1 || segs.n > Q4GdnRoSeqs::kMaxSeqs) return nullptr;
+
+    const int d_inner = v_heads * s_dim;
+    void* out_xh = metal_a10_serial_wo_xh_buf(d_inner, total_rows, stream);
+    if (!out_xh) return nullptr;
+    if (!metal_detail::gdn_ro_seqs_to_half_raw(
+            qkv_gate, beta_alpha, conv_w, segs, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta,
+            dt, a_vec, o_norm, gated_scratch, out_xh,
+            s_dim, v_heads, k_heads, total_rows, eps, stream)) {
         return nullptr;
     }
     return out_xh;

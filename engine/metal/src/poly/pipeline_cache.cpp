@@ -1,5 +1,8 @@
-// metal/src/poly/pipeline_cache.cpp - Opt-in persistent MTLBinaryArchive disk cache for strata-poly pipelines.
+// metal/src/poly/pipeline_cache.cpp - Persistent MTLBinaryArchive disk cache for strata-poly pipelines.
+// Default ON on macOS under ~/Library/Caches/PolyStrata/metal-archive; disable via
+// STRATA_METAL_ARCHIVE_DIR=0/off/false/no/none or STRATA_METAL_AUTOTUNE=0 (when ARCHIVE_DIR is unset).
 #include "pipeline_cache.hpp"
+#include "hw_topo.hpp"
 #include "strata/gpu/metal.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -78,6 +81,44 @@ std::string normalize_dir(const char* raw) {
     return ec ? std::string(raw) : abs.string();
 }
 
+std::string trim_ascii(const char* raw) {
+    if (!raw) return {};
+    const char* begin = raw;
+    while (*begin && (*begin == ' ' || *begin == '\t' || *begin == '\r' || *begin == '\n' ||
+                      *begin == '\v' || *begin == '\f')) {
+        ++begin;
+    }
+    const char* end = begin + std::strlen(begin);
+    while (end > begin && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n' ||
+                           end[-1] == '\v' || end[-1] == '\f')) {
+        --end;
+    }
+    return std::string(begin, end);
+}
+
+bool is_disable_token(const std::string& s) {
+    std::string low = s;
+    for (char& c : low) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return low == "0" || low == "off" || low == "false" || low == "no" || low == "none";
+}
+
+std::string resolve_archive_dir(const char* raw_env, const char* home_env, bool autotune_on) {
+    const std::string trimmed = trim_ascii(raw_env);
+    if (!trimmed.empty()) {
+        if (is_disable_token(trimmed)) return {};
+        return normalize_dir(trimmed.c_str());
+    }
+    if (!autotune_on) return {};
+    if (home_env && home_env[0] == '/') {
+        const std::filesystem::path def_dir =
+            std::filesystem::path(home_env) / "Library" / "Caches" / "PolyStrata" / "metal-archive";
+        return normalize_dir(def_dir.c_str());
+    }
+    return {};
+}
+
 std::string read_sysctl_string(const char* name) {
     size_t len = 0;
     if (sysctlbyname(name, nullptr, &len, nullptr, 0) != 0 || len == 0) return {};
@@ -115,7 +156,7 @@ const HostFingerprint& host_fingerprint(MTL::Device* dev) {
 
 std::string compute_archive_key_hex(const char* source_name, const char* source, bool fast_math, bool icb_on,
                                     const char* dev_name, const char* arch_name, const char* os_ver,
-                                    const char* os_rel) {
+                                    const char* os_rel, bool msl41 = false) {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     auto feed = [&](const char* data, size_t len) {
@@ -146,6 +187,7 @@ std::string compute_archive_key_hex(const char* source_name, const char* source,
     feed_cstr(os_rel);
     feed_cstr(icb_on ? "icb1" : "icb0");
     feed_cstr(fast_math ? "fm1" : "fm0");
+    if (msl41) feed_cstr("msl41");
     feed_cstr(source_name);
     feed_cstr(source);
 
@@ -207,7 +249,7 @@ struct CacheState {
     uint64_t tmp_seq = 0;
 
     CacheState() {
-        env_dir = normalize_dir(raw_archive_dir_env());
+        env_dir = resolve_archive_dir(raw_archive_dir_env(), std::getenv("HOME"), metal_autotune_enabled());
         recompute_active_locked();
     }
 
@@ -246,77 +288,24 @@ MTL::BinaryArchive* make_empty_archive(MTL::Device* dev) {
     return dev->newBinaryArchive(bdesc.get(), &berr);
 }
 
-}  // namespace
-
-bool pipeline_archive_enabled() noexcept {
-    return cache_state().active.load(std::memory_order_acquire);
-}
-
-PipelineArchiveStats pipeline_archive_stats() noexcept {
-    CacheState& st = cache_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    return st.stats;
-}
-
-std::string compute_pipeline_archive_key_for_test(const char* source_name, const char* source, bool fast_math,
-                                                  bool icb_on, const char* dev_name, const char* arch_name,
-                                                  const char* os_ver, const char* os_rel) {
-    return compute_archive_key_hex(source_name, source, fast_math, icb_on, dev_name, arch_name, os_ver, os_rel);
-}
-
-void set_pipeline_archive_dir_for_test(const char* dir) {
-    CacheState& st = cache_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    if (dir == nullptr) {
-        st.use_override = false;
-        st.override_dir.clear();
-        st.env_dir = normalize_dir(raw_archive_dir_env());
-    } else {
-        st.use_override = true;
-        st.override_dir = normalize_dir(dir);
-    }
-
-    st.retired_pipes.reserve(st.retired_pipes.size() + st.pipes.size());
-    for (auto& kv : st.pipes) {
-        if (kv.second) st.retired_pipes.push_back(kv.second);
-    }
-    st.pipes.clear();
-
-    if (!st.libs.empty()) {
-        ScopedAutoreleasePool pool;
-        for (auto& kv : st.libs) {
-            if (kv.second.archive) kv.second.archive->release();
-            if (kv.second.lib) kv.second.lib->release();
-        }
-        st.libs.clear();
-    }
-
-    st.stats = PipelineArchiveStats{};
-    st.warned_dir_error = false;
-    st.warned_save_error = false;
-    st.recompute_active_locked();
-}
-
-MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function,
-                                    std::string& err, bool fast_math) {
-    // Default-OFF and profiling bypass: delegate directly to upstream runtime.cpp for a byte-identical
-    // default path and full profiler kernel names.
-    if (!pipeline_archive_enabled()) {
-        return gpu::metal::pipeline(source_name, source, function, err, fast_math);
-    }
-
+MTL::ComputePipelineState* pipeline_cached_impl(const char* source_name, const char* source, const char* function,
+                                                std::string& err, bool fast_math, bool msl41) {
     if (!source_name || !source || !function) {
         err = "invalid null pipeline argument";
         return nullptr;
     }
 
     CacheState& st = cache_state();
-    const std::string lib_key = fast_math ? (std::string(source_name) + "_fm") : std::string(source_name);
+    std::string lib_key;
+    if (msl41) lib_key = "msl41:";
+    lib_key += source_name;
+    if (fast_math) lib_key += "_fm";
     const std::string pipe_key = lib_key + "::" + function;
 
     std::unique_lock<std::mutex> lk(st.mu);
     const std::string& archive_dir = st.active_dir_locked();
-    if (archive_dir.empty() || gpu::metal::prof_level() > 0) {
+    const bool use_archive = !archive_dir.empty() && gpu::metal::prof_level() == 0;
+    if (!msl41 && !use_archive) {
         lk.unlock();
         return gpu::metal::pipeline(source_name, source, function, err, fast_math);
     }
@@ -338,6 +327,9 @@ MTL::ComputePipelineState* pipeline(const char* source_name, const char* source,
     if (lib_it == st.libs.end()) {
         ScopedObj<MTL::CompileOptions> co(MTL::CompileOptions::alloc()->init());
         co->setMathMode(fast_math ? MTL::MathModeFast : MTL::MathModeSafe);
+        if (msl41) {
+            co->setLanguageVersion(static_cast<MTL::LanguageVersion>((4u << 16) | 1u));
+        }
         NS::Error* compile_err = nullptr;
         NS::String* ns_src = NS::String::string(source, NS::UTF8StringEncoding);
         ScopedObj<MTL::Library> lib(ns_src ? dev->newLibrary(ns_src, co.get(), &compile_err) : nullptr);
@@ -346,53 +338,57 @@ MTL::ComputePipelineState* pipeline(const char* source_name, const char* source,
             return nullptr;
         }
 
-        const HostFingerprint& fp = host_fingerprint(dev);
-        const std::string key_hex = compute_archive_key_hex(
-            source_name, source, fast_math, icb_on, fp.dev_name.c_str(), fp.arch_name.c_str(), fp.os_ver.c_str(),
-            fp.os_rel.c_str());
-        const std::string filename = sanitize_source_name(source_name) + "_" + (fast_math ? "fm1" : "fm0") + "_" +
-                                     (icb_on ? "icb1" : "icb0") + "_" + key_hex.substr(0, 16) + ".mtlarc";
-        const std::string archive_path = (std::filesystem::path(archive_dir) / filename).string();
-
         ScopedObj<MTL::BinaryArchive> archive;
+        std::string archive_path;
         bool loaded_from_disk = false;
 
-        std::error_code ec;
-        const bool exists = std::filesystem::is_regular_file(archive_path, ec) && !ec;
-        const uintmax_t fsize = exists ? std::filesystem::file_size(archive_path, ec) : 0;
-        if (exists && !ec) {
-            if (fsize > 0) {
-                NS::String* ns_path = NS::String::string(archive_path.c_str(), NS::UTF8StringEncoding);
-                NS::URL* url = ns_path ? NS::URL::fileURLWithPath(ns_path) : nullptr;
-                if (url) {
-                    ScopedObj<MTL::BinaryArchiveDescriptor> bdesc(MTL::BinaryArchiveDescriptor::alloc()->init());
-                    bdesc->setUrl(url);
-                    NS::Error* berr = nullptr;
-                    archive.reset(dev->newBinaryArchive(bdesc.get(), &berr));
-                    if (archive) {
-                        loaded_from_disk = true;
-                        ++st.stats.archives_loaded;
+        if (use_archive) {
+            const HostFingerprint& fp = host_fingerprint(dev);
+            const std::string key_hex = compute_archive_key_hex(
+                source_name, source, fast_math, icb_on, fp.dev_name.c_str(), fp.arch_name.c_str(), fp.os_ver.c_str(),
+                fp.os_rel.c_str(), msl41);
+            const std::string filename = sanitize_source_name(source_name) + (msl41 ? "_msl41_" : "_") +
+                                         (fast_math ? "fm1" : "fm0") + "_" + (icb_on ? "icb1" : "icb0") + "_" +
+                                         key_hex.substr(0, 16) + ".mtlarc";
+            archive_path = (std::filesystem::path(archive_dir) / filename).string();
+
+            std::error_code ec;
+            const bool exists = std::filesystem::is_regular_file(archive_path, ec) && !ec;
+            const uintmax_t fsize = exists ? std::filesystem::file_size(archive_path, ec) : 0;
+            if (exists && !ec) {
+                if (fsize > 0) {
+                    NS::String* ns_path = NS::String::string(archive_path.c_str(), NS::UTF8StringEncoding);
+                    NS::URL* url = ns_path ? NS::URL::fileURLWithPath(ns_path) : nullptr;
+                    if (url) {
+                        ScopedObj<MTL::BinaryArchiveDescriptor> bdesc(MTL::BinaryArchiveDescriptor::alloc()->init());
+                        bdesc->setUrl(url);
+                        NS::Error* berr = nullptr;
+                        archive.reset(dev->newBinaryArchive(bdesc.get(), &berr));
+                        if (archive) {
+                            loaded_from_disk = true;
+                            ++st.stats.archives_loaded;
+                        } else {
+                            ++st.stats.corrupt_recovered;
+                            std::fprintf(stderr, "strata-poly: Metal binary archive corrupt/stale (%s): %s; rebuilding\n",
+                                         archive_path.c_str(), ns_error_str(berr, "invalid archive"));
+                            archive.reset(make_empty_archive(dev));
+                        }
                     } else {
-                        ++st.stats.corrupt_recovered;
-                        std::fprintf(stderr, "strata-poly: Metal binary archive corrupt/stale (%s): %s; rebuilding\n",
-                                     archive_path.c_str(), ns_error_str(berr, "invalid archive"));
                         archive.reset(make_empty_archive(dev));
                     }
                 } else {
+                    ++st.stats.corrupt_recovered;
+                    std::fprintf(stderr, "strata-poly: Metal binary archive empty (%s); rebuilding\n",
+                                 archive_path.c_str());
                     archive.reset(make_empty_archive(dev));
                 }
             } else {
-                ++st.stats.corrupt_recovered;
-                std::fprintf(stderr, "strata-poly: Metal binary archive empty (%s); rebuilding\n",
-                             archive_path.c_str());
                 archive.reset(make_empty_archive(dev));
             }
-        } else {
-            archive.reset(make_empty_archive(dev));
         }
 
         LibEntry entry;
-        entry.archive_path = archive_path;
+        entry.archive_path = std::move(archive_path);
         entry.loaded_from_disk = loaded_from_disk;
         lib_it = st.libs.emplace(lib_key, std::move(entry)).first;
         lib_it->second.lib = lib.release_ownership();
@@ -463,6 +459,94 @@ MTL::ComputePipelineState* pipeline(const char* source_name, const char* source,
     MTL::ComputePipelineState* raw_p = owned_p.release_ownership();
     pipe_it->second = raw_p;
     return raw_p;
+}
+
+}  // namespace
+
+bool metal_device_supports_apple11() noexcept {
+    static const bool supported = []() noexcept {
+        try {
+            ScopedAutoreleasePool pool;
+            MTL::Device* dev = gpu::metal::device();
+            return dev != nullptr && dev->supportsFamily(static_cast<MTL::GPUFamily>(1011));
+        } catch (...) {
+            return false;
+        }
+    }();
+    return supported;
+}
+
+bool pipeline_archive_enabled() noexcept {
+    return cache_state().active.load(std::memory_order_acquire);
+}
+
+PipelineArchiveStats pipeline_archive_stats() noexcept {
+    CacheState& st = cache_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return st.stats;
+}
+
+std::string compute_pipeline_archive_key_for_test(const char* source_name, const char* source, bool fast_math,
+                                                  bool icb_on, const char* dev_name, const char* arch_name,
+                                                  const char* os_ver, const char* os_rel, bool msl41) {
+    return compute_archive_key_hex(source_name, source, fast_math, icb_on, dev_name, arch_name, os_ver, os_rel, msl41);
+}
+
+std::string resolve_pipeline_archive_dir_for_test(const char* raw_env, const char* home_env, bool autotune_on) {
+    return resolve_archive_dir(raw_env, home_env, autotune_on);
+}
+
+void set_pipeline_archive_dir_for_test(const char* dir) {
+    CacheState& st = cache_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (dir == nullptr) {
+        st.use_override = false;
+        st.override_dir.clear();
+        st.env_dir = resolve_archive_dir(raw_archive_dir_env(), std::getenv("HOME"), metal_autotune_enabled());
+    } else {
+        st.use_override = true;
+        st.override_dir = resolve_archive_dir(dir, nullptr, /*autotune_on=*/false);
+    }
+
+    st.retired_pipes.reserve(st.retired_pipes.size() + st.pipes.size());
+    for (auto& kv : st.pipes) {
+        if (kv.second) st.retired_pipes.push_back(kv.second);
+    }
+    st.pipes.clear();
+
+    if (!st.libs.empty()) {
+        ScopedAutoreleasePool pool;
+        for (auto& kv : st.libs) {
+            if (kv.second.archive) kv.second.archive->release();
+            if (kv.second.lib) kv.second.lib->release();
+        }
+        st.libs.clear();
+    }
+
+    st.stats = PipelineArchiveStats{};
+    st.warned_dir_error = false;
+    st.warned_save_error = false;
+    st.recompute_active_locked();
+}
+
+MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function,
+                                    std::string& err, bool fast_math) {
+    // Archive-disabled (STRATA_METAL_ARCHIVE_DIR=0/off/false/no/none, STRATA_METAL_AUTOTUNE=0, missing HOME)
+    // and profiling bypass (STRATA_METAL_PROF > 0): delegate directly to upstream runtime.cpp for a
+    // byte-identical legacy path and full profiler kernel names.
+    if (!pipeline_archive_enabled()) {
+        return gpu::metal::pipeline(source_name, source, function, err, fast_math);
+    }
+    return pipeline_cached_impl(source_name, source, function, err, fast_math, /*msl41=*/false);
+}
+
+MTL::ComputePipelineState* pipeline_msl41(const char* source_name, const char* source, const char* function,
+                                          std::string& err, bool fast_math) {
+    if (!metal_device_supports_apple11()) {
+        err = "Apple11 / Metal 4.1 not supported on this device";
+        return nullptr;
+    }
+    return pipeline_cached_impl(source_name, source, function, err, fast_math, /*msl41=*/true);
 }
 
 void flush_pipeline_archives() noexcept {

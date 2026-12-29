@@ -7,8 +7,10 @@
 //     live Metal 4 COOP_K4 GEMM + Split-K + v2 M=17..32 + ICB Graph + synthetic E2E on Apple10)
 //   - Q4_0 fast-path regression check alongside DF2_CONV_VEC & DF2_KV_FP16
 #include "test_utils.hpp"
+#include "../src/poly/df2_batch_a10.hpp"
 #include "../src/poly/dflash2_a10_test.hpp"
 #include "../src/poly/hw_topo.hpp"
+#include "../src/poly/quantized.hpp"
 #include "dflash2_poly.hpp"
 #include "strata/gpu/metal.hpp"
 
@@ -103,6 +105,10 @@ struct ResetOverrides {
         md::df2_kv_fp16_set_override(-1);
         md::df2_attn_mpp_set_override(-1);
         md::df2_select_fast_set_override(-1);
+        md::df2_head_q6k_n8_wide_set_override(-1);
+        p::metal_df2_batch_m32_nosk_set_override(-1);
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
     }
 };
 
@@ -135,6 +141,10 @@ int test_policy_and_zero_vram(bool is_a10) {
     if (!std::getenv("STRATA_POLY_DF2_KV_FP16")) {
         expect(md::df2_kv_fp16_enabled() == td.df2_kv_fp16, "DF2_KV_FP16 default must match tier default");
     }
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE") < 0) {
+        expect(md::df2_head_q6k_n8_wide_flag_on() == td.df2_head_q6k_n8_wide,
+               "DF2_HEAD_Q6K_N8_WIDE default must match tier default");
+    }
     md::set_metal_autotune_override_for_test(0);
     if (!std::getenv("STRATA_METAL_DF2_A10")) {
         expect(!md::df2_a10_enabled(), "DF2_A10 autotune=0 must roll back to OFF");
@@ -143,7 +153,61 @@ int test_policy_and_zero_vram(bool is_a10) {
     if (!std::getenv("STRATA_METAL_DF2_Q8_V2")) expect(md::df2_q8_v2_mode() == 0, "DF2_Q8_V2 autotune=0 OFF");
     if (!std::getenv("STRATA_METAL_DF2_CONV_VEC")) expect(!md::df2_conv_vec_enabled(), "DF2_CONV_VEC autotune=0 OFF");
     if (!std::getenv("STRATA_POLY_DF2_KV_FP16")) expect(!md::df2_kv_fp16_enabled(), "DF2_KV_FP16 autotune=0 OFF");
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE") < 0) {
+        expect(!md::df2_head_q6k_n8_wide_flag_on(), "DF2_HEAD_Q6K_N8_WIDE autotune=0 OFF");
+    }
     md::set_metal_autotune_override_for_test(-1);
+
+    // Synthetic hw_topo tier policy checks for DF2_HEAD_Q6K_N8_WIDE when env is unset.
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE") < 0) {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto ultra_256g  = make_topo(true,  17, 64, 256);
+        const auto pro_64g     = make_topo(true,  17, 20,  64);
+        const auto max_40c_64g = make_topo(true,  17, 40,  64);
+        const auto m5_16g      = make_topo(true,  17,  8,  16);
+        const auto m4_16g      = make_topo(false, 16, 10,  16);
+        const auto a11_256g    = make_topo(true,  18, 64, 256);
+
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::df2_head_q6k_n8_wide_flag_on(), "apple10-ultra-96g+ autotune=1 must enable DF2_HEAD_Q6K_N8_WIDE");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_head_q6k_n8_wide_flag_on(), "apple10-ultra-96g+ autotune=0 must disable DF2_HEAD_Q6K_N8_WIDE");
+        md::set_metal_autotune_override_for_test(1);
+        for (const auto& t : {pro_64g, max_40c_64g, m5_16g, m4_16g, a11_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            expect(!md::df2_head_q6k_n8_wide_flag_on(), "non-Ultra tier must keep DF2_HEAD_Q6K_N8_WIDE OFF");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
+    }
+
+    md::df2_head_q6k_n8_wide_set_override(1);
+    expect(md::df2_head_q6k_n8_wide_flag_on(), "DF2_HEAD_Q6K_N8_WIDE override=1 must enable flag");
+    expect(md::df2_head_q6k_n8_wide_enabled(), "DF2_HEAD_Q6K_N8_WIDE override=1 + optimize=true must enable");
+    {
+        const bool prev_opt = g::metal::optimize();
+        g::metal::set_optimize(false);
+        expect(md::df2_head_q6k_n8_wide_flag_on(),
+               "DF2_HEAD_Q6K_N8_WIDE flag_on() must stay pure under optimize=false");
+        expect(!md::df2_head_q6k_n8_wide_enabled(),
+               "optimize=false must disable DF2_HEAD_Q6K_N8_WIDE runtime gate");
+        g::metal::set_optimize(prev_opt);
+    }
+    md::df2_head_q6k_n8_wide_set_override(2);
+    expect(!md::df2_head_q6k_n8_wide_flag_on(), "DF2_HEAD_Q6K_N8_WIDE invalid override=2 must disable");
+    expect(!md::df2_head_q6k_n8_wide_enabled(), "DF2_HEAD_Q6K_N8_WIDE invalid override=2 must disable runtime gate");
+    md::df2_head_q6k_n8_wide_set_override(0);
+    expect(!md::df2_head_q6k_n8_wide_flag_on(), "DF2_HEAD_Q6K_N8_WIDE override=0 must disable");
+    expect(!md::df2_head_q6k_n8_wide_enabled(), "DF2_HEAD_Q6K_N8_WIDE override=0 must disable runtime gate");
+    md::df2_head_q6k_n8_wide_set_override(-1);
 
     // Cross-chip toggle checks
     md::df2_conv_vec_set_override(1);
@@ -162,8 +226,14 @@ int test_policy_and_zero_vram(bool is_a10) {
     expect(std::strcmp(md::df2_a10_pick_label(2048, 2048), "16_k8_s2") == 0, "pick_label 2048x2048 sk=2");
     md::df2_splitk_set_override(0);
     expect(std::strcmp(md::df2_a10_pick_label(8192, 2048), "16_k8") == 0, "pick_label splitk=0 -> 16_k8");
+    p::metal_df2_batch_m32_nosk_set_override(0);
     expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "none") == 0,
-           "v2 pick_label splitk=0 2048x2048 -> none");
+           "v2 pick_label splitk=0 m32_nosk=0 2048x2048 -> none");
+    p::metal_df2_batch_m32_nosk_set_override(-1);
+    if (is_a10 && p::metal_df2_batch_m32_nosk_enabled()) {
+        expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "pad_m32_16_k8") == 0,
+               "v2 pick_label splitk=0 m32_nosk=on 2048x2048 -> pad_m32_16_k8");
+    }
     expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 12288, 24), "pad_m32_32_k4") == 0,
            "v2 pick_label 2048x12288 -> pad_m32_32_k4");
     md::df2_splitk_set_override(-1);
@@ -1132,38 +1202,36 @@ int test_df2_gemm_q8_mma32_and_policy(g::Stream s, std::mt19937& rng) {
     check_pick(m3_24g, k24G, 0, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m3_24g_env0_2048");
     check_pick(m3_24g, k24G, 0, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "m3_24g_env0_8192");
     check_pick(m3_24g, k24G, 1, false, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, "m3_24g_env1_override");
-    // Synthetic ram_bytes argument overrides topo.host_ram_bytes in both directions.
-    {
-        auto t = m3_24g;
-        t.host_ram_bytes = k16G;
-        check_pick(t, k24G, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, "m3_synth_ram24g");
-        check_pick(m3_24g, k16G, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m3_synth_ram16g");
-        check_pick(m3_24g, k18G, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m3_synth_ram18g");
+    // Layer 1 Apple9 base tiers (gen 15/16, >= 8 cores, any RAM): default ON (mma32/mma64) with autotune=1.
+    for (const auto& t_on : {
+             [&] { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 8; t.host_ram_bytes = k16G; return t; }(),
+             [&] { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 10; t.host_ram_bytes = k16G; return t; }(),
+             [&] { auto t = m3_24g; t.host_ram_bytes = k18G; return t; }(),
+             [&] { auto t = m3_24g; t.gpu_cores = 14; t.host_ram_bytes = k18G; return t; }(),
+             [&] { auto t = m3_24g; t.gpu_cores = 14; return t; }(),
+             [&] { auto t = m3_24g; t.gpu_cores = 18; return t; }(),
+             [&] { auto t = m3_24g; t.host_ram_bytes = k32G; return t; }(),
+             [&] { auto t = m4; t.gpu_cores = 20; t.host_ram_bytes = k64G; return t; }(),
+             [&] { auto t = m4; t.host_ram_bytes = k32G; return t; }(),
+         }) {
+        check_pick(t_on, t_on.host_ram_bytes, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, "a9_base_mma32");
+        check_pick(t_on, t_on.host_ram_bytes, -1, true, true, 8, 2048, 4096, true, "df2_gemm_q8_mma64", 64u, 128u, "a9_base_mma64");
+        check_pick(t_on, t_on.host_ram_bytes, -1, false, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "a9_base_at0");
     }
 
-    // Unmeasured Apple9 tiers: default OFF (_2), explicit env=1 -> mma32/mma64
-    auto check_unmeasured_a9 = [&](md::MetalHwTopo t, uint64_t ram, const char* tag) {
+    // Excluded tiers (Apple7/8 gen < 15, < 8 cores, Apple11): default OFF (_2), explicit env=1 -> mma
+    auto check_excluded_non_a10 = [&](md::MetalHwTopo t, uint64_t ram, const char* tag) {
         check_pick(t, ram, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, tag);
         check_pick(t, ram, -1, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, tag);
         check_pick(t, ram, 1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, tag);
         check_pick(t, ram, 1, true, true, 8, 2048, 4096, true, "df2_gemm_q8_mma64", 64u, 128u, tag);
     };
-    { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 8; check_unmeasured_a9(t, k16G, "a9_gen15_8c_16g"); }
-    { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 10; check_unmeasured_a9(t, k16G, "a9_gen15_10c_16g"); }
-    { auto t = m3_24g; t.host_ram_bytes = k18G; check_unmeasured_a9(t, k18G, "a9_gen15_10c_18g"); }
-    { auto t = m3_24g; t.gpu_cores = 14; t.host_ram_bytes = k18G; check_unmeasured_a9(t, k18G, "a9_gen15_14c_18g"); }
-    { auto t = m3_24g; t.gpu_cores = 14; check_unmeasured_a9(t, k24G, "a9_gen15_14c_24g"); }
-    { auto t = m3_24g; t.gpu_cores = 16; check_unmeasured_a9(t, k24G, "a9_gen15_16c_24g"); }
-    { auto t = m3_24g; t.gpu_cores = 18; check_unmeasured_a9(t, k24G, "a9_gen15_18c_24g"); }
-    { auto t = m3_24g; t.gpu_cores = 7; check_unmeasured_a9(t, k24G, "a9_gen15_7c_24g"); }
-    { auto t = m3_24g; t.host_ram_bytes = k32G; check_unmeasured_a9(t, k32G, "a9_gen15_10c_32g"); }
-    { auto t = m3_24g; t.gpu_gen = 14; check_unmeasured_a9(t, k24G, "a9_gen14_10c_24g"); }
-    { auto t = m4; t.gpu_cores = 7; check_unmeasured_a9(t, k16G, "a9_7c"); }
-    { auto t = m4; t.gpu_cores = 20; check_unmeasured_a9(t, k16G, "a9_20c"); }
-    { auto t = m4; t.host_ram_bytes = k32G; check_unmeasured_a9(t, k32G, "a9_32g"); }
-    { auto t = m4; t.host_ram_bytes = 0; check_unmeasured_a9(t, 0, "a9_ram0"); }
+    { auto t = m3_24g; t.gpu_cores = 7; check_excluded_non_a10(t, k24G, "a9_gen15_7c_24g"); }
+    { auto t = m3_24g; t.gpu_gen = 14; check_excluded_non_a10(t, k24G, "a8_gen14_10c_24g"); }
+    { auto t = m4; t.gpu_cores = 7; check_excluded_non_a10(t, k16G, "a9_gen16_7c"); }
+    { auto t = m4; t.gpu_gen = 13; check_excluded_non_a10(t, k16G, "a7_gen13_10c"); }
 
-    // Apple10: byte-identical to origin/main (2048/4096 -> _2, 8192 -> mma64, never mma32)
+    // Apple10 gen17: 2048/4096 -> _2, 8192 -> mma64, never mma32; Apple11 stays OFF when unset
     md::MetalHwTopo a10{};
     a10.is_apple10 = true;
     a10.gpu_gen = 17;
@@ -1175,6 +1243,13 @@ int test_df2_gemm_q8_mma32_and_policy(g::Stream s, std::mt19937& rng) {
     check_pick(a10, k64G, 1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "a10_env1_no_mma32");
     check_pick(a10, k64G, -1, false, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "a10_autotune0");
     check_pick(a10, k64G, 0, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "a10_env0");
+    {
+        md::MetalHwTopo a11 = a10;
+        a11.is_apple11 = true;
+        a11.gpu_gen = 18;
+        check_pick(a11, k64G, -1, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "a11_default_off");
+        check_pick(a11, k64G, 1, false, true, 8, 2048, 8192, true, "df2_gemm_q8_mma64", 64u, 128u, "a11_env1");
+    }
 
     // 2) Live GPU numerical parity: df2_gemm_q8_mma32 vs df2_gemm_q8_2 (runs on both Apple9 and Apple10!)
     std::uniform_int_distribution<int> cdist(-127, 127);
@@ -1302,9 +1377,20 @@ std::vector<uint8_t> pack_q4_codebook(const std::vector<uint16_t>& bf16, int n_r
 int test_df2_opt_attn_mpp_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
     int bad = 0;
     ResetOverrides guard;
-    if (!std::getenv("STRATA_METAL_DF2_ATTN_MPP") && md::df2_attn_mpp_enabled()) {
-        std::printf("FAIL df2_opt_attn_mpp: STRATA_METAL_DF2_ATTN_MPP must default OFF\n");
-        ++bad;
+    if (!std::getenv("STRATA_METAL_DF2_ATTN_MPP")) {
+        const bool expect_on = is_a10 && md::mm_backend() == md::MmBackend::Metal4Mpp &&
+                               g::metal::optimize() && md::metal_tier_defaults_now().df2_attn_mpp;
+        if (md::df2_attn_mpp_enabled() != expect_on) {
+            std::printf("FAIL df2_opt_attn_mpp: default mismatch (got=%d exp=%d)\n",
+                        int(md::df2_attn_mpp_enabled()), int(expect_on));
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(0);
+        if (md::df2_attn_mpp_enabled()) {
+            std::printf("FAIL df2_opt_attn_mpp: autotune=0 must roll back to OFF\n");
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(-1);
     }
     if (!is_a10) {
         md::df2_attn_mpp_set_override(1);
@@ -1601,9 +1687,19 @@ int test_df2_opt_attn_mpp_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
 int test_df2_opt_select_fast_parity(g::Stream s, std::mt19937& rng) {
     int bad = 0;
     ResetOverrides guard;
-    if (!std::getenv("STRATA_METAL_DF2_SELECT_FAST") && md::df2_select_fast_enabled()) {
-        std::printf("FAIL df2_opt_select_fast: STRATA_METAL_DF2_SELECT_FAST must default OFF\n");
-        ++bad;
+    if (!std::getenv("STRATA_METAL_DF2_SELECT_FAST")) {
+        const bool expect_on = md::metal_tier_defaults_now().df2_select_fast;
+        if (md::df2_select_fast_enabled() != expect_on) {
+            std::printf("FAIL df2_opt_select_fast: default mismatch (got=%d exp=%d)\n",
+                        int(md::df2_select_fast_enabled()), int(expect_on));
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(0);
+        if (md::df2_select_fast_enabled()) {
+            std::printf("FAIL df2_opt_select_fast: autotune=0 must roll back to OFF\n");
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(-1);
     }
     md::df2_select_fast_set_override(1);
     if (!md::df2_select_fast_enabled()) {

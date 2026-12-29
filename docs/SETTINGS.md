@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (577)
+## Switches you can turn on (568)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -216,8 +216,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_DF2_MMA` | on / off | Mac | - |
 | `STRATA_METAL_DF2_Q8_V2` | text | Mac | - |
 | `STRATA_METAL_DF2_ZERO_BLIT` | on / off | Mac | - |
-| `STRATA_METAL_END_READ_RESEED` | text | Mac | - |
-| `STRATA_METAL_END_READ_RESEED_MAX` | text | Mac | - |
 | `STRATA_METAL_EXP_CACHE_GB` | number | NVIDIA and AMD | - |
 | `STRATA_METAL_FAST_LOAD` | on / off | Mac | - |
 | `STRATA_METAL_FAST_MATH` | text | Mac | - |
@@ -236,7 +234,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_KEEP_FREE_GB` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_KEEP_HOST_WEIGHTS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_KPROF` | number | Mac | [MAC.md](MAC.md) |
-| `STRATA_METAL_KV_COLD_NOCACHE` | on / off | Mac | - |
 | `STRATA_METAL_KV_COW` | on / off | Mac | - |
 | `STRATA_METAL_LEAVE_SHARE` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_LIN_MIXED` | on / off | Mac | - |
@@ -252,7 +249,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_MTP_CHAIN_K` | number | Mac | - |
 | `STRATA_METAL_PARALLEL_WAVES` | on / off | Mac | - |
 | `STRATA_METAL_PLANAR_Q6K` | text | Mac | - |
-| `STRATA_METAL_PLANAR_Q8` | on / off | Mac | - |
 | `STRATA_METAL_PLANAR_Q8_K8` | on / off | Mac | - |
 | `STRATA_METAL_POLY_GDN_TB` | number | Mac | - |
 | `STRATA_METAL_PREFILL_A10` | text | Mac | - |
@@ -287,7 +283,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_SOLO_DF2_CHAIN` | on / off | Mac | - |
 | `STRATA_METAL_STAGERS` | text | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGE_SORT` | text | Mac | [MAC.md](MAC.md) |
-| `STRATA_METAL_STEP_MOE_CARD` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STEP_PARALLEL_WAVE` | text | Mac | - |
 | `STRATA_METAL_STREAM` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_SWAP_ADAPTIVE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
@@ -418,9 +413,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_DRAW_TEMP` | number | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_EXTRA_VRAM_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_GR_DOWN_MMA` | on / off | NVIDIA and AMD | - |
-| `STRATA_POLY_GR_FUSED` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_HC_FP8` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
-| `STRATA_POLY_HC_UP_FUSED` | on / off | NVIDIA | - |
 | `STRATA_POLY_HIP_F16_MASK` | number | AMD | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_HIP_NPU` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_HIP_NPU_DIR` | on / off | NVIDIA and AMD | - |
@@ -442,7 +435,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_PASS_GRAPHS` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_PIN_WORKERS` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md), [GLM.md](GLM.md) |
 | `STRATA_POLY_PREFILL_DECODE_GAP_MS` | number | NVIDIA and AMD | - |
-| `STRATA_POLY_PREFILL_FAST` | on / off | NVIDIA and AMD | [README.md](bench-results/2026-12-13-community-rx-7800-xt-qwen4-35b-a3b-ud-iq3-xxs/README.md) |
 | `STRATA_POLY_PREFILL_MAX_CHUNK` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_PREFILL_MIN_CHUNK` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_PREFILL_SLICE_MS` | number | NVIDIA and AMD | - |
@@ -456,7 +448,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_STAGE_RING` | on / off | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md), [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md), [MAC.md](MAC.md) |
 | `STRATA_POLY_STOCHASTIC_MTP` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_STREAM_STAGE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
-| `STRATA_POLY_THIN_PREFILL` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_TREE_DECAY` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_TREE_TEMP` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_TREE_WIDTH` | number | NVIDIA and AMD | - |

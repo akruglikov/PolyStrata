@@ -2,6 +2,8 @@
 // and direct-dequant dense/verify GEMM launchers for strata-poly.
 #include "moe_mpp.hpp"
 #include "hw_topo.hpp"
+#include "moe_prof_bytes.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
 #include "strata/poly/kernels.hpp"
@@ -113,14 +115,20 @@ const std::string& moe_mpp_source() {
 }
 
 bool moe_mpp_ready() {
+    if (metal_force_m3_enabled()) return false;
     static const bool ok = [] {
-        std::string err;
-        return strata::poly::metal_detail::pipeline("poly_moe_mpp", moe_mpp_source().c_str(), "poly_moe_plan_scan", err) != nullptr;
+        try {
+            std::string err;
+            return strata::poly::metal_detail::pipeline("poly_moe_mpp", moe_mpp_source().c_str(), "poly_moe_plan_scan", err) != nullptr;
+        } catch (...) {
+            return false;
+        }
     }();
     return ok;
 }
 
 bool moe_mpp_tg_exact_ready() noexcept {
+    if (metal_force_m3_enabled()) return false;
     static const bool ok = [] {
         try {
             std::string err;
@@ -164,14 +172,18 @@ template [[host_name("poly_coop_layout_64")]] kernel decltype(poly_coop_layout<6
 )MSL";
 
 bool probe_coop_k4_hw() {
-    if (!is_apple10()) return false;
+    if (metal_force_m3_enabled() || !is_apple10()) return false;
     if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;
     std::string err;
     const char* tiles[3] = {"poly_coop_layout_16", "poly_coop_layout_32", "poly_coop_layout_64"};
     MTL::ComputePipelineState* pipes[3]{};
-    for (int t = 0; t < 3; ++t) {
-        pipes[t] = strata::poly::metal_detail::pipeline("poly_coop_probe", kCoopProbeSource, tiles[t], err);
-        if (!pipes[t]) return false;
+    try {
+        for (int t = 0; t < 3; ++t) {
+            pipes[t] = strata::poly::metal_detail::pipeline("poly_coop_probe", kCoopProbeSource, tiles[t], err);
+            if (!pipes[t]) return false;
+        }
+    } catch (...) {
+        return false;
     }
     constexpr size_t kInts = 32 * 128 * 4;
     // Process-lifetime RAII buffer: never call free_device() inside probe_coop_k4_hw() because free_device()
@@ -412,7 +424,7 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
     const size_t ids_b = size_t(n_ent) * sizeof(int32_t);
     const size_t xn_b = size_t(n) * size_t(n_embd) * sizeof(float);
     const size_t dx_b = size_t(n_ent) * size_t(n_embd) * sizeof(float);
-    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+    const bool prof = __builtin_expect(metal_prof_any_active(), 0);
 
     // 1. poly_moe_plan_hist
     {
@@ -451,8 +463,8 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
     }
     // 4. poly_moe_gather_f16
     if (prof) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize,
-                                    uint64_t(n_ent) * uint64_t(n_embd) * 6ULL, 0ULL});
+        metal_prof_hint(gpu::metal::ProfCat::Quantize,
+                        uint64_t(n_ent) * uint64_t(n_embd) * 6ULL, 0ULL);
     }
     {
         const void* r[4] = {meta, srt_tok, xn, xs};
@@ -490,12 +502,13 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
         ma.n_ff = uint32_t(n_ff);
         ma.clamp_limit = clamp_limit;
         if (prof) {
-            const uint64_t est_e = std::min<uint64_t>(uint64_t(n_expert), uint64_t(n_ent));
-            const uint64_t b = 2ULL * uint64_t(gu_row) * uint64_t(n_ff) * est_e +
+            const uint64_t w_b = moe_weight_bytes_euniq(
+                2ULL * uint64_t(gu_row) * uint64_t(n_ff), n_expert, n_used, n, int(n_ent));
+            const uint64_t b = w_b +
                                2ULL * uint64_t(n_ent) * uint64_t(n_embd) +
                                2ULL * uint64_t(n_ent) * uint64_t(n_ff);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b,
-                                        4ULL * uint64_t(n_ent) * uint64_t(n_ff) * uint64_t(n_embd)});
+            metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b,
+                            4ULL * uint64_t(n_ent) * uint64_t(n_ff) * uint64_t(n_embd));
         }
         const gpu::metal::Access m[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
                                          gpu::metal::Access::R, gpu::metal::Access::R};
@@ -528,12 +541,13 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
         ma.n_ff = uint32_t(n_ff);
         ma.clamp_limit = clamp_limit;
         if (prof) {
-            const uint64_t est_e = std::min<uint64_t>(uint64_t(n_expert), uint64_t(n_ent));
-            const uint64_t b = uint64_t(d_row) * uint64_t(n_embd) * est_e +
+            const uint64_t w_b = moe_weight_bytes_euniq(
+                uint64_t(d_row) * uint64_t(n_embd), n_expert, n_used, n, int(n_ent));
+            const uint64_t b = w_b +
                                2ULL * uint64_t(n_ent) * uint64_t(n_ff) +
                                4ULL * uint64_t(n_ent) * uint64_t(n_embd);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b,
-                                        2ULL * uint64_t(n_ent) * uint64_t(n_embd) * uint64_t(n_ff)});
+            metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b,
+                            2ULL * uint64_t(n_ent) * uint64_t(n_embd) * uint64_t(n_ff));
         }
         const gpu::metal::Access m[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
                                          gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R};
@@ -568,8 +582,8 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
         if (prof) {
             const uint64_t b = 4ULL * uint64_t(n_embd) * uint64_t(n) * (uint64_t(n_used) + 2ULL) +
                                8ULL * uint64_t(n_ent);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b,
-                                        2ULL * uint64_t(n_embd) * uint64_t(n) * uint64_t(n_used)});
+            metal_prof_hint(gpu::metal::ProfCat::NormElem, b,
+                            2ULL * uint64_t(n_embd) * uint64_t(n) * uint64_t(n_used));
         }
         const gpu::metal::Access m[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
                                          gpu::metal::Access::R, gpu::metal::Access::RW};
@@ -590,7 +604,7 @@ int moe_mpp_env_mode() noexcept {
 }  // namespace
 
 bool coop_k4() {
-    if (mm_backend() != MmBackend::Metal4Mpp) return false;
+    if (metal_force_m3_enabled() || mm_backend() != MmBackend::Metal4Mpp) return false;
     static const bool ok = probe_coop_k4_hw();
     return ok;
 }
@@ -686,10 +700,13 @@ bool metal_moe_mpp_tg_subbatch(const MoeMppTgSubbatchParams& p) {
     uint64_t active_dn = 0;
     for (int j = 0; j < p.m_sub; ++j) {
         if (p.h_gu_ptrs[j]) {
+            metal_planar_moe_n16_guard("metal_moe_mpp_tg_subbatch(gate)", p.gu_type, p.h_gu_ptrs[j]);
+            metal_planar_moe_n16_guard("metal_moe_mpp_tg_subbatch(up)", p.gu_type, p.h_gu_ptrs[j] + p.up_off);
             uniq_gu.push_back(p.h_gu_ptrs[j]);
             ++active_gu;
         }
         if (p.h_dn_ptrs[j]) {
+            metal_planar_moe_n16_guard("metal_moe_mpp_tg_subbatch(down)", p.d_type, p.h_dn_ptrs[j] + p.down_off);
             uniq_dn.push_back(p.h_dn_ptrs[j] + p.down_off);
             ++active_dn;
         }
@@ -713,7 +730,7 @@ bool metal_moe_mpp_tg_subbatch(const MoeMppTgSubbatchParams& p) {
     const size_t meta_b = sizeof(uint32_t);
 
     const auto& src = moe_mpp_source();
-    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+    const bool prof = __builtin_expect(metal_prof_any_active(), 0);
 
     std::vector<const void*> refs;
     std::vector<gpu::metal::Access> modes;
@@ -759,7 +776,7 @@ bool metal_moe_mpp_tg_subbatch(const MoeMppTgSubbatchParams& p) {
             const uint64_t b = 2ULL * uint64_t(p.sub_rows) * (uint64_t(p.n_embd) + uint64_t(p.n_ff)) +
                                active_gu * uint64_t(gu_span);
             const uint64_t f = 4ULL * uint64_t(p.sub_rows) * uint64_t(p.n_ff) * uint64_t(p.n_embd);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b, f});
+            metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b, f);
         }
         const std::string kname = std::string("poly_moe_gu_tg_exact_") + gu_tname + "_" +
                                   std::to_string(kTgTM) + "_" + std::to_string(kTgGuTN) + "_" +
@@ -802,7 +819,7 @@ bool metal_moe_mpp_tg_subbatch(const MoeMppTgSubbatchParams& p) {
                                4ULL * uint64_t(p.sub_rows) * uint64_t(p.n_embd) +
                                active_dn * uint64_t(dn_w_bytes);
             const uint64_t f = 2ULL * uint64_t(p.sub_rows) * uint64_t(p.n_embd) * uint64_t(p.n_ff);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b, f});
+            metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b, f);
         }
         const std::string kname = std::string("poly_moe_down_tg_ye_exact_") + dn_tname + "_" +
                                   std::to_string(kTgTM) + "_" + std::to_string(kTgDnTN) + "_" +
@@ -847,10 +864,10 @@ bool mpp_dense_mul_f16(const void* w, int type, int64_t nr, int64_t nc, const vo
     a.no = int(nr);
     a.rows = int(total);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
         const uint64_t b = uint64_t(a.row_bytes) * uint64_t(nr) + 2ULL * uint64_t(total) * uint64_t(nc) +
                            4ULL * uint64_t(total) * uint64_t(nr);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b, 2ULL * uint64_t(total) * uint64_t(nr) * uint64_t(nc)});
+        metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b, 2ULL * uint64_t(total) * uint64_t(nr) * uint64_t(nc));
     }
     const gpu::metal::Access modes[4] = {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R
@@ -939,6 +956,9 @@ bool metal_moe_mpp_run(const void* const* table, int gu_type, int d_type,
     if (!table || !xn || !ids || (!use_combine && !dx) || n <= 0 || n_used <= 0 || n_expert <= 0 || n_expert > 1024)
         return false;
     metal_planar_q6_n8_guard_table("metal_moe_mpp_run", d_type, table, down_off, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_run", gu_type, table, 0ULL, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_run", gu_type, table, up_off, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_run", d_type, table, down_off, n_expert, nullptr);
     if (n_embd <= 0 || (n_embd % 32) != 0 || n_ff <= 0 || (n_ff % 16) != 0) return false;
     if (!metal_detail::mpp_k4_type_supported(gu_type) || !metal_detail::mpp_k4_type_supported(d_type)) return false;
     const auto* gi = quant::type_info(gu_type);
@@ -974,6 +994,9 @@ bool metal_moe_mpp_verify_run(const void* const* table, int gu_type, int d_type,
     if (!gpu::metal::optimize() || !metal_detail::coop_k4() || !metal_detail::moe_mpp_ready()) return false;
     if (!table || !xn || !ids || !dx || n_used <= 0 || n_expert <= 0 || n_expert > 1024) return false;
     metal_planar_q6_n8_guard_table("metal_moe_mpp_verify_run", d_type, table, down_off, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_verify_run", gu_type, table, 0ULL, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_verify_run", gu_type, table, up_off, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_verify_run", d_type, table, down_off, n_expert, nullptr);
     if (n_embd <= 0 || (n_embd % 32) != 0 || n_ff <= 0 || (n_ff % 16) != 0) return false;
     if (!metal_detail::mpp_k4_type_supported(gu_type) || !metal_detail::mpp_k4_type_supported(d_type)) return false;
     const auto* gi = quant::type_info(gu_type);

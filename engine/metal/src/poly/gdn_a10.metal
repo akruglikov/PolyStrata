@@ -78,7 +78,7 @@ inline void gdn_state_store4(device float* state_base, ulong row_off, uint lane,
     reinterpret_cast<device float4*>(state_base + row_off)[lane] = v;
 }
 
-#ifndef STRATA_GDN_COMMIT_V2
+#if !defined(STRATA_GDN_COMMIT_V2) && !defined(STRATA_GDN_RO_SEQS_HALF)
 
 struct alignas(16) GdnA10PolyTreeSpec {
     char   n;
@@ -1420,198 +1420,6 @@ template [[host_name("poly_a10_gdn_state_out_h_ro_tree16_p32")]]
 kernel decltype(poly_a10_gdn_state_out_h_ro_tree16_p32_t<false>) poly_a10_gdn_state_out_h_ro_tree16_p32_t<false>;
 #endif
 
-// Kernel D-Compact: 2-dispatch Tree16 Stage 2 with compact threadgroup checkpoint slots + exact
-// zero-host-readback overflow replay from a.state + Stage-1 ro_qkv/alpha/beta (handles any B <= 7).
-// Grid: {v_heads * P, 1, 1} (kMaxVHeads=64 => up to 1024 TGs for P=16, 2048 TGs for P=32).
-//   <16, 2>:  8 KiB checkpoint TGSM (512 TGs @ v_heads=32, 4 TGs/core on Apple10)
-//   <32, 2>:  4 KiB checkpoint TGSM (1024 TGs @ v_heads=32)
-//   <16, 4>: 16 KiB checkpoint TGSM (512 TGs @ v_heads=32)
-template <int P, int MAX_B, bool STATE_BF16 = false>
-kernel void poly_a10_gdn_state_out_h_ro_tree16_compact(constant GdnA10Args& a [[buffer(0)]],
-                                                       uint tg [[threadgroup_position_in_grid]],
-                                                       uint tid [[thread_index_in_threadgroup]],
-                                                       uint sg [[simdgroup_index_in_threadgroup]],
-                                                       uint lane [[thread_index_in_simdgroup]]) {
-    constexpr int DIM = 128;
-    constexpr int COLS_PER_TG = DIM / P;
-    constexpr int J_PER_SG = COLS_PER_TG / 4;
-    constexpr int SLOT_STRIDE = J_PER_SG * 4 * 128;
-
-    threadgroup float s_branch_c[MAX_B * SLOT_STRIDE];
-    threadgroup float s_part[8];
-    threadgroup uint s_is_last;
-
-    const int v_heads = a.v_heads;
-    const int k_heads = a.k_heads;
-    const int rows = a.rows;
-    const ulong keys = ulong(DIM) * ulong(k_heads);
-    const ulong d_inner = ulong(DIM) * ulong(v_heads);
-    const ulong row_n = 2ul * keys + d_inner;
-
-    const int h = int(tg) / P;
-    const int p = int(tg) - h * P;
-    const int hk = h % k_heads;
-    const int j_sg0 = p * COLS_PER_TG + int(sg) * J_PER_SG;
-
-    float c[J_PER_SG][4];
-#pragma clang loop unroll(full)
-    for (int m = 0; m < J_PER_SG; ++m) {
-        const int j = j_sg0 + m;
-        const ulong row_off = (ulong(h) * 128ul + ulong(j)) * 128ul;
-#pragma clang loop unroll(full)
-        for (int k = 0; k < 4; ++k) {
-            c[m][k] = gdn_state_load<STATE_BF16>(a.state, row_off + ulong(lane + uint(k) * 32u));
-        }
-    }
-
-    device const GdnA10PolyTreeSpec16* d_tree = a.d_tree;
-    const bool is_tree = (d_tree != nullptr && d_tree->is_linear == 0);
-    const int n_valid = (d_tree != nullptr) ? min(rows, int(d_tree->n)) : rows;
-
-    for (int row = 0; row < rows; ++row) {
-        if (row >= n_valid) {
-            if (lane == 0u) {
-                const ulong out_row_h = ulong(row) * d_inner + ulong(h) * 128ul;
-#pragma clang loop unroll(full)
-                for (int m = 0; m < J_PER_SG; ++m) {
-                    a.gated_io[out_row_h + ulong(j_sg0 + m)] = 0.0f;
-                }
-            }
-            continue;
-        }
-        if (is_tree && row > 0) {
-            const int par = int(d_tree->parent[row]);
-            if (par >= 0 && par != row - 1) {
-                const int slot = int(d_tree->branch_slot[par]);
-                bool hit = false;
-                if (slot >= 0 && slot < MAX_B) {
-                    const int sbase = slot * SLOT_STRIDE;
-#pragma clang loop unroll(full)
-                    for (int m = 0; m < J_PER_SG; ++m) {
-#pragma clang loop unroll(full)
-                        for (int k = 0; k < 4; ++k) {
-                            c[m][k] = s_branch_c[sbase + (m * 4 + k) * 128 + int(tid)];
-                        }
-                    }
-                    hit = true;
-                }
-                if (!hit) {
-                    // Exact overflow replay along root..par from initial a.state using Stage-1 ro_qkv/alpha/beta.
-#pragma clang loop unroll(full)
-                    for (int m = 0; m < J_PER_SG; ++m) {
-                        const int j = j_sg0 + m;
-                        const ulong row_off = (ulong(h) * 128ul + ulong(j)) * 128ul;
-#pragma clang loop unroll(full)
-                        for (int k = 0; k < 4; ++k) {
-                            c[m][k] = gdn_state_load<STATE_BF16>(a.state, row_off + ulong(lane + uint(k) * 32u));
-                        }
-                    }
-                    const int par_dep = min(15, int(d_tree->depth[par]));
-                    for (int step = 0; step <= par_dep; ++step) {
-                        const int anc_row = int(d_tree->anc[par][step]);
-                        if (anc_row < 0 || anc_row >= n_valid) break;
-                        device const float* ax = a.ro_qkv + ulong(anc_row) * row_n;
-                        float ak[4];
-#pragma clang loop unroll(full)
-                        for (int k = 0; k < 4; ++k) {
-                            ak[k] = ax[keys + ulong(hk) * 128ul + lane + uint(k) * 32u];
-                        }
-                        const float adc = a.ro_alpha[ulong(anc_row) * ulong(v_heads) + ulong(h)];
-                        const float ash = a.ro_beta[ulong(anc_row) * ulong(v_heads) + ulong(h)];
-#pragma clang loop unroll(full)
-                        for (int m = 0; m < J_PER_SG; ++m) {
-                            const int j = j_sg0 + m;
-                            const float av_val = ax[2ul * keys + ulong(h) * 128ul + ulong(j)];
-                            float ask = 0.0f;
-#pragma clang loop unroll(full)
-                            for (int k = 0; k < 4; ++k) {
-                                ask = fma(adc * c[m][k], ak[k], ask);
-                            }
-                            ask = simd_sum(ask);
-                            const float adelta = (av_val - ask) * ash;
-#pragma clang loop unroll(full)
-                            for (int k = 0; k < 4; ++k) {
-                                c[m][k] = fma(adc, c[m][k], ak[k] * adelta);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        device const float* x = a.ro_qkv + ulong(row) * row_n;
-        float q[4], kk[4];
-#pragma clang loop unroll(full)
-        for (int k = 0; k < 4; ++k) {
-            q[k]  = x[ulong(hk) * 128ul + lane + uint(k) * 32u];
-            kk[k] = x[keys + ulong(hk) * 128ul + lane + uint(k) * 32u];
-        }
-        const float dc = a.ro_alpha[ulong(row) * ulong(v_heads) + ulong(h)];
-        const float sh = a.ro_beta[ulong(row) * ulong(v_heads) + ulong(h)];
-        const ulong out_row_h = ulong(row) * d_inner + ulong(h) * 128ul;
-
-#pragma clang loop unroll(full)
-        for (int m = 0; m < J_PER_SG; ++m) {
-            const int j = j_sg0 + m;
-            const float v_val = x[2ul * keys + ulong(h) * 128ul + ulong(j)];
-            float sk = 0.0f;
-#pragma clang loop unroll(full)
-            for (int k = 0; k < 4; ++k) {
-                sk = fma(dc * c[m][k], kk[k], sk);
-            }
-            sk = simd_sum(sk);
-            const float delta = (v_val - sk) * sh;
-
-            float o = 0.0f;
-#pragma clang loop unroll(full)
-            for (int k = 0; k < 4; ++k) {
-                const float nv = fma(dc, c[m][k], kk[k] * delta);
-                c[m][k] = nv;
-                o = fma(nv, q[k], o);
-            }
-            o = simd_sum(o);
-            if (lane == 0u) {
-                a.gated_io[out_row_h + ulong(j)] = o;
-            }
-        }
-        if (is_tree) {
-            const int bslot = int(d_tree->branch_slot[row]);
-            if (bslot >= 0 && bslot < MAX_B) {
-                const int sbase = bslot * SLOT_STRIDE;
-#pragma clang loop unroll(full)
-                for (int m = 0; m < J_PER_SG; ++m) {
-#pragma clang loop unroll(full)
-                    for (int k = 0; k < 4; ++k) {
-                        s_branch_c[sbase + (m * 4 + k) * 128 + int(tid)] = c[m][k];
-                    }
-                }
-            }
-        }
-    }
-
-    gdn_a10_epilogue_half<P>(a, h, tid, s_part, s_is_last);
-}
-
-#ifdef STRATA_GDN_BF16
-template [[host_name("poly_a10_gdn_state_out_h_ro_tree16_p16_b2_bf16")]]
-kernel decltype(poly_a10_gdn_state_out_h_ro_tree16_compact<16, 2, true>) poly_a10_gdn_state_out_h_ro_tree16_compact<16, 2, true>;
-
-template [[host_name("poly_a10_gdn_state_out_h_ro_tree16_p32_b2_bf16")]]
-kernel decltype(poly_a10_gdn_state_out_h_ro_tree16_compact<32, 2, true>) poly_a10_gdn_state_out_h_ro_tree16_compact<32, 2, true>;
-
-template [[host_name("poly_a10_gdn_state_out_h_ro_tree16_p16_b4_bf16")]]
-kernel decltype(poly_a10_gdn_state_out_h_ro_tree16_compact<16, 4, true>) poly_a10_gdn_state_out_h_ro_tree16_compact<16, 4, true>;
-#else
-template [[host_name("poly_a10_gdn_state_out_h_ro_tree16_p16_b2")]]
-kernel decltype(poly_a10_gdn_state_out_h_ro_tree16_compact<16, 2, false>) poly_a10_gdn_state_out_h_ro_tree16_compact<16, 2, false>;
-
-template [[host_name("poly_a10_gdn_state_out_h_ro_tree16_p32_b2")]]
-kernel decltype(poly_a10_gdn_state_out_h_ro_tree16_compact<32, 2, false>) poly_a10_gdn_state_out_h_ro_tree16_compact<32, 2, false>;
-
-template [[host_name("poly_a10_gdn_state_out_h_ro_tree16_p16_b4")]]
-kernel decltype(poly_a10_gdn_state_out_h_ro_tree16_compact<16, 4, false>) poly_a10_gdn_state_out_h_ro_tree16_compact<16, 4, false>;
-#endif
-
 #endif  // !STRATA_GDN_ADJOINT && !STRATA_GDN_ADJOINT_SEQS
 
 #ifdef STRATA_GDN_ADJOINT
@@ -2143,7 +1951,156 @@ kernel decltype(poly_a10_gdn_adjoint_seqs_s2<8, false>) poly_a10_gdn_adjoint_seq
 
 #endif  // STRATA_GDN_ADJOINT_SEQS
 
-#endif  // !STRATA_GDN_COMMIT_V2
+#endif  // !STRATA_GDN_COMMIT_V2 && !STRATA_GDN_RO_SEQS_HALF
+
+#ifdef STRATA_GDN_RO_SEQS_HALF
+
+// Strict (fast_math=false) multi-sequence RO GDN Stage 1 (conv+SiLU+L2+gates) and Stage 3
+// (RMSNorm + o_norm * sigmoid(z) -> clamped FP16 out_xh, skipping FP32 gated_ write-back and f32_to_half).
+// Compiled lazily into dedicated library poly_gdn_ro_seqs_half ONLY when STRATA_METAL_A10_SERIAL_FUSE GDN bit is set.
+struct GdnRoSeqsS1Args {
+    device const float* qkv_gate;             // 0:   [total_rows, conv_dim + d_inner]
+    device const float* beta_alpha;           // 8:   [total_rows, 2 * v_heads]
+    device const float* conv_w;               // 16:  [conv_dim, 4]
+    device float* ro_raw_qkv;                 // 24:  [total_rows, conv_dim]
+    device float* ro_qkv;                     // 32:  [total_rows, conv_dim]
+    device float* ro_alpha;                   // 40:  [total_rows, v_heads]
+    device float* ro_beta;                    // 48:  [total_rows, v_heads]
+    device const float* dt;                   // 56:  [v_heads]
+    device const float* a_vec;                // 64:  [v_heads]
+    device const float* past[64];             // 72:  [conv_dim, 3] per seq (read-only)
+    int first[64];                            // 584
+    int rows[64];                             // 840
+    int s_dim;                                // 1096
+    int v_heads;                              // 1100
+    int k_heads;                              // 1104
+    int total_rows;                           // 1108
+    int n_seqs;                               // 1112
+    int conv_dim;                             // 1116
+    float eps;                                // 1120
+    int pad;                                  // 1124
+};
+static_assert(sizeof(GdnRoSeqsS1Args) == 1128, "GdnRoSeqsS1Args size mismatch");
+static_assert(sizeof(GdnRoSeqsS1Args) < 4096, "GdnRoSeqsS1Args exceeds Metal setBytes limit");
+
+struct GdnRoSeqsS3Args {
+    device const float* qkv_gate;             // 0:  [total_rows, conv_dim + d_inner]
+    device const float* o_norm;               // 8:  [s_dim]
+    device const float* gated_in;             // 16: [total_rows, d_inner]
+    device half* out_xh;                      // 24: [total_rows, d_inner]
+    int s_dim;                                // 32
+    int v_heads;                              // 36
+    int conv_dim;                             // 40
+    float eps;                                // 44
+};
+static_assert(sizeof(GdnRoSeqsS3Args) == 48, "GdnRoSeqsS3Args size mismatch");
+
+inline float gdn_ro_half_sig(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+inline float gdn_ro_half_block_sum_128(float v, threadgroup float* part, uint tid) {
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    v = simd_sum(v);
+    if (lane == 0u) part[warp] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = part[0] + part[1] + part[2] + part[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+// Stage 1: Exact IEEE match to q4_gdn_conv_l2_gates_ro_seqs_kernel (s_dim == 128, n_seqs <= 64, fast_math=false).
+// Grid: {conv_heads + 1, n_seqs, 1}, Threads: 128.
+kernel void q4_gdn_conv_l2_gates_ro_seqs_s1(constant GdnRoSeqsS1Args& a [[buffer(0)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint d [[thread_index_in_threadgroup]]) {
+    const int s_dim = a.s_dim;
+    const int v_heads = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int total_rows = a.total_rows;
+    const float eps = a.eps;
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int b = int(group.x);
+    const int si = int(group.y);
+
+    if (b == conv_heads) {
+        if (si != 0) return;
+        const int total = total_rows * v_heads;
+        for (int at = int(d); at < total; at += s_dim) {
+            const int t = at / v_heads;
+            const int h = at - t * v_heads;
+            device const float* ba = a.beta_alpha + ulong(t) * ulong(2 * v_heads);
+            const float raw_b = ba[h];
+            const float raw_a = ba[v_heads + h];
+            const float g = raw_a + a.dt[h];
+            a.ro_alpha[at] = exp((g > 20.0f ? g : log(1.0f + exp(g))) * a.a_vec[h]);
+            a.ro_beta[at] = gdn_ro_half_sig(raw_b);
+        }
+        return;
+    }
+
+    if (si >= a.n_seqs) return;
+    threadgroup float part[4];
+    const int conv_dim = a.conv_dim;
+    const int d_inner = v_heads * s_dim;
+    const ulong qg_stride = ulong(conv_dim + d_inner);
+    const int c = b * s_dim + int(d);
+    const bool is_q = (b < k_heads);
+    const bool is_qk = (b < 2 * k_heads);
+    const float q_scale = rsqrt(float(s_dim));
+
+    const int first = a.first[si];
+    const int m = a.rows[si];
+    device const float* wc = a.conv_w + ulong(c) * 4ul;
+    device const float* st = a.past[si] + ulong(c) * 3ul;
+
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+
+    for (int t = 0; t < m; ++t) {
+        const int row = first + t;
+        const float v = a.qkv_gate[ulong(row) * qg_stride + ulong(c)];
+        a.ro_raw_qkv[ulong(row) * ulong(conv_dim) + ulong(c)] = v;
+        const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+        float y = sum * gdn_ro_half_sig(sum);
+        if (is_qk) {
+            const float ss = gdn_ro_half_block_sum_128(y * y, part, d);
+            y *= rsqrt(ss + eps);
+            if (is_q) y *= q_scale;
+        }
+        a.ro_qkv[ulong(row) * ulong(conv_dim) + ulong(c)] = y;
+    }
+}
+
+// Stage 3: Exact IEEE match to q4_gdn_out_sigmoid_quant_kernel (fast_math=false), emitting clamped FP16
+// directly into out_xh without writing FP32 gated_in back to DRAM.
+// Grid: {total_rows * v_heads, 1, 1}, Threads: 128.
+kernel void q4_gdn_out_sigmoid_half_s3(constant GdnRoSeqsS3Args& a [[buffer(0)]],
+                                       uint bh [[threadgroup_position_in_grid]],
+                                       uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float part[4];
+    const int s_dim = a.s_dim;
+    const int v_heads = a.v_heads;
+    const int conv_dim = a.conv_dim;
+    const float eps = a.eps;
+    const int t = int(bh) / v_heads;
+    const int h = int(bh) - t * v_heads;
+    const int d_inner = v_heads * s_dim;
+    const ulong qg_stride = ulong(conv_dim + d_inner);
+
+    const ulong at = ulong(bh) * ulong(s_dim) + ulong(d);
+    const float o = a.gated_in[at];
+    const float os = gdn_ro_half_block_sum_128(o * o, part, d);
+    const float z = a.qkv_gate[ulong(t) * qg_stride + ulong(conv_dim) + ulong(h * s_dim) + ulong(d)];
+    const float y = o * rsqrt(os / float(s_dim) + eps) * a.o_norm[d] * gdn_ro_half_sig(z);
+    a.out_xh[at] = half(clamp(y, -65504.0f, 65504.0f));
+}
+
+#endif  // STRATA_GDN_RO_SEQS_HALF
 
 #ifdef STRATA_GDN_COMMIT_V2
 

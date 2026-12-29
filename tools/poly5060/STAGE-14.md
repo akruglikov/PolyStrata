@@ -82,6 +82,8 @@ background activity can influence speed. The probes give limited coverage
 of answer quality. The throughput gains here should not be added to those
 from changing VRAM budgets in separate experiments.
 
+See the [paired latency analysis](LATENCY.md) for time to the first token and full answer.
+
 ## Reproduction
 
 Follow the [stage 5 setup](STAGE-5.md#reproduction) using the builds linked

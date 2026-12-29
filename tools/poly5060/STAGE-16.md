@@ -69,6 +69,8 @@ All 64 probes passed. Few paired completions matched exactly, so the
 numbers include any variation in generated workloads. These results
 compare cache settings on the same engine and do not estimate a code gain.
 
+See the [paired latency analysis](LATENCY.md) for time to the first token and full answer.
+
 ## Reproduction
 
 Use the [stage 15 setup](STAGE-15.md#reproduction) with `$regularExe`.

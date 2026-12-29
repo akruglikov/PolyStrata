@@ -19,8 +19,9 @@ def read(name):
     info, load = records[:2]
     data = [r for r in records[2:] if r["rep"]>=0]
     checks = [r for r in records[2:] if r["rep"]==-2]
-    assert len(data)>=4 and len(data)%4==0
-    assert [r["case"] for r in data]==list(info["inputs"])*(len(data)//4)
+    width=len(info["inputs"])
+    assert width and len(data)>=width and len(data)%width==0
+    assert [r["case"] for r in data]==list(info["inputs"])*(len(data)//width)
     return info, load["load_s"], data, checks
 
 def main():
@@ -30,6 +31,7 @@ def main():
     args=p.parse_args()
     table=[]
     ref,_,first,_=read(args.labels[0])
+    width=len(ref["inputs"])
     for label in args.labels:
         info,load,rows,checks=read(label)
         assert info["inputs"]==ref["inputs"], "prompt hashes differ"
@@ -49,7 +51,7 @@ def main():
               f' MTP={total(rows,"accepted")/total(rows,"offered"):.2%}'
               f' exact={sum(a["ids"]==b["ids"] for a,b in zip(first,rows))}/{len(rows)}'
               f' prefix={median(pairs):g} checks={len(checks)}')
-        print("  rounds", " ".join(f"{rate(rows[j:j+4]):.2f}" for j in range(0,len(rows),4)))
+        print("  rounds", " ".join(f"{rate(rows[j:j+width]):.2f}" for j in range(0,len(rows),width)))
         for case in info["inputs"]:
             rs=[r for r in rows if r["case"]==case]
             speeds=[r["tps"] for r in rs]

@@ -4,6 +4,7 @@
 > [Stage 1 | Expert swaps](tools/poly5060/RESULTS.md) /
 > [Stage 2 | Cached prompts](tools/poly5060/STAGE-2.md) /
 > [Stage 3 | Expert ranking](tools/poly5060/STAGE-3.md) /
+> [Stage 4 | Russian MTP](tools/poly5060/STAGE-4.md) /
 > [Draft vocabulary analysis](tools/poly5060/DRAFT-VOCAB.md)
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md) · [한국어](README.ko.md) · [Magyar](README.hu.md)

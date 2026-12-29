@@ -1,5 +1,8 @@
 # Qwen4 MTP | Choosing the draft vocabulary
 
+[Stage 4 GPU results](STAGE-4.md) cover the vocabulary comparison on three
+Russian prompts, Python, JSON and a long log with this card.
+
 ## What to test first
 
 [DmNep's Strata measurements on a GTX 1070](https://habr.com/ru/articles/1116430/)
@@ -33,8 +36,8 @@ generated token ID occurs in that set, including repeated occurrences.
 These are 84 completions of four repeated prompts across seven .18 runs.
 The final column divides accepted proposals by all proposals logged in those
 runs. The draft does not propose every output position. Membership alone
-cannot predict acceptance or tokens/s. No GPU timing with the Cyrillic
-list is included here.
+cannot predict acceptance or tokens/s. See [stage 4](STAGE-4.md#by-task) for the
+measured effect on generation.
 
 To reproduce, pass the local [measure.py](measure.py) JSONL outputs to
 [vocab_coverage.py](vocab_coverage.py). The public timing CSV omits token IDs.

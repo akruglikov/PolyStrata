@@ -9,6 +9,7 @@ P.add_argument("config",type=Path)
 P.add_argument("--tools",type=Path,required=True)
 P.add_argument("--rounds",type=int,default=3)
 P.add_argument("--length",type=int,default=192)
+P.add_argument("--more-ru",action="store_true",help="add two Russian prompts and a Russian copy probe")
 P.add_argument("--sample-gpu",type=int,metavar="INDEX",help="sample an NVIDIA board during the run")
 P.add_argument("--extra",nargs=argparse.REMAINDER,default=[])
 a=P.parse_args()
@@ -24,6 +25,11 @@ tasks=[
 ("data","Return a JSON array of 50 objects, each with sequential integer id, unique city name and country code. Start at 1. Only JSON."),
 ("long","Review the event log below. Write a detailed Python parser and an aggregation routine showing the total bytes and errors per server, with tests.\n"+"".join(f"node={i%17} bytes={1234+i*71} status={500 if i%13==0 else 200}\n" for i in range(224))+"\nGive the complete solution.")
 ]
+if a.more_ru:
+    tasks.extend([
+        ("ru_story","Напиши рассказ на русском языке объёмом около пятисот слов. Зимой смотритель маяка находит в старом радиоприёмнике письмо. Начни сразу с первой сцены и включи диалог."),
+        ("ru_plan","Составь подробный план поездки по городам Золотого кольца на семь дней. Для каждого дня укажи маршрут, что посмотреть утром и вечером и как добраться до следующего города.")
+    ])
 def encode(s):
     return tok.encode("<|im_start|>user\n"+s+"<|im_end|>\n<|im_start|>assistant\n<think></think>",True)
 inputs={k:encode(s) for k,s in tasks}
@@ -89,11 +95,14 @@ with open(a.label+".jsonl","x",encoding="utf-8") as out,log.open("x",encoding="u
         for i in range(a.rounds):
             for key in inputs:run(p,key,i,inputs[key],a.length)
         # Correctness checks go last so they do not alter the measured cache state.
-        for name,question in [
+        probes=[
             ("sum","Return only the integer result of 31 + 47, with no explanation."),
             ("copy","Reply with only the code from the following record. Record: id=928 code=ZETA-831."),
             ("json",'Return exactly this JSON with no markdown or commentary: {"ok":true}'),
-        ]:
+        ]
+        if a.more_ru:
+            probes.append(("ru","Перепиши слово «берёза» без кавычек. В ответе напиши только это слово."))
+        for name,question in probes:
             run(p,"check_"+name,-2,encode(question),24)
         p.stdin.write("QUIT\n");p.stdin.flush()
         if p.wait(timeout=90):raise RuntimeError("nonzero exit")

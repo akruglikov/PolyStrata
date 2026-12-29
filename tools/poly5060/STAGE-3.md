@@ -161,6 +161,6 @@ GPU. These intervals can overlap. Do not sum them to estimate GPU time.
 between first token and DONE. These are utilization samples at 250 ms
 intervals, with no attribution to individual kernels.
 
-Confirm any throughput gain with fresh labels, timers off and no GPU sampler.
-Compare individual tasks, answer checks and total time before changing a
-default. Keep raw logs, model paths and token IDs local.
+The [stage 4 retest](STAGE-4.md) uses fresh labels, timers off and no GPU
+sampler. It also adds two Russian tasks and a common memory ceiling.
+Keep raw logs, model paths and token IDs local.

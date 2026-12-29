@@ -1,6 +1,7 @@
 <h1 align="center">PolyStrata</h1>
 
-> **RTX 5060 Ti fork** based on `v0.2.20-poly.18`. Experiments are opt-in.
+> **RTX 5060 Ti fork** merged with [upstream 365b99f](https://github.com/simplexai-labs/PolyStrata/commit/365b99f623954cbd224b4e5f925dcfd97a1faa99). Fork experiments are opt-in.
+> [Stage 5 | Upstream update and four-build comparison](tools/poly5060/STAGE-5.md) /
 > [Stage 1 | Expert swaps](tools/poly5060/RESULTS.md) /
 > [Stage 2 | Cached prompts](tools/poly5060/STAGE-2.md) /
 > [Stage 3 | Expert ranking](tools/poly5060/STAGE-3.md) /

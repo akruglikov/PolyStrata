@@ -11,6 +11,7 @@ P.add_argument("--rounds",type=int,default=3)
 P.add_argument("--length",type=int,default=192)
 P.add_argument("--more-ru",action="store_true",help="add two Russian prompts and a Russian copy probe")
 P.add_argument("--sample-gpu",type=int,metavar="INDEX",help="sample an NVIDIA board during the run")
+P.add_argument("--cpu-threads", type=int, help="override the engine thread count for this run")
 P.add_argument("--extra",nargs=argparse.REMAINDER,default=[])
 a=P.parse_args()
 sys.path.insert(0,str(a.tools.resolve()))
@@ -18,7 +19,18 @@ from strata_tokenizer import Tokenizer
 cfg=json.loads(a.config.read_text(encoding='utf-8-sig'))
 tok=Tokenizer.from_dir(cfg['tokenizer'])
 exe=a.exe.resolve()
-args=[str(exe),"--serve",*cfg["args"],*a.extra]
+engine_args = list(cfg["args"])
+if a.cpu_threads is not None:
+    if a.cpu_threads < 1 or engine_args.count("--threads") > 1 or "--threads" in a.extra:
+        P.error("use a positive --cpu-threads and at most one --threads in the base config only")
+    if "--threads" in engine_args:
+        index = engine_args.index("--threads") + 1
+        if index == len(engine_args) or engine_args[index].startswith("--"):
+            P.error("missing value for --threads in config")
+        engine_args[index] = str(a.cpu_threads)
+    else:
+        engine_args.extend(["--threads", str(a.cpu_threads)])
+args=[str(exe),"--serve",*engine_args,*a.extra]
 tasks=[
 ("code","Implement a small thread-safe LRU cache in Python using OrderedDict, with type hints, docstrings and detailed unit tests. Provide a full module."),
 ("ru","Объясни пошагово на примерах, как устроен индекс B-дерева в базе данных. Дай подробное объяснение из десяти пунктов, затем приведи SQL-запросы."),

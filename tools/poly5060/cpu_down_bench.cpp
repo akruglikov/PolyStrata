@@ -2,6 +2,7 @@
 #include "cpu_experts.hpp"
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -33,10 +34,22 @@ Bytes matrix(int type, std::mt19937& rng) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    int threads = 6;
+    if (argc == 2) {
+        const char* end = argv[1] + std::strlen(argv[1]);
+        const auto arg = std::from_chars(argv[1], end, threads);
+        if (arg.ec != std::errc{} || arg.ptr != end || threads < 1 || threads > 12) {
+            std::fputs("Expected a thread count in [1, 12] for this fixture.\n", stderr);
+            return 2;
+        }
+    } else if (argc != 1) {
+        std::fputs("Usage: cpu_down_bench [threads]\n", stderr);
+        return 2;
+    }
     using namespace strata::poly;
     std::mt19937 rng(42);
-    Workers workers(6);
+    Workers workers(threads);
     std::puts("gate,down,rows,uses,calls,us_per_call,checksum");
     for (int gu : {12, 13}) {
         const int d = gu == 12 ? 14 : 13;

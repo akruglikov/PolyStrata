@@ -5,7 +5,9 @@ param(
     [ValidateSet(11000, 12500)]
     [int]$BudgetMiB = 12500,
     [ValidateRange(0, 65535)]
-    [int]$Gpu = 0
+    [int]$Gpu = 0,
+    [ValidateSet(4, 8)]
+    [int]$ExpertSwaps = 4
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,5 +22,5 @@ if ($free -lt $required) {
     throw "GPU $Gpu has $free MiB free. This profile requires at least $required MiB."
 }
 
-@("--expert-swaps", "4", "--draft-cache-boost", "3",
+@("--expert-swaps", "$ExpertSwaps", "--draft-cache-boost", "3",
   "--max-vram-mib", "$BudgetMiB", "--draft-vocab-file", $vocab)

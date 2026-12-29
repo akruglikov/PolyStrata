@@ -9,7 +9,9 @@ P.add_argument("config",type=Path)
 P.add_argument("--tools",type=Path,required=True)
 P.add_argument("--rounds",type=int,default=3)
 P.add_argument("--length",type=int,default=192)
-P.add_argument("--more-ru",action="store_true",help="add two Russian prompts and a Russian copy probe")
+suite = P.add_mutually_exclusive_group()
+suite.add_argument("--holdout", action="store_true", help="use six alternate prompts including three in Russian")
+suite.add_argument("--more-ru",action="store_true",help="add two Russian prompts and a Russian copy probe")
 P.add_argument("--sample-gpu",type=int,metavar="INDEX",help="sample an NVIDIA board during the run")
 P.add_argument("--cpu-threads", type=int, help="override the engine thread count for this run")
 P.add_argument("--extra",nargs=argparse.REMAINDER,default=[])
@@ -42,6 +44,20 @@ if a.more_ru:
         ("ru_story","Напиши рассказ на русском языке объёмом около пятисот слов. Зимой смотритель маяка находит в старом радиоприёмнике письмо. Начни сразу с первой сцены и включи диалог."),
         ("ru_plan","Составь подробный план поездки по городам Золотого кольца на семь дней. Для каждого дня укажи маршрут, что посмотреть утром и вечером и как добраться до следующего города.")
     ])
+elif a.holdout:
+    # Keep task keys stable for report.py, checks.py and paired latency comparisons.
+    tasks = [
+        ("code", "Write a complete Python module to resample irregular sensor readings to a fixed interval, using linear interpolation. Include type hints, validation, examples and pytest tests."),
+        ("ru", "Объясни на русском, почему на побережье днём ветер часто дует с моря, а ночью с суши. Приведи три опыта для школьников и подробно опиши, что мы увидим в каждом."),
+        ("data", 'Output only a JSON array of 60 library records. Each object needs a sequential integer "shelf", a unique invented "title" and a numeric "year". Start with shelf 101.'),
+        ("long", "Write a Python module that reads these warehouse records and reports the largest net inventory changes per depot. Include a parser, error handling and unit tests.\\n"
+         + "".join(f"depot={i % 23} received={2300 + i * 17} sold={140 + i % 107}\\n" for i in range(218))
+         + "\\nShow the entire implementation."),
+        ("ru_story", "Напиши на русском рассказ от лица реставратора, который нашёл под слоем старой краски карту исчезнувшего города. Объём около шестисот слов. Начни с неожиданного открытия."),
+        ("ru_plan", "Подготовь подробный план занятий по фотографии на восемь недель для начинающего. На каждую неделю предложи практическое задание, список частых ошибок и критерии самопроверки."),
+    ]
+
+
 def encode(s):
     return tok.encode("<|im_start|>user\n"+s+"<|im_end|>\n<|im_start|>assistant\n<think></think>",True)
 inputs={k:encode(s) for k,s in tasks}
@@ -116,7 +132,7 @@ with open(a.label+".jsonl","x",encoding="utf-8") as out,log.open("x",encoding="u
             ("copy","Reply with only the code from the following record. Record: id=928 code=ZETA-831."),
             ("json",'Return exactly this JSON with no markdown or commentary: {"ok":true}'),
         ]
-        if a.more_ru:
+        if a.more_ru or a.holdout:
             probes.append(("ru","Перепиши слово «берёза» без кавычек. В ответе напиши только это слово."))
         for name,question in probes:
             run(p,"check_"+name,-2,encode(question),24)

@@ -44,6 +44,25 @@ and [MTP override](STAGE-19.md) stay off. Removing experimental code from
 the build [lost speed in stage 15](STAGE-15.md). Retaining the regular build
 lets the deployment profile stay separate from diagnostic settings.
 
+## Local API check
+
+The local deployment used the server from [2efb890](https://github.com/akruglikov/PolyStrata/commit/2efb890f55b735713d319120c4daf91cef78b1fe)
+and the engine binary verified by SHA-256 against the stage 21 fork runs.
+The model ID and 1,048,576-token context setting stayed unchanged. The
+running process used the recommended arguments and loaded 4,715 routed
+experts into VRAM. Engine startup took 42.9 seconds.
+
+Health and model discovery passed. The chat completions endpoint returned
+the expected integer and Russian word with thinking disabled and temperature
+zero. The first cold probe spent 12.0 seconds reading 41 tokens. After both
+probes, the Russian B-tree prompt from [stage 20](STAGE-20.md) took 396 ms
+to read and 2,440 ms to generate 192 tokens (78.7 tokens/s). This single
+warm request checks deployment only. There was no paired HTTP baseline.
+
+The regular launcher found the same process. After an explicit unload,
+the server stayed healthy and the engine released GPU memory. The previous
+installation remains available for rollback.
+
 ## Fixed expert cache control
 
 The fork reached **49.12 vs 46.69 tokens/s** (+5.20%) at the same

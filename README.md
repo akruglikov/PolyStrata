@@ -1,6 +1,7 @@
 <h1 align="center">PolyStrata</h1>
 
 > **RTX 5060 Ti fork** merged with [upstream f40d2dc](https://github.com/simplexai-labs/PolyStrata/commit/f40d2dc4824e2ecbf862a7be74ade38bdad4aee4). Fork experiments are opt-in.
+> [Stage 13 | Q4 draft head with the Cyrillic list](tools/poly5060/STAGE-13.md) /
 > [Stage 12 | CPU activation reuse](tools/poly5060/STAGE-12.md) /
 > [Stage 11 | Cyrillic draft vocabulary at 12,500 MiB](tools/poly5060/STAGE-11.md) /
 > [Stage 10 | VRAM budget](tools/poly5060/STAGE-10.md) /

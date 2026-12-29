@@ -76,12 +76,15 @@ def run(p,key,idx,ids,limit):
     p.stdin.write(f"GEN {limit} temperature=0 seed=42 "+",".join(map(str,ids))+"\n")
     p.stdin.flush()
     tokens=[]
+    milestones = {}
     for line in p.stdout:
         if line.startswith("T "):
             if not tokens:
                 ttft=1000*(time.perf_counter()-start)
                 first_time=time.time()
             tokens.append(int(line.split()[1]))
+            if len(tokens) in (32, 64):
+                milestones[f"token{len(tokens)}_ms"] = round(1000 * (time.perf_counter() - start), 2)
         elif line.startswith("DONE "):
             t=line.split()
             assert len(tokens)==int(t[1]) and int(t[2])==len(ids) and tokens
@@ -91,13 +94,14 @@ def run(p,key,idx,ids,limit):
                      tps=round(len(tokens)*1000/dt,3) if dt else None,accepted=int(t[6]),offered=int(t[7]),
                      hits=int(t[9]),lookups=int(t[10]),ids=tokens,reason=t[5])
             if a.sample_gpu is not None: doc.update(first_time=first_time,done_time=time.time())
+            doc.update(milestones)
             write(**doc)
             print(key,idx,len(tokens),doc["tps"],round(doc["hits"]/max(1,doc["lookups"]),3),flush=True)
             return
         elif line.startswith("ERR"): raise RuntimeError(line[:250])
     raise RuntimeError("EOF")
 with open(a.label+".jsonl","x",encoding="utf-8") as out,log.open("x",encoding="utf-8") as err, sample_gpu():
-    write(args=args,binary=hashlib.sha256(exe.read_bytes()).hexdigest(),env={k:v for k,v in os.environ.items() if k in ('STRATA_POLY_SMALL_SWAP', 'STRATA_POLY_ZERO_STAGED_Q8', 'STRATA_POLY_SYNC_RANK', 'STRATA_POLY_SWAP_PROFILE', 'STRATA_POLY_DOWN_ROWS', 'STRATA_POLY_DOWN_REUSE')},inputs={k:hashlib.sha256(str(v).encode()).hexdigest() for k,v in inputs.items()})
+    write(args=args,binary=hashlib.sha256(exe.read_bytes()).hexdigest(),env={k:v for k,v in os.environ.items() if k in ('STRATA_POLY_SMALL_SWAP', 'STRATA_POLY_ZERO_STAGED_Q8', 'STRATA_POLY_SYNC_RANK', 'STRATA_POLY_SWAP_PROFILE', 'STRATA_POLY_DOWN_ROWS', 'STRATA_POLY_DOWN_REUSE', 'STRATA_POLY_MTP_CPU_SCALE')},inputs={k:hashlib.sha256(str(v).encode()).hexdigest() for k,v in inputs.items()})
     start=time.perf_counter()
     p=subprocess.Popen(args,cwd=exe.parent,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,text=True,encoding="utf-8",errors="replace")
     try:

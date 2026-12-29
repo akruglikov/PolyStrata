@@ -1130,6 +1130,10 @@ struct Session {
             const float frac = std::clamp((spill - 0.15f) / 0.65f, 0.0f, 1.0f);
             cpu_scale = 1.0f + 0.5f * frac;
         }
+        // Test how CPU spill affects the MTP stopping rule without changing the verifier.
+        if (is_qwen4) {
+            cpu_scale = strata::poly::env::env_float_clamped("STRATA_POLY_MTP_CPU_SCALE", cpu_scale, 1.0f, 1.5f);
+        }
         guesses.set_mtp_cpu_scale(cpu_scale);
     }
 

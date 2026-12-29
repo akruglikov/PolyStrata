@@ -1,6 +1,7 @@
 <h1 align="center">PolyStrata</h1>
 
 > **RTX 5060 Ti fork** merged with [upstream f40d2dc](https://github.com/simplexai-labs/PolyStrata/commit/f40d2dc4824e2ecbf862a7be74ade38bdad4aee4). Fork experiments are opt-in.
+> [Stage 19 | Qwen4 MTP confidence and CPU spill](tools/poly5060/STAGE-19.md) /
 > [Stage 18 | Cyrillic vocabulary with code tokens](tools/poly5060/STAGE-18.md) /
 > [Stage 17 | CPU threads and expert swaps](tools/poly5060/STAGE-17.md) /
 > [Stage 16 | Expert swaps and draft cache priority](tools/poly5060/STAGE-16.md) /

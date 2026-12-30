@@ -1,3 +1,5 @@
+[Stage 23](STAGE-23.md) measures a lower-latency Qwen4 profile on the RTX 5060 Ti 16 GB.
+
 # Small expert swap lists on CUDA
 
 Set STRATA_POLY_SMALL_SWAP=1 in the engine process to try bounded selection.
@@ -39,13 +41,13 @@ Example commands in PowerShell with local paths assigned to the variables
     python -B "$scripts/checks.py" $config --tools $tools stock bounded
 
 The runner writes a log and a JSONL file under each label, refusing to
-overwrite either. JSONL includes local paths, the swap switch,
+overwrite either. JSONL includes local paths, all STRATA_* variables,
 prompt hashes, timing fields, and generated token IDs. Keep raw files local.
 Use --extra at the end of the measure.py command to pass runtime switches.
 
 Throughput is total generated tokens divided by total engine decode time.
 Wall time sums the times from submitting each measured request to DONE.
-Neither includes loading, the 64-token warmup, or three final answer probes.
+Neither includes loading, the 64-token warmup, or final answer probes.
 The long prompt is processed once and then normally restored from cache.
 Report its first and repeated latencies separately. Different CPU and GPU
 expert placements can change greedy completions. Compare token IDs and

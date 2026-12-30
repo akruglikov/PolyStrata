@@ -11,10 +11,10 @@ from statistics import mean
 def gpu_samples(path):
     with path.open(encoding="ascii") as f:
         for row in csv.reader(f, skipinitialspace=True):
-            if len(row) != 5:  # interrupted final sample
+            if len(row) not in (5, 6) or not row[-1]:  # optional free VRAM, interrupted final sample
                 continue
             stamp = datetime.strptime(row[0], "%Y/%m/%d %H:%M:%S.%f").timestamp()
-            yield stamp, [float(value) for value in row[1:]]
+            yield stamp, [float(value) for value in row[1:5]]
 
 
 def decode_rows(label):

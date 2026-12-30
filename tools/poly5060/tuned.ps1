@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory)]
     [string[]]$EngineArgs,
-    [ValidateSet(11000, 12500)]
+    [ValidateSet(11000, 12500, 13750)]
     [int]$BudgetMiB = 12500,
     [ValidateRange(0, 65535)]
     [int]$Gpu = 0

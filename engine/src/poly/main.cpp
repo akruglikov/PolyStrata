@@ -977,6 +977,8 @@ struct Session {
     std::unique_ptr<PolyGrammarEngine> grammar_engine;
     std::mt19937_64 rng{std::random_device{}()};
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
+    // CLI replay only. Record cumulative draft counts at each decode boundary.
+    std::vector<std::pair<int64_t, int64_t>>* follow_steps = nullptr;
     const float* picked_from = nullptr;             // the logits of the last token picked
     bool reads_logits = false;                      // something reads picked_from (--top-probs)
     long long asked = 0, reused = 0;   // prompt tokens of every request, and those of them not read again
@@ -2307,6 +2309,7 @@ struct Session {
             if (trace_step) last_step_end = Clock::now();
             while (show(t)) {
                 ++decode_steps;
+                if (follow_steps) follow_steps->emplace_back(r.guessed, r.guessed_right);
                 const Clock::time_point st_step_t0 = trace_step ? Clock::now() : Clock::time_point{};
                 const strata::poly::Stats st_step_before = (slow_step_ms > 0.0) ? engine.stats() : strata::poly::Stats{};
                 double s_draft_ms = 0.0;
@@ -11141,6 +11144,13 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
         false, nullptr, nullptr, false, nullptr,
         (ss.trace_events || ss.slow_step_ms > 0.0) ? &once_meta : nullptr);
     std::printf("%s\n", out.c_str());
+    if (ss.follow_steps) {
+        ss.follow_steps->emplace_back(r.guessed, r.guessed_right);
+        std::fprintf(stderr, "follow: decode_ms=%.3f schedule=", r.decode_ms);
+        for (const auto& step : *ss.follow_steps)
+            std::fprintf(stderr, "%lld/%lld,", (long long) step.first, (long long) step.second);
+        std::fputc('\n', stderr);
+    }
     const strata::poly::Stats& st = ss.engine.stats();
     const double experts = (double) std::max<int64_t>(st.gpu_experts + st.cpu_experts, 1);
     std::fprintf(stderr,
@@ -11886,6 +11896,9 @@ void usage() {
                  "  --follow ID,ID,...     with --tokens: write these tokens in place of the ones picked, for\n"
                  "                         --top-probs of the same answer under other settings (--tokens, --follow\n"
                  "                         and --eos-ids also take @FILE: the list in that file)\n"
+                 "  --repeat-follow N      benchmark the same text-only --follow N times (1..100), printing\n"
+                 "                         decode timing and draft counts per step. Requires --max-new equal to\n"
+                 "                         the answer length. Fixes draft costs and expert placement, --cpu-share 0.\n"
                  "  --tail-skip N          an expert outside VRAM that every token of a window ranks at place N+1\n"
                  "                         or later among its experts is left out: faster, and the answers move a\n"
                  "                         little (default 0 = none is; setup gives Qwen3.6 6)\n"
@@ -12165,6 +12178,7 @@ int main(int argc, char** argv) {
     int batch_mtp_cap = strata::poly::env::env_int_atoi_clamped("STRATA_POLY_BATCH_MTP_CAP", 0, 0, INT_MAX);
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
+    int repeat_follow = 0;
     if (const char* v = strata::poly::env::env_nonempty_str("STRATA_BATCH_MTP")) {
         BatchMtpMode m = BatchMtpMode::kOff;
         if (!parse_batch_mtp_mode(v, m)) {
@@ -12784,6 +12798,16 @@ int main(int argc, char** argv) {
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
         else if (a == "--max-new") max_new = std::atoll(val());
+        else if (a == "--repeat-follow") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long n = std::strtol(raw, &end, 10);
+            if (*end || n < 1 || n > 100) {
+                std::fprintf(stderr, "strata-poly: --repeat-follow expects an integer from 1 to 100\n");
+                return 2;
+            }
+            repeat_follow = (int) n;
+        }
         else if (a == "--no-grammar") want_grammar = false;
         else if (a == "--json-schema") cli_json_schema = val();
         else if (a == "--json-object") cli_json_object = true;
@@ -12813,6 +12837,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: unknown option %s (run with --help to list supported options)\n", a.c_str());
             return 2;
         }
+    }
+    if (repeat_follow && (want_serve || check || !images.empty() || cli_json_object || !cli_json_schema.empty() ||
+                          follow.empty() || max_new != (long long) follow.size())) {
+        std::fprintf(stderr, "strata-poly: --repeat-follow needs text-only --tokens and --follow of --max-new IDs, "
+                             "without --serve, --check-batch or a grammar\n");
+        return 2;
     }
     if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
         if (argc <= 1) {
@@ -12865,8 +12895,9 @@ int main(int argc, char** argv) {
     // (Engine::lend_prompt()), and a long read takes them and a wider staging buffer back.  So the split is frozen
     // for the run, and a prompt's experts go to the CPU by no share of the time it took (--cpu-share 0): with them,
     // Qwen3.6 UD-Q3_K_M at 12 GiB wrote 1 to 47 of 64 tokens as alone, poly.10 64 of 64; frozen, 64 of 64.
-    if (check > 0) {
-        o.kv_grow = false;
+    if (check > 0 || repeat_follow) {
+        // Replay has one sequence. Keep block staging available for large contexts.
+        if (check > 0) o.kv_grow = false;
         o.freeze_experts = true;
         o.cpu_share = 0;
     }
@@ -13259,7 +13290,24 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: compiled %s grammar in %.2f ms\n", kind.c_str(), compile_ms);
                 cli_grammar = ss.grammar_engine->create_state("__cli__", cli_trig);
             }
-            rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, cli_grammar.get());
+            if (repeat_follow) {
+                for (int32_t id : follow)
+                    if (id < 0 || id >= engine.n_vocab()) throw std::runtime_error("invalid --follow token");
+                std::vector<std::pair<int64_t, int64_t>> steps;
+                ss.follow_steps = &steps;
+                ss.policy.set_fixed_costs(nullptr, 0);
+                const auto initial_policy = ss.policy;
+                const auto initial_guesses = ss.guesses;
+                for (int i = 0; i < repeat_follow && !rc; ++i) {
+                    ss.policy = initial_policy;
+                    ss.guesses = initial_guesses;
+                    steps.clear();
+                    rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs);
+                }
+                ss.follow_steps = nullptr;
+            } else {
+                rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, cli_grammar.get());
+            }
         }
         if (rc != 0) ss.kept.mark_shutdown_flushed();
         engine.save_profile();

@@ -15,7 +15,7 @@ tok=Tokenizer.from_dir(json.loads(a.config.read_text(encoding="utf-8-sig"))["tok
 standard={"check_sum":"78","check_copy":"ZETA-831","check_json":'{"ok":true}'}
 success=True
 for label in a.labels:
-    rec=[json.loads(s) for s in Path(label+".jsonl").read_text().splitlines()][2:]
+    meta,load,*rec=[json.loads(s) for s in Path(label+".jsonl").read_text(encoding="utf-8").splitlines()]
     expected=standard.copy()
     if any(r["case"]=="ru_story" for r in rec):
         expected["check_ru"]="берёза"
@@ -23,4 +23,12 @@ for label in a.labels:
     good=sum(got.get(k)==v for k,v in expected.items())
     print(label,good,"/",len(expected),repr(got))
     success=success and got==expected
+    turns = [r for r in rec if r["case"] in ("log", "followup")]
+    if meta.get("dialogue") or turns:
+        answered = sum(bool(r.get("finished_thinking") and r.get("answer_ok")) for r in turns)
+        rounds = meta.get("rounds", len(turns)//2)
+        complete = rounds > 0 and [(r["rep"], r["case"]) for r in turns] == [
+            (i,key) for i in range(rounds) for key in ("log","followup")]
+        print(label, "dialogue", answered, "/", len(turns), "correct")
+        success = success and complete and answered == len(turns)
 sys.exit(0 if success else 1)

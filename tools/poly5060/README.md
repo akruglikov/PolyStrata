@@ -1,3 +1,5 @@
+[Stage 25](STAGE-25.md) compares CPU activation reuse, expert profiles, draft policies and warmup on Qwen4. It adds controlled token replay.
+
 [Stage 24](STAGE-24.md) separates the effect of the VRAM budget from the latency settings and tests more expert swaps.
 
 [Stage 23](STAGE-23.md) measures a lower-latency Qwen4 profile on the RTX 5060 Ti 16 GB.

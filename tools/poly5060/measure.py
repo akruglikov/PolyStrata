@@ -1,4 +1,4 @@
-"""Direct greedy PolyStrata benchmarks, independent processes, one at a time."""
+"""Direct PolyStrata benchmarks, independent processes, one at a time."""
 import argparse,hashlib,json,os,subprocess,sys,time
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,10 +12,19 @@ P.add_argument("--length",type=int,default=192)
 suite = P.add_mutually_exclusive_group()
 suite.add_argument("--holdout", action="store_true", help="use six alternate prompts including three in Russian")
 suite.add_argument("--more-ru",action="store_true",help="add two Russian prompts and a Russian copy probe")
+suite.add_argument("--dialogue", action="store_true", help="two turns on a long log with thinking enabled")
+P.add_argument("--temperature", type=float, default=0.0, help="sampling temperature for measured turns only")
+P.add_argument("--warmup", type=int, default=64, help="number of warmup tokens, 0 for a cold first request")
+P.add_argument("--rotate", action="store_true", help="rotate independent tasks between rounds")
+P.add_argument("--record-inputs", action="store_true", help="save prompt IDs locally for replay")
 P.add_argument("--sample-gpu",type=int,metavar="INDEX",help="sample an NVIDIA board during the run")
 P.add_argument("--cpu-threads", type=int, help="override the engine thread count for this run")
 P.add_argument("--extra",nargs=argparse.REMAINDER,default=[])
 a=P.parse_args()
+if a.rounds < 1 or a.length < 1 or a.warmup < 0 or not 0 <= a.temperature <= 2:
+    P.error("expected positive rounds and length, nonnegative warmup and temperature in [0, 2]")
+if a.rotate and a.dialogue:
+    P.error("cannot rotate dependent dialogue turns")
 sys.path.insert(0,str(a.tools.resolve()))
 from strata_tokenizer import Tokenizer
 cfg=json.loads(a.config.read_text(encoding='utf-8-sig'))
@@ -56,11 +65,23 @@ elif a.holdout:
         ("ru_story", "Напиши на русском рассказ от лица реставратора, который нашёл под слоем старой краски карту исчезнувшего города. Объём около шестисот слов. Начни с неожиданного открытия."),
         ("ru_plan", "Подготовь подробный план занятий по фотографии на восемь недель для начинающего. На каждую неделю предложи практическое задание, список частых ошибок и критерии самопроверки."),
     ]
+elif a.dialogue:
+    tasks = [
+        ("log", "В журнале ниже одна ошибка. Назови номер записи и код ошибки.\n"
+         + "".join(f"row={i} node={i%17} bytes={1234+i*71} status={503 if i==317 else 200}\n"
+                   for i in range(1, 513))
+         + "Ответь только двумя числами через пробел."),
+        ("followup", "Теперь верни только JSON с полями row, status и node для той же ошибки."),
+    ]
 
 
-def encode(s):
-    return tok.encode("<|im_start|>user\n"+s+"<|im_end|>\n<|im_start|>assistant\n<think></think>",True)
-inputs={k:encode(s) for k,s in tasks}
+def encode(s, thinking=False):
+    tail = "" if thinking else "</think>"
+    return tok.encode("<|im_start|>user\n"+s+"<|im_end|>\n<|im_start|>assistant\n<think>"+tail,True)
+inputs={k:encode(s, a.dialogue) for k,s in tasks}
+if a.dialogue:
+    system = tok.encode("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n", True)
+    inputs["log"] = system + inputs["log"]
 log=Path(a.label+".log")
 @contextmanager
 def sample_gpu():
@@ -89,7 +110,9 @@ def until(p,prefix):
     raise RuntimeError("process stopped: "+str(p.poll())+" see "+str(log))
 def run(p,key,idx,ids,limit):
     start=time.perf_counter()
-    p.stdin.write(f"GEN {limit} temperature=0 seed=42 "+",".join(map(str,ids))+"\n")
+    temperature = a.temperature if idx >= 0 else 0
+    sampling = "top_p=0.95 top_k=20 " if a.dialogue and idx >= 0 else ""
+    p.stdin.write(f"GEN {limit} temperature={temperature:g} seed=42 "+sampling+",".join(map(str,ids))+"\n")
     p.stdin.flush()
     tokens=[]
     milestones = {}
@@ -110,15 +133,31 @@ def run(p,key,idx,ids,limit):
                      tps=round(len(tokens)*1000/dt,3) if dt else None,accepted=int(t[6]),offered=int(t[7]),
                      hits=int(t[9]),lookups=int(t[10]),ids=tokens,reason=t[5])
             if a.sample_gpu is not None: doc.update(first_time=first_time,done_time=time.time())
+            if a.record_inputs:
+                doc["input_ids"] = ids
+            if a.dialogue and idx >= 0:
+                text = tok.decode(tokens)
+                _, end, answer = text.partition("</think>")
+                answer = answer.removesuffix("<|im_end|>").strip()
+                doc["finished_thinking"] = bool(end)
+                doc["answer_ok"] = answer.split() == ["317", "503"]
+                if key == "followup":
+                    try:
+                        doc["answer_ok"] = json.loads(answer) == {"row":317, "status":503, "node":11}
+                    except ValueError:
+                        doc["answer_ok"] = False
             doc.update(milestones)
             write(**doc)
             print(key,idx,len(tokens),doc["tps"],round(doc["hits"]/max(1,doc["lookups"]),3),flush=True)
-            return
+            return tokens
         elif line.startswith("ERR"): raise RuntimeError(line[:250])
     raise RuntimeError("EOF")
 with open(a.label+".jsonl","x",encoding="utf-8") as out,log.open("x",encoding="utf-8") as err, sample_gpu():
     # Local metadata only. Environment variables and paths may be private.
     write(args=args, binary=hashlib.sha256(exe.read_bytes()).hexdigest(),
+          temperature=a.temperature, seed=42, warmup=a.warmup, rotate=a.rotate, dialogue=a.dialogue,
+          rounds=a.rounds, length=a.length,
+          dialogue_sampling=dict(effort="high", top_p=0.95, top_k=20) if a.dialogue else None,
           env={k: v for k, v in os.environ.items() if k.startswith("STRATA_")},
           inputs={k: hashlib.sha256(str(v).encode()).hexdigest() for k, v in inputs.items()})
     start=time.perf_counter()
@@ -126,9 +165,21 @@ with open(a.label+".jsonl","x",encoding="utf-8") as out,log.open("x",encoding="u
     try:
         until(p,"READY ")
         write(load_s=round(time.perf_counter()-start,3))
-        run(p,"warmup",-1,encode("Count slowly from one to a hundred, in English."),64)
+        if a.warmup:
+            run(p,"warmup",-1,encode("Count slowly from one to a hundred, in English."),a.warmup)
         for i in range(a.rounds):
-            for key in inputs:run(p,key,i,inputs[key],a.length)
+            keys = list(inputs)
+            offset = i % len(keys) if a.rotate else 0
+            history = []
+            for key in keys[offset:] + keys[:offset]:
+                prompt = history + inputs[key]
+                reply = run(p,key,i,prompt,a.length)
+                if a.dialogue:
+                    history = prompt + reply
+                    end = tok.encode("<|im_end|>", True)
+                    if history[-len(end):] != end:
+                        history.extend(end)
+                    history.extend(tok.encode("\n", True))
         # Correctness checks go last so they do not alter the measured cache state.
         probes=[
             ("sum","Return only the integer result of 31 + 47, with no explanation."),

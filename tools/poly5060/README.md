@@ -1,3 +1,5 @@
+[Stage 24](STAGE-24.md) separates the effect of the VRAM budget from the latency settings and tests more expert swaps.
+
 [Stage 23](STAGE-23.md) measures a lower-latency Qwen4 profile on the RTX 5060 Ti 16 GB.
 
 # Small expert swap lists on CUDA

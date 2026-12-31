@@ -11,6 +11,26 @@ import subprocess
 import tempfile
 
 
+def extract_steps(stdout, repeats, decoded):
+    """Split the optional solo-step trace at the end of each recorded answer."""
+    lines, runs, steps = [], [], []
+    for line in stdout.splitlines():
+        if line.startswith("TTRACE "):
+            step = json.loads(line[7:])
+            if step["kind"] != "slow_step" or step["mode"] != "solo":
+                raise ValueError("expected only solo slow-step events")
+            steps.append(step)
+        else:
+            if sum(step["tokens"] for step in steps) != decoded:
+                raise ValueError("trace does not cover the entire decode")
+            runs.append(steps)
+            lines.append(line)
+            steps = []
+    if steps or len(runs) != repeats:
+        raise ValueError("wrong number of traced answers")
+    return "\n".join(lines), runs
+
+
 def extract(stdout, stderr, answer, repeats):
     lines = stdout.strip().splitlines()
     if len(lines) != repeats or any(line.strip() != answer for line in lines):
@@ -52,6 +72,7 @@ def main():
     p.add_argument("--repeat", type=int, default=7, choices=range(3, 101), metavar="3..100")
     p.add_argument("--profile", type=Path, required=True, help="read-only seed expert profile")
     p.add_argument("--phases", action="store_true")
+    p.add_argument("--steps", action="store_true", help="record solo step timings in the local report")
     p.add_argument("--compare", type=Path, help="reference replay JSON to check before comparing rates")
     a = p.parse_args()
     with a.recording.open(encoding="utf-8") as src:
@@ -65,6 +86,9 @@ def main():
         del args[index:index+2]
     exe = a.exe.resolve()
     env = dict(os.environ)
+    if a.steps:
+        env["STRATA_TRACE_EVENTS"] = "0"
+        env["STRATA_TRACE_SLOW_STEP_MS"] = "0.01"
     if a.phases:
         env["STRATA_POLY_PHASE_PROF"] = "1"
         env["STRATA_POLY_PHASE_PROF_JSON"] = str(Path(a.label+".phases.json").resolve())
@@ -82,7 +106,16 @@ def main():
         proc = subprocess.run(cmd, cwd=exe.parent, env=env, text=True, stdout=subprocess.PIPE,
                               stderr=err, check=True)
     answer = ",".join(map(str, row["ids"]))
-    rows = extract(proc.stdout, log.read_text(encoding="utf-8", errors="replace"), answer, a.repeat)
+    stdout = proc.stdout
+    if a.steps:
+        stdout, traces = extract_steps(stdout, a.repeat, row["n"] - 1)
+    rows = extract(stdout, log.read_text(encoding="utf-8", errors="replace"), answer, a.repeat)
+    if a.steps:
+        for run, steps in zip(rows, traces):
+            if (sum(s["rows"] - 1 for s in steps) != run["offered"] or
+                    sum(s["tokens"] - 1 for s in steps) != run["accepted"]):
+                raise ValueError("traced window sizes disagree with the draft schedule")
+            run["steps"] = steps
     warm = rows[1:]
     times = [r["decode_ms"] for r in warm]
     report = dict(case=a.case, rep=a.rep, n=row["n"],

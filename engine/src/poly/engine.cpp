@@ -15436,20 +15436,21 @@ void Engine::follow_loop() {
 }
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+static int swap_env_int(const char* name, int low, int high) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return 0;
+    char* end;
+    long n = std::strtol(v, &end, 10);
+    if (*end || n < low || n > high) throw std::invalid_argument(std::string("invalid ") + name);
+    return (int) n;
+}
+
 // Copy only experts outside the initial VRAM placement. Unlike the full mirror, each entry keeps its
 // host address after promotion. The follower can therefore read it without a second ownership protocol.
 void Engine::init_warm_swaps() {
-    const auto env_int = [](const char* name, int low, int high) {
-        const char* v = std::getenv(name);
-        if (!v || !*v) return 0;
-        char* end;
-        long n = std::strtol(v, &end, 10);
-        if (*end || n < low || n > high) throw std::invalid_argument(std::string("invalid ") + name);
-        return (int) n;
-    };
-    warm_half_ = env_int("STRATA_POLY_WARM_SWAP_HALF", 1, 4096);
-    warm_trades_ = env_int("STRATA_POLY_WARM_SWAP_TRADES", 1, kSwapTrades);
-    const int mib = env_int("STRATA_POLY_WARM_PIN_MIB", 0, 65536);
+    warm_half_ = swap_env_int("STRATA_POLY_WARM_SWAP_HALF", 1, 4096);
+    warm_trades_ = swap_env_int("STRATA_POLY_WARM_SWAP_TRADES", 1, kSwapTrades);
+    const int mib = swap_env_int("STRATA_POLY_WARM_PIN_MIB", 0, 65536);
     if (!mib || opt_.expert_swaps <= 0 || opt_.ram_experts_mib <= 0 || pool_uncached_ || bounded_pinned_ ||
         split_ || ecard_ || !slot_max_ || all_cached()) return;
     const size_t asked = warm_pin_budget(size_t(mib) << 20, cold_lut_budget(opt_.ram_experts_mib),
@@ -17592,12 +17593,19 @@ void Engine::load(const Options& o) {
 #endif
 #if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
     // Reserve the checkpoint and the follower's required upload buffers before any optional pinned bytes.
-    if (const auto* arch = gg_->get("general.architecture"); arch && arch->s == "qwen4exp" && opt_.batch > 0) {
-        init_warm_swaps();
-        if (!warm_pin_.empty()) {
-            keep = ram_keep();
-            kept_ = keep;
+    if (const auto* arch = gg_->get("general.architecture"); arch && arch->s == "qwen4exp") {
+        if (opt_.batch > 0) {
+            init_warm_swaps();
+            if (!warm_pin_.empty()) {
+                keep = ram_keep();
+                kept_ = keep;
+            }
+        } else {
+            // Single-sequence serving can age recent usage without enabling batched warm pinning.
+            warm_half_ = swap_env_int("STRATA_POLY_WARM_SWAP_HALF", 1, 4096);
         }
+        if (warm_half_ || std::getenv("STRATA_POLY_SWAP_AUDIT"))
+            std::fprintf(stderr, "strata-poly: Qwen4 expert usage half-life: %d tokens\n", swap_half());
     }
 #endif
     for (size_t il = 0; il < layers_.size(); ++il) {

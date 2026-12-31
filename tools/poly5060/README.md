@@ -1,3 +1,5 @@
+[Stage 32](STAGE-32.md) measures GPU waits for Qwen4 CPU expert results on two fixed recordings.
+
 [Stage 31](STAGE-31.md) checks step latency and short Python responses with two MTP windows.
 
 [Stage 30](STAGE-30.md) checks shorter MTP chains with reversed launch order on the installed Qwen4 engine.

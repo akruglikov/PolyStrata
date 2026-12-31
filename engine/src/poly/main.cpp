@@ -6,6 +6,9 @@
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
+#if defined(STRATA_POLY_BELL_TIMING)
+#include "bell_timing.hpp"
+#endif
 #include "basinkv.hpp"
 #include "batch_budget.hpp"
 #include "batch_df2_buckets.hpp"
@@ -2080,6 +2083,9 @@ struct Session {
             return r;
         }
 
+#if defined(STRATA_POLY_BELL_TIMING)
+        if (follow_steps) strata::poly::bell_timing::boundary(false);
+#endif
         t0 = Clock::now();
         const strata::poly::Stats st_pre = engine.stats();
         const auto rank_before = strata::poly::swap_profile::totals;
@@ -11145,6 +11151,9 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
         (ss.trace_events || ss.slow_step_ms > 0.0) ? &once_meta : nullptr);
     std::printf("%s\n", out.c_str());
     if (ss.follow_steps) {
+#if defined(STRATA_POLY_BELL_TIMING)
+        strata::poly::bell_timing::boundary(true);
+#endif
         ss.follow_steps->emplace_back(r.guessed, r.guessed_right);
         std::fprintf(stderr, "follow: decode_ms=%.3f schedule=", r.decode_ms);
         for (const auto& step : *ss.follow_steps)

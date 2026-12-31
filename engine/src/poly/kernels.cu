@@ -5674,12 +5674,39 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
     }
 }
 
+#if defined(STRATA_POLY_BELL_TIMING)
+namespace bell_timing {
+static __device__ unsigned long long totals[3];
+__device__ __forceinline__ unsigned long long timer_ns() {
+    unsigned long long tick;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(tick) : : "memory");
+    return tick;
+}
+bool snapshot(unsigned long long* values) {
+    const unsigned long long empty[3]{};
+    return cudaMemcpyFromSymbol(values, totals, sizeof(empty)) == cudaSuccess &&
+           cudaMemcpyToSymbol(totals, empty, sizeof(empty)) == cudaSuccess;
+}
+}  // namespace bell_timing
+#endif
+
 // One block: one thread asks the bell every half microsecond or so (bell_wait()), the others sleep at the barrier.
 __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restrict__ seq, const float* hy,
                                 float* __restrict__ acc, int n) {
     const uint32_t s = seq[1];
     if (s == 0) return;
-    if (threadIdx.x == 0) bell_wait(bell, s);
+    if (threadIdx.x == 0) {
+#if defined(STRATA_POLY_BELL_TIMING)
+        const auto start = bell_timing::timer_ns();
+#endif
+        bell_wait(bell, s);
+#if defined(STRATA_POLY_BELL_TIMING)
+        const auto ns = bell_timing::timer_ns() - start;
+        atomicAdd(&bell_timing::totals[0], 1ULL);
+        atomicAdd(&bell_timing::totals[1], ns);
+        atomicMax(&bell_timing::totals[2], ns);
+#endif
+    }
     __syncthreads();
     __threadfence_system();
     for (int i = threadIdx.x; i < n; i += blockDim.x) acc[i] += *(volatile const float*) (hy + i);

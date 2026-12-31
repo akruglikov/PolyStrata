@@ -1,5 +1,8 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+#if defined(STRATA_POLY_BELL_TIMING)
+#include "bell_timing.hpp"
+#endif
 #include "cpu_iq3_fast_avx512.hpp"
 #include "cpu_iq_avx2_8row.hpp"
 #include "cpu_nemo_avx2.hpp"
@@ -996,7 +999,17 @@ void Workers::run(int n, const std::function<void(int)>& fn) {
     if (sleepers_.load() > 0) posted_.notify_all();
     drain(b);
     cur_.store(nullptr);   // every task is taken: a worker that comes now has nothing to find
+#if defined(STRATA_POLY_BELL_TIMING)
+    const auto drained = bell_timing::observing ? bell_timing::Tick::now() : bell_timing::Tick::time_point{};
+#endif
     while (b.left.load(std::memory_order_acquire) != 0) strata_cpu_pause();
+#if defined(STRATA_POLY_BELL_TIMING)
+    if (bell_timing::observing) {
+        bell_timing::last = bell_timing::Tick::now();
+        bell_timing::tail_ns += bell_timing::ns(drained, bell_timing::last);
+        ++bell_timing::batches;
+    }
+#endif
     for (Busy& w : busy_)
         while (w.on.load() != 0) strata_cpu_pause();
 }

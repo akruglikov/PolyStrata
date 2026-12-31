@@ -4,6 +4,9 @@
 #include "engine_internal.hpp"
 #include "small_swap.hpp"
 #include "swap_profile.hpp"
+#if defined(STRATA_POLY_BELL_TIMING)
+#include "bell_timing.hpp"
+#endif
 #include "decision.hpp"
 #include "attn_flash_dec128_q8.hpp"
 #include "batch_df2_buckets.hpp"
@@ -24598,6 +24601,9 @@ void Engine::bell_job_defer(uint32_t seq) {
 bool Engine::bell_job(uint32_t seq) { return bell_job_one(h_bell_, seq, h_x_, h_cpu_); }
 
 bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float* hcpu) {
+#if defined(STRATA_POLY_BELL_TIMING)
+    bell_timing::Observe observed;
+#endif
     const int il = bell->layer, n = std::clamp<int>(bell->n, 0, kBellJobs);
     const int rows = std::clamp<int>(bell->rows, 1, rows_);
     if (il < 0 || (size_t) il >= layers_.size()) {
@@ -24647,6 +24653,9 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
 #endif
     const Clock::time_point t0 = Clock::now();
     if (n_host > 0) {
+#if defined(STRATA_POLY_BELL_TIMING)
+        observed.n = n_host;
+#endif
         run_cpu_experts_pool(L, il, host, n_host, rows, hx, hcpu);
         if (in_step_ && rows > 1) ++stats_.multi_bell_serves;
         stats_.cpu_ms += ms_since(t0);

@@ -1,3 +1,5 @@
+[Stage 30](STAGE-30.md) checks shorter MTP chains with reversed launch order on the installed Qwen4 engine.
+
 [Stage 29](STAGE-29.md) measures two CPU worker spin budgets on a fixed Qwen4 answer.
 
 [Stage 28](STAGE-28.md) measures Qwen4 verification time by window width and compares MTP limits of eight and three.

@@ -1,3 +1,5 @@
+[Stage 26](STAGE-26.md) measures CUDA expert swaps with a permanent pinned copy of each routed expert.
+
 [Stage 25](STAGE-25.md) compares CPU activation reuse, expert profiles, draft policies and warmup on Qwen4. It adds controlled token replay.
 
 [Stage 24](STAGE-24.md) separates the effect of the VRAM budget from the latency settings and tests more expert swaps.

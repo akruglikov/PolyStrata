@@ -1801,6 +1801,10 @@ Engine::Engine() {
 }
 
 Engine::~Engine() {
+    if (swap_pairs_ && std::getenv("STRATA_POLY_SWAP_AUDIT"))
+        std::fprintf(stderr, "strata-poly: swap audit: %llu pairs, %llu D2H bytes queued, %llu mirror returns\n",
+                     (unsigned long long) swap_pairs_, (unsigned long long) swap_d2h_bytes_,
+                     (unsigned long long) swap_recycles_);
     step_way_forget(this);
     if (graph_stats_ && (pass_hits_ > 0 || pass_captures_ > 0)) {
         std::fprintf(stderr,
@@ -15634,7 +15638,12 @@ void Engine::follow(int written) {
             invalidate_trim_dropped(s.il, s.e);
             slots_table_dirty_ = true;
             coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
-            if (s.mirror && !(s.adds && refills_mirror())) mirror_give(s.il, s.e);
+            // A permanent copy never returns to the spare list. Other mirrors
+            // still need mirror_give's three-stream fence before buffer reuse.
+            if (s.mirror && !full_mirror_ && !(s.adds && refills_mirror())) {
+                ++swap_recycles_;
+                mirror_give(s.il, s.e);
+            }
             if (s.spare) mirror_of_[(size_t) s.out] = s.spare;
             s.mirror = nullptr;
             s.spare = nullptr;
@@ -15767,6 +15776,8 @@ void Engine::follow(int written) {
         }
         // card_far_: the outgoing expert goes to its spare now, on st_, and is the mirror's at once, so that a call
         // routed on the card while the swap is on its way finds it there; the upload waits for that copy
+        ++swap_pairs_;
+        if (s->spare) swap_d2h_bytes_ += layers_[(size_t) out_il].slot_bytes;
         const bool queued_st_d2h = card_far_ && s->spare != nullptr;
         if (queued_st_d2h) {
 #if defined(STRATA_GPU_METAL)

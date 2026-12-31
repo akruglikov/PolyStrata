@@ -1159,6 +1159,13 @@ void Engine::build_mirror() {
             }
         }
     }
+    // With ample RAM keep a permanent source for each swap. Extend the ordinary
+    // mirror plan only after the headroom check so a tight host keeps its lent copies.
+    bool full = false;
+#if !defined(STRATA_GPU_SYCL)
+    const char* full_env = std::getenv("STRATA_POLY_FULL_MIRROR");
+    full = opt_.lock_experts && full_env && full_env[0] == '1' && !full_env[1];
+#endif
     // A prompt takes VRAM from the cache's end for its buffers (lend_prompt()) and for a wider staging buffer
     // (widen_stage()): shrink_cache() sends the cached experts of the least value out, and an expert that leaves with
     // no spare slot to be copied into has no pinned copy.  Every batch of the prompt then stages it from the mapped
@@ -1219,6 +1226,7 @@ void Engine::build_mirror() {
     if (avail && !win_direct) avail -= std::min(avail, cached_file_bytes());   // as the budget counts them (load())
 #endif
     if (avail && total + kHeadroom > avail) {   // the copies of the experts that leave for the prompt do not fit: without them, as before
+        full = false;
         for (size_t c = 0; c < (size_t) n_trade_; ++c) want[c].resize(want[c].size() - added[c]);
         count_total();
     }
@@ -1228,6 +1236,29 @@ void Engine::build_mirror() {
                      (double) avail / (1 << 30), (double) total / (1 << 30),
                      opt_.lock_experts ? ", and --lock-experts locks their pages in the model file" : "");
         return;
+    }
+    if (full) {
+        size_t room = avail - total - kHeadroom;
+        for (size_t c = 0; c < cached.size(); ++c) {
+            if (!stride[c]) continue;
+            const size_t extra = cached[c] - added[c];
+            if (extra > room / stride[c]) {
+                full = false;
+                std::fprintf(stderr, "strata-poly: full mirror exceeds RAM headroom, keeping normal mirror\n");
+                break;
+            }
+            room -= extra * stride[c];
+        }
+        if (full) {
+            for (size_t c = 0; c < want.size(); ++c) want[c].resize(want[c].size() - added[c]);
+            for (int il = 0; il < (int) layers_.size(); ++il) {
+                const Layer& L = layers_[(size_t) il];
+                if (L.trade < 0) continue;
+                for (int e = 0; e < n_expert_; ++e)
+                    if (L.slot[(size_t) e]) want[(size_t) L.trade].push_back({il, e});
+            }
+            count_total();
+        }
     }
     // the copies are read from the files (read_file()), through the file cache, or past it under a cgroup's limit:
     // through the mapping every page of them would be faulted in, and on Windows a fault reads a few pages at a
@@ -1452,7 +1483,11 @@ void Engine::build_mirror() {
     mirror_stride_ = std::move(stride);
     mirror_registered_ = same != 0;
     win_direct_mirror_ = win_direct && used_direct_io;
-    if (used_direct_io) {
+    full_mirror_ = full;
+    if (full) {
+        std::fprintf(stderr, "strata-poly: full mirror: %zu experts in %.1f GiB of pinned memory in %.1f s\n",
+                     n, (double) total / (1 << 30), ms_since(t0) / 1000.0);
+    } else if (used_direct_io) {
         std::fprintf(stderr,
                      "strata-poly: the %zu experts outside VRAM in %.1f GiB of pinned memory in %.1f s "
                      "(direct I/O %s, direct=%.1f MiB, bounce=%.1f MiB)\n",
@@ -1463,7 +1498,7 @@ void Engine::build_mirror() {
         std::fprintf(stderr, "strata-poly: the %zu experts outside VRAM in %.1f GiB of pinned memory in %.1f s\n", n,
                      (double) total / (1 << 30), ms_since(t0) / 1000.0);
     }
-    if (opt_.lock_experts) {
+    if (opt_.lock_experts && !full) {
         std::fprintf(stderr, "strata-poly: --lock-experts: copied the %zu experts outside VRAM into %.1f GiB of RAM and "
                              "locked all of it: pinned for the card, which the system does not page out%s; one that "
                              "leaves VRAM later is copied in too, from the model file, between requests\n",

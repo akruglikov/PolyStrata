@@ -17,6 +17,10 @@ success=True
 for label in a.labels:
     meta,load,*rec=[json.loads(s) for s in Path(label+".jsonl").read_text(encoding="utf-8").splitlines()]
     expected=standard.copy()
+    if any(r["case"]=="code_csv" for r in rec):
+        expected.update(check_product="221", check_sort="[1,4,9,12]", check_slice="bd", check_filter="9",
+                        check_ru_case="МАЯК", check_ru_pick="Псков", check_ru_math="43",
+                        check_object='{"city":"Тула","id":21}')
     if any(r["case"]=="ru_story" for r in rec):
         expected["check_ru"]="берёза"
     got={r["case"]:tok.decode(r["ids"]).removesuffix("<|im_end|>").strip() for r in rec if r["rep"]==-2}

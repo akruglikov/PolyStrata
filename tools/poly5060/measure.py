@@ -12,15 +12,19 @@ P.add_argument("--length",type=int,default=192)
 suite = P.add_mutually_exclusive_group()
 suite.add_argument("--holdout", action="store_true", help="use six alternate prompts including three in Russian")
 suite.add_argument("--more-ru",action="store_true",help="add two Russian prompts and a Russian copy probe")
+suite.add_argument("--python-suite",action="store_true",help="four independent code requests and extra probes")
 suite.add_argument("--dialogue", action="store_true", help="two turns on a long log with thinking enabled")
 P.add_argument("--temperature", type=float, default=0.0, help="sampling temperature for measured turns only")
 P.add_argument("--warmup", type=int, default=64, help="number of warmup tokens, 0 for a cold first request")
 P.add_argument("--rotate", action="store_true", help="rotate independent tasks between rounds")
 P.add_argument("--record-inputs", action="store_true", help="save prompt IDs locally for replay")
+P.add_argument("--steps", action="store_true", help="collect solo step timings locally")
 P.add_argument("--sample-gpu",type=int,metavar="INDEX",help="sample an NVIDIA board during the run")
 P.add_argument("--cpu-threads", type=int, help="override the engine thread count for this run")
 P.add_argument("--extra",nargs=argparse.REMAINDER,default=[])
 a=P.parse_args()
+if a.steps:
+    os.environ.update(STRATA_TRACE_EVENTS="0", STRATA_TRACE_SLOW_STEP_MS="0.01")
 if a.rounds < 1 or a.length < 1 or a.warmup < 0 or not 0 <= a.temperature <= 2:
     P.error("expected positive rounds and length, nonnegative warmup and temperature in [0, 2]")
 if a.rotate and a.dialogue:
@@ -64,6 +68,13 @@ elif a.holdout:
          + "\nShow the entire implementation."),
         ("ru_story", "Напиши на русском рассказ от лица реставратора, который нашёл под слоем старой краски карту исчезнувшего города. Объём около шестисот слов. Начни с неожиданного открытия."),
         ("ru_plan", "Подготовь подробный план занятий по фотографии на восемь недель для начинающего. На каждую неделю предложи практическое задание, список частых ошибок и критерии самопроверки."),
+    ]
+elif a.python_suite:
+    tasks = [
+        ("code_csv", "Write a complete Python module to merge sorted CSV logs while checking timestamps. Include type hints, error handling and pytest tests."),
+        ("code_path", "Implement a Python shortest path finder on a grid with obstacles. Include type hints, examples and comprehensive unit tests."),
+        ("code_text", "Implement a Python word frequency counter for a stream of Unicode text. Include a command line interface, examples and unit tests."),
+        ("code_tree", "Write a Python binary search tree with insertion, search and deletion. Include type hints and unit tests for all edge cases."),
     ]
 elif a.dialogue:
     tasks = [
@@ -116,7 +127,14 @@ def run(p,key,idx,ids,limit):
     p.stdin.flush()
     tokens=[]
     milestones = {}
+    steps = []
     for line in p.stdout:
+        if a.steps and line.startswith("TTRACE "):
+            event = json.loads(line[7:])
+            if event["kind"] != "slow_step" or event["mode"] != "solo":
+                raise ValueError("expected solo step timings")
+            steps.append(event)
+            continue
         if line.startswith("T "):
             if not tokens:
                 ttft=1000*(time.perf_counter()-start)
@@ -135,6 +153,10 @@ def run(p,key,idx,ids,limit):
             if a.sample_gpu is not None: doc.update(first_time=first_time,done_time=time.time())
             if a.record_inputs:
                 doc["input_ids"] = ids
+            if a.steps:
+                if sum(s["tokens"] for s in steps) != len(tokens) - 1:
+                    raise ValueError("step trace does not cover all tokens after prefill")
+                doc["steps"] = steps
             if a.dialogue and idx >= 0:
                 text = tok.decode(tokens)
                 _, end, answer = text.partition("</think>")
@@ -188,6 +210,17 @@ with open(a.label+".jsonl","x",encoding="utf-8") as out,log.open("x",encoding="u
         ]
         if a.more_ru or a.holdout:
             probes.append(("ru","Перепиши слово «берёза» без кавычек. В ответе напиши только это слово."))
+        if a.python_suite:
+            probes.extend([
+                ("product", "Return only the integer result of 13 * 17."),
+                ("sort", "Return the numbers 9, 4, 12, 1 in ascending order as a compact JSON array without spaces. No other output."),
+                ("slice", "What does print('abcdef'[1:5:2]) output in Python? Return only the printed characters."),
+                ("filter", "What does print(sum(x for x in range(7) if x % 2)) output in Python? Only the number."),
+                ("ru_case", "Запиши слово «маяк» прописными буквами. Только слово, без кавычек."),
+                ("ru_pick", "Билет 21 — Тула. Билет 22 — Псков. Билет 23 — Орёл. Какой город у билета 22? Ответь только названием."),
+                ("ru_math", "Было 37 книг. Дали ещё 15, затем взяли 9. Сколько осталось? Ответь только числом."),
+                ("object", 'Return exactly this JSON with no other text: {"city":"Тула","id":21}'),
+            ])
         for name,question in probes:
             run(p,"check_"+name,-2,encode(question),24)
         p.stdin.write("QUIT\n");p.stdin.flush()

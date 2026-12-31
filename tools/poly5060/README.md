@@ -1,3 +1,5 @@
+[Stage 31](STAGE-31.md) checks step latency and short Python responses with two MTP windows.
+
 [Stage 30](STAGE-30.md) checks shorter MTP chains with reversed launch order on the installed Qwen4 engine.
 
 [Stage 29](STAGE-29.md) measures two CPU worker spin budgets on a fixed Qwen4 answer.
